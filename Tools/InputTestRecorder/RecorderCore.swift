@@ -226,15 +226,16 @@ struct RecorderStorageDocument:Codable {
 
 struct RecorderCaptureRequest:Codable {
     let trigger:Int;let milliseconds:Int;let afterSequence:Int;let lane:Int;let detail:Int;let event:Int;let inputOrigin:Int
+    var requestID: String? = nil
     var valid:Bool{
-        (1...6).contains(trigger) && milliseconds>=0 && afterSequence>=0 && (1...8).contains(lane) && (0...31).contains(detail) && event>=0 && (0...3).contains(inputOrigin) &&
+        (requestID.map { UUID(uuidString: $0) != nil } ?? true) && (1...6).contains(trigger) && milliseconds>=0 && afterSequence>=0 && (1...8).contains(lane) && (0...31).contains(detail) && event>=0 && (0...3).contains(inputOrigin) &&
         (trigger != 6 || (event==0 && inputOrigin==0 && ((lane==4 && ((1...6).contains(detail) || detail==10)) || (lane==3 && (7...9).contains(detail)))))
     }
 }
 struct RecorderCapturePreservation:Codable {
     let deferred:Bool;let requests:[RecorderCaptureRequest];let postCapacity:Int;let postOmittedFrames:Int;let closed:Bool
     let closedMilliseconds:Int?;let endedOnShutdown:Bool
-    var valid:Bool{!requests.isEmpty && requests.count<=32 && requests.allSatisfy{$0.valid} && (1...16384).contains(postCapacity) && postOmittedFrames>=0 && (closed == (closedMilliseconds != nil)) && (closedMilliseconds ?? 0)>=0 && (!endedOnShutdown || closed)}
+    var valid:Bool{!requests.isEmpty && requests.count<=32 && requests.allSatisfy{$0.valid} && (1...65536).contains(postCapacity) && postOmittedFrames>=0 && (closed == (closedMilliseconds != nil)) && (closedMilliseconds ?? 0)>=0 && (!endedOnShutdown || closed)}
 }
 struct RecorderCaptureBacklog:Codable {
     let automaticCapacity:Int;let manualCapacity:Int;let requestCapacityPerTrigger:Int;let requestsPerWindow:Int
@@ -243,10 +244,11 @@ struct RecorderCaptureBacklog:Codable {
     let postOverflow:[String:Int];let discardedOnDisable:[String:Int];let submittedWindows:Int;let completedWindows:Int
     static let keys:Set<String>=["automaticCapacity","manualCapacity","requestCapacityPerTrigger","requestsPerWindow","pendingAutomatic","pendingManual","requested","merged","deferred","requestOverflow","windowOverflow","postOverflow","discardedOnDisable","submittedWindows","completedWindows"]
     var valid:Bool{
-        automaticCapacity==16 && manualCapacity==4 && requestCapacityPerTrigger==16 && requestsPerWindow==32 && (0...16).contains(pendingAutomatic) && (0...4).contains(pendingManual) && submittedWindows>=0 && (0...submittedWindows).contains(completedWindows) && [requested,merged,deferred,requestOverflow,windowOverflow,postOverflow,discardedOnDisable].allSatisfy{d in d.count<=6 && d.allSatisfy{e in Int(e.key).map{(1...6).contains($0) && String($0)==e.key} == true && e.value>0}}
+        [16, 128].contains(automaticCapacity) && manualCapacity==4 && requestCapacityPerTrigger==16 && requestsPerWindow==32 && (0...automaticCapacity).contains(pendingAutomatic) && (0...4).contains(pendingManual) && submittedWindows>=0 && (0...submittedWindows).contains(completedWindows) && [requested,merged,deferred,requestOverflow,windowOverflow,postOverflow,discardedOnDisable].allSatisfy{d in d.count<=6 && d.allSatisfy{e in Int(e.key).map{(1...6).contains($0) && String($0)==e.key} == true && e.value>0}}
     }
 }
 struct RecorderTrace: Codable {
+    var coverage: [String: Int]? = nil
     let schema: Int
     let runID:String?
     let clockOriginMicros:Int?
@@ -304,12 +306,15 @@ struct RecorderTrace: Codable {
     }
 
     static func decode(_ data: Data) throws -> RecorderTrace {
-        guard data.count <= 4 * 1024 * 1024,
+        guard data.count <= 16 * 1024 * 1024,
               let object = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-              Set(object.keys).subtracting(["decisionDelivery","observationDelivery","captureTiming","storageBeforeWrite","runID","clockOriginMicros","shapeBaselines","capturePreservation","captureBacklog"]) == Set(["schema", "build", "bestEffort", "appReceiptVerified", "correlationIsHeuristic", "lossCountersMayLag", "skippedEvents", "skippedAuxiliary", "trigger", "incident", "phase", "discardedOldFrames", "frames"]),
-              let rows = object["frames"] as? [[String: Any]], rows.count <= 16384 else { throw RecorderError.invalidTrace }
+              Set(object.keys).subtracting(["decisionDelivery","observationDelivery","captureTiming","storageBeforeWrite","runID","clockOriginMicros","shapeBaselines","capturePreservation","captureBacklog","coverage"]) == Set(["schema", "build", "bestEffort", "appReceiptVerified", "correlationIsHeuristic", "lossCountersMayLag", "skippedEvents", "skippedAuxiliary", "trigger", "incident", "phase", "discardedOldFrames", "frames"]),
+              let rows = object["frames"] as? [[String: Any]], rows.count <= 65536 else { throw RecorderError.invalidTrace }
+        if let coverage=object["coverage"] {
+            guard let v=coverage as? [String:Any],Set(v.keys).subtracting(["firstAvailableMilliseconds","lastAvailableMilliseconds"])==Set(["requestedFromMilliseconds","requestedThroughMilliseconds","frames","sequenceGaps","historyEvictions","historyByteEvictions","encodingFailures"]),v.values.allSatisfy({($0 as? NSNumber).map{CFGetTypeID($0) != CFBooleanGetTypeID() && $0.doubleValue>=0 && $0.doubleValue==Double($0.int64Value)} ?? false}) else{throw RecorderError.invalidTrace}
+        }
         if let value=object["capturePreservation"] {
-            guard let v=value as? [String:Any],Set(v.keys).subtracting(["closedMilliseconds"])==Set(["deferred","requests","postCapacity","postOmittedFrames","closed","endedOnShutdown"]),let requests=v["requests"] as? [[String:Any]],requests.allSatisfy({Set($0.keys)==Set(["trigger","milliseconds","afterSequence","lane","detail","event","inputOrigin"])}) else{throw RecorderError.invalidTrace}
+            guard let v=value as? [String:Any],Set(v.keys).subtracting(["closedMilliseconds"])==Set(["deferred","requests","postCapacity","postOmittedFrames","closed","endedOnShutdown"]),let requests=v["requests"] as? [[String:Any]],requests.allSatisfy({Set($0.keys).subtracting(["requestID"])==Set(["trigger","milliseconds","afterSequence","lane","detail","event","inputOrigin"])}) else{throw RecorderError.invalidTrace}
         }
         if let value=object["captureBacklog"] {
             guard let v=value as? [String:Any],Set(v.keys)==RecorderCaptureBacklog.keys else{throw RecorderError.invalidTrace}

@@ -857,7 +857,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func refreshDiagnosticLogAvailability(){
         guard let directory=InputIncidentTrace.shared.destinationDirectory else{return}
         DispatchQueue.global(qos:.utility).async{[weak self] in
-            let found=((try? FileManager.default.contentsOfDirectory(atPath:directory.path)) ?? []).contains{$0.hasPrefix("incident-") && $0.hasSuffix(".json")}
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+            let found = names.contains { name in
+                (name.hasPrefix("incident-") && name.hasSuffix(".json"))
+                    || name == DiagnosticSharedStore.directoryName
+                    || DiagnosticCriticalJournal.laneDirectories.contains(name)
+                    || DiagnosticCriticalJournal.filenames.contains(name)
+            }
             DispatchQueue.main.async{self?.hasDiagnosticLogs=found;self?.refreshStatus()}
         }
     }
@@ -1088,10 +1094,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.hide()
         stopMapping()
         InputIncidentTrace.shared.stopAfterQuitPreparation()
+        OperationalDiagnostics.shared.record(.policy(.termination,0))
+        _ = OperationalDiagnostics.shared.flushCritical()
     }
 }
 
 // MARK: Executable entry
+if CommandLine.arguments.contains(DiagnosticReadinessReceipt.tokenArgument),
+   DiagnosticReadinessReceipt.requestToken == nil {
+    fputs("Invalid diagnostic readiness token.\n", stderr)
+    exit(64)
+}
+if CommandLine.arguments.contains(where:{$0.hasPrefix("--bounded-input-incidents")}) {
+    fputs("The --bounded-input-incidents option is retired. Use --preserve-input-incidents for explicitly preserved investigations.\n",stderr)
+    exit(64)
+}
 HanjaCandidates.runProbeIfRequested()
 PermissionRelauncher.runIfRequested()
 let app = NSApplication.shared
@@ -1100,6 +1117,9 @@ app.setActivationPolicy(.accessory)
 guard let instanceLock = AppInstanceLock() else {
     StatusItemController.requestRunningInstanceRepair()
     exit(0)
+}
+if let directory=InputIncidentTrace.shared.destinationDirectory {
+    OperationalDiagnostics.shared.installJournal(DiagnosticCriticalJournal(directory:directory,preserve:InputIncidentTrace.shared.preservesDiagnostics))
 }
 let delegate = AppDelegate()
 app.delegate = delegate

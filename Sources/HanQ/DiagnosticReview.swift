@@ -17,8 +17,9 @@ struct DiagnosticReviewSection {
 struct DiagnosticReviewDocument {
     let title: String
     let sections: [DiagnosticReviewSection]
-    init(_ title: String, _ sections: [DiagnosticReviewSection]) {
-        self.title = title; self.sections = sections
+    var exportWarnings:[String]
+    init(_ title: String, _ sections: [DiagnosticReviewSection],exportWarnings:[String]=[]) {
+        self.title = title; self.sections = sections;self.exportWarnings=exportWarnings
     }
     var readableText: String {
         ([title] + sections.map { section in
@@ -92,36 +93,110 @@ struct DiagnosticReviewEnvironment: Codable {
 }
 
 struct DiagnosticReviewFile {
+    // ZIP membership is independent from the presentation of its dependencies.
+    var sharedDependency = false
+    var archiveOnly = false
     let path: String
     let title: String
-    let data: Data
+    private let inlineData: Data?
+    private let source: DiagnosticReviewSource?
+    var bytes:Int {source?.bytes ?? inlineData!.count}
+    // Explicit readers may materialize one file; ZIP uses bounded copying.
+    var data:Data {get throws{if let source{return try source.read()};return inlineData!}}
     let previewDocument: DiagnosticReviewDocument?
     var readableText: String {
         if let previewDocument { return previewDocument.readableText }
-        if path.hasSuffix(".txt") { return String(data: data, encoding: .utf8) ?? "내용을 읽을 수 없습니다." }
+        if path.hasSuffix(".txt"),let inlineData { return String(data: inlineData, encoding: .utf8) ?? "내용을 읽을 수 없습니다." }
         return "이 형식의 내용을 표시할 수 없습니다."
     }
     init(environment: DiagnosticReviewEnvironment) throws {
         path = "environment.json"; title = "환경 정보"
         let encoder = JSONEncoder(); encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         encoder.dateEncodingStrategy = .iso8601
-        data = try encoder.encode(environment)
+        let data = try encoder.encode(environment);inlineData=data;source=nil
         let decoder = JSONDecoder(); decoder.dateDecodingStrategy = .iso8601
         previewDocument = try decoder.decode(DiagnosticReviewEnvironment.self, from: data).preview
     }
     /// Interpretation is for the screen only. Never re-encode original logs.
     init(_ path: String, _ title: String, original: Data, preview: DiagnosticReviewDocument) {
-        self.path = path; self.title = title; data = original; previewDocument = preview
+        self.path = path; self.title = title; inlineData = original;source=nil;previewDocument = preview
+    }
+    fileprivate init(_ path:String,_ title:String,source:DiagnosticReviewSource,preview:DiagnosticReviewDocument,sharedDependency:Bool=false) {
+        self.path=path;self.title=title;self.source=source;inlineData=nil;previewDocument=preview
+        self.sharedDependency=sharedDependency
+    }
+    func copy(to url:URL,request:DiagnosticSnapshotRequest)throws {
+        if let source{try source.copy(to:url,request:request)}
+        else{try inlineData!.write(to:url,options:.withoutOverwriting);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:url.path)}
     }
     init(summary: DiagnosticReviewDocument) {
-        path = "summary.txt"; title = "요약"; data = Data(summary.readableText.utf8); previewDocument = summary
+        path = "summary.txt"; title = "요약"; inlineData = Data(summary.readableText.utf8);source=nil;previewDocument = summary
     }
 }
 
+fileprivate final class DiagnosticReviewDirectory {
+    let url:URL
+    var owned=false
+    init(_ url:URL){self.url=url}
+    deinit{if owned{try? FileManager.default.removeItem(at:url)}}
+}
+fileprivate struct DiagnosticReviewSource {
+    // Keep the owned snapshot alive through preview and export.
+    let owner:DiagnosticReviewDirectory,url:URL,bytes:Int,digest:String
+    func verify(_ request:DiagnosticSnapshotRequest)throws {
+        let actual=try DiagnosticArchiveIO.scan(url,maximum:DiagnosticReviewSnapshot.maximumFileBytes,check:request.check)
+        guard actual.bytes==bytes,actual.digest==digest else{throw DiagnosticReviewError.invalidCapture}
+    }
+    func read()throws->Data {
+        let data=try DiagnosticReviewSnapshot.read(url)
+        guard data.count==bytes,SHA256.hash(data:data).map({String(format:"%02x",$0)}).joined()==digest else{throw DiagnosticReviewError.invalidCapture}
+        return data
+    }
+    func copy(to destination:URL,request:DiagnosticSnapshotRequest)throws {
+        try DiagnosticArchiveIO.copy(url,to:destination,bytes:bytes,digest:digest,check:request.check)
+    }
+}
 struct DiagnosticReviewOriginal {
+    fileprivate let owner:DiagnosticReviewDirectory
     let filename: String
-    let data: Data
-    let preview: DiagnosticReviewDocument
+    let url: URL
+    let bytes: Int
+    let digest: String
+    let header: DiagnosticReviewCaptureHeader
+    var shared:Bool{DiagnosticSharedStore.validName(filename)}
+    fileprivate var source:DiagnosticReviewSource{.init(owner:owner,url:url,bytes:bytes,digest:digest)}
+    func load() throws -> (Data, DiagnosticReviewDocument) {
+        let result=try review();return (try source.read(),result.document)
+    }
+    func review(request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest())throws->(document:DiagnosticReviewDocument,dependencies:[String:DiagnosticArchiveReader.FileEvidence]) {
+        try source.verify(request)
+        if shared {
+            let selection=try DiagnosticArchiveReader.selection(filename,in:owner.url)
+            guard selection.header.runID==header.runID,selection.header.incident==header.incident,selection.header.phase==header.phase,selection.header.trigger==header.trigger else{throw DiagnosticReviewError.invalidCapture}
+            let value=try DiagnosticReviewSnapshot.object(JSONEncoder().encode(selection.metadata))
+            var dependencies:[String:DiagnosticArchiveReader.FileEvidence]=[:]
+            var document=try DiagnosticReviewSnapshot.capture(value,phase:header.phase){visit in
+                _ = try selection.visit(check:request.check,observe:{name,evidence in
+                    guard dependencies[name].map({$0==evidence}) ?? true else{throw DiagnosticReviewError.invalidCapture}
+                    dependencies[name]=evidence
+                }){frame in
+                    // Retain typed-field validation for one frame at a time.
+                    _ = try JSONDecoder().decode(InputIncidentTrace.Frame.self,from:JSONSerialization.data(withJSONObject:frame))
+                    try visit(frame)
+                }
+            }
+            guard dependencies[filename] == .init(bytes:bytes,digest:digest) else{throw DiagnosticReviewError.invalidCapture}
+            document.exportWarnings=DiagnosticReviewSnapshot.coverageWarnings(value,phase:header.phase)
+            return (document,dependencies)
+        }
+        let data=try source.read()
+        guard DiagnosticReviewCaptureHeader.read(data)==header else{throw DiagnosticReviewError.invalidCapture}
+        let object=try DiagnosticReviewSnapshot.object(data)
+        guard object["frames"] is [[String:Any]] else{throw DiagnosticReviewError.invalidCapture}
+        var document=try DiagnosticReviewSnapshot.capture(object,phase:header.phase)
+        document.exportWarnings=DiagnosticReviewSnapshot.coverageWarnings(object,phase:header.phase)
+        return (document,[:])
+    }
 }
 
 struct DiagnosticReviewIncident {
@@ -131,7 +206,7 @@ struct DiagnosticReviewIncident {
     let title: String
     let manual: Bool
     let originals: [Int: DiagnosticReviewOriginal]
-    var documents: [Int: DiagnosticReviewDocument] { originals.mapValues(\.preview) }
+    var documents: [Int: DiagnosticReviewDocument] { get throws {try originals.mapValues{try $0.review().document}} }
     var complete: Bool { originals[0] != nil && originals[1] != nil }
 }
 
@@ -152,43 +227,95 @@ enum DiagnosticReviewError: LocalizedError {
 final class DiagnosticReviewSnapshot {
     static let selectionLimit = 5
     let directory: URL
-    let pendingOnly: Bool
-    let pendingMetadata: Bool
+    private let owner: DiagnosticReviewDirectory
     let incidents: [DiagnosticReviewIncident]
     let storage: DiagnosticReviewDocument
     private let storageData: Data
-    private static let maximumFileBytes = 32 * 1024 * 1024
-    init(directory: URL) throws {
+    private let sharedStatus:DiagnosticReviewFile?
+    private let criticalFiles:[DiagnosticReviewFile]
+    private let storageIssueSnapshot:DiagnosticStorageIssueSnapshot?
+    let pendingExport:DiagnosticPendingExport?
+    var pendingIncidentIDs:Set<String>{pendingExport?.incidentIDs ?? []}
+    var pendingJournalCount: Int { pendingExport?.journalFiles.values.reduce(0, +) ?? 0 }
+    var pendingIncidents: [DiagnosticReviewIncident] {
+        guard let pendingExport, !pendingExport.captures.isEmpty else { return [] }
+        let files = Set(pendingExport.captures.map(\.file))
+        return incidents.compactMap { incident in
+            let originals = incident.originals.filter { files.contains($0.value.filename) }
+            guard !originals.isEmpty else { return nil }
+            return DiagnosticReviewIncident(id: incident.id, number: incident.number, savedAt: incident.savedAt,
+                                           title: incident.title, manual: incident.manual, originals: originals)
+        }
+    }
+    var pendingState: DiagnosticQuitState {
+        let journal = pendingExport?.journalFiles ?? [:]
+        let observations = journal.reduce(0) { count, entry in
+            count + (entry.key.hasPrefix("critical-memory-v3-observations-") ? entry.value : 0)
+        }
+        return DiagnosticQuitState(detailPhases: pendingExport?.captures.count ?? 0,
+                                   errors: pendingJournalCount - observations, observations: observations)
+    }
+    var hasPendingCopies: Bool {
+        guard let pendingExport else { return false }
+        return !pendingExport.captures.isEmpty || !pendingExport.journalFiles.isEmpty
+    }
+    private var exportWarnings:[String]=[]
+    let critical:DiagnosticReviewDocument?
+    var hasRecords:Bool{!incidents.isEmpty || critical != nil}
+    fileprivate static let maximumFileBytes = 32 * 1024 * 1024
+    init(directory: URL, request: DiagnosticSnapshotRequest=DiagnosticSnapshotRequest()) throws {
         self.directory = directory
-        let pendingURL = directory.appendingPathComponent("pending-metadata.json")
-        pendingOnly = FileManager.default.fileExists(atPath: pendingURL.path)
-        pendingMetadata = pendingOnly ? try JSONDecoder().decode(Bool.self, from: Self.read(pendingURL)) : false
+        owner=DiagnosticReviewDirectory(directory)
+        try request.check()
         let datesURL = directory.appendingPathComponent("review-dates.json")
         let dates = try JSONDecoder().decode([String: Double].self, from: Self.read(datesURL))
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
-            .filter { $0.lastPathComponent.hasPrefix("incident-") && $0.pathExtension == "json" }
+            .filter { file in
+                if DiagnosticSharedStore.validName(file.lastPathComponent){return try DiagnosticSharedStore.readHeader(file).0.role != 1}
+                return file.lastPathComponent.hasPrefix("incident-") && file.pathExtension == "json"
+            }
+        let catalogURL=directory.appendingPathComponent("review-catalog.json")
+        let catalog:DiagnosticReviewCatalog?
+        if FileManager.default.fileExists(atPath:catalogURL.path) {
+            let value=try JSONDecoder().decode(DiagnosticReviewCatalog.self,from:Self.read(catalogURL))
+            guard value.schema==1,Set(value.files.keys)==Set(files.filter{!DiagnosticSharedStore.validName($0.lastPathComponent)}.map(\.lastPathComponent)) else{throw DiagnosticReviewError.invalidCapture}
+            catalog=value
+        }else{catalog=nil}
         var groups: [String: (Int, Date?, Int, [Int: DiagnosticReviewOriginal])] = [:]
-        for file in files {
-            let data = try Self.read(file)
-            let object = try Self.object(data)
-            guard Self.integer(object["schema"]) == 1, let number = Self.integer(object["incident"]), number > 0,
-                  let phase = Self.integer(object["phase"]), (0...1).contains(phase),
-                  let trigger = Self.integer(object["trigger"]), (1...6).contains(trigger),
-                  object["frames"] is [[String: Any]] else { throw DiagnosticReviewError.invalidCapture }
-            let run: String
-            if let raw = object["runID"] as? String {
-                guard let uuid = UUID(uuidString: raw) else { throw DiagnosticReviewError.invalidCapture }
-                run = uuid.uuidString
-            } else { run = "legacy" }
+        request.report(.listing,0,files.count)
+        for (index,file) in files.enumerated() {
+            try request.check()
+            let header:DiagnosticReviewCaptureHeader,bytes:Int,digest:String
+            if DiagnosticSharedStore.validName(file.lastPathComponent) {
+                let (value,_)=try DiagnosticSharedStore.readHeader(file)
+                header=DiagnosticReviewCaptureHeader(schema:1,trigger:value.trigger,incident:value.incident,phase:value.phase,runID:value.runID)
+                let verified=try DiagnosticArchiveIO.scan(file,maximum:Self.maximumFileBytes,check:request.check)
+                bytes=verified.bytes;digest=verified.digest
+            }else if let entry=catalog?.files[file.lastPathComponent] {
+                guard entry.header.valid,entry.bytes>=0,entry.bytes<=Self.maximumFileBytes,
+                      entry.digest.range(of:"^[0-9a-f]{64}$",options:.regularExpression) != nil else{throw DiagnosticReviewError.invalidCapture}
+                var info=stat()
+                guard lstat(file.path,&info)==0,info.st_mode&S_IFMT==S_IFREG,info.st_uid==getuid(),
+                      info.st_mode&0o077==0,info.st_size==entry.bytes else{throw DiagnosticReviewError.invalidCapture}
+                header=entry.header;bytes=entry.bytes;digest=entry.digest
+            }else{
+                // Compatibility for older snapshots: inspect one capture at a
+                // time, then release its full JSON instead of retaining it.
+                let data=try Self.read(file),object=try Self.object(data)
+                guard let value=DiagnosticReviewCaptureHeader.read(data),object["frames"] is [[String:Any]] else{throw DiagnosticReviewError.invalidCapture}
+                header=value;bytes=data.count;digest=SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined()
+            }
+            let number=header.incident,phase=header.phase,trigger=header.trigger
+            let run=header.runID.flatMap{UUID(uuidString:$0)?.uuidString} ?? "legacy"
             let id = run + ":\(number)"
-            let seconds = dates[file.lastPathComponent]
+            let seconds = dates[file.lastPathComponent] ?? (DiagnosticSharedStore.validName(file.lastPathComponent) ? (try? DiagnosticSharedStore.readHeader(file)).map{Double($0.0.milliseconds)/1000}:nil)
             let date = seconds.flatMap { $0.isFinite && $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
             var group = groups[id] ?? (number, date, trigger, [:])
             guard group.2 == trigger, group.3[phase] == nil else { throw DiagnosticReviewError.invalidCapture }
             if phase == 0 { group.1 = date }
-            group.3[phase] = DiagnosticReviewOriginal(filename: file.lastPathComponent, data: data,
-                                                     preview: try Self.capture(object, phase: phase))
+            group.3[phase] = DiagnosticReviewOriginal(owner:owner,filename:file.lastPathComponent,url:file,bytes:bytes,digest:digest,header:header)
             groups[id] = group
+            if (index+1)%64==0 || index+1==files.count{request.report(.listing,index+1,files.count)}
         }
         incidents = groups.map { key, group in
             DiagnosticReviewIncident(id: key, number: group.0, savedAt: group.1,
@@ -198,25 +325,141 @@ final class DiagnosticReviewSnapshot {
             if $0.number != $1.number { return $0.number > $1.number }
             return $0.id > $1.id
         }
+        let pendingURL=directory.appendingPathComponent("pending-export.json")
+        let listedIncidents=incidents
+        if FileManager.default.fileExists(atPath:pendingURL.path) {
+            let pending=try JSONDecoder().decode(DiagnosticPendingExport.self,from:Self.read(pendingURL))
+            guard pending.schema==1,pending.captures.count<=128,
+                  Set(pending.captures.map(\.file)).count==pending.captures.count,
+                  pending.captures.allSatisfy({ capture in
+                      DiagnosticSharedStore.validName(capture.file) &&
+                      listedIncidents.contains{incident in incident.id==capture.run+":"+String(capture.incident) && incident.originals[capture.phase]?.filename==capture.file}
+                  }),pending.journalFiles.allSatisfy({DiagnosticCriticalJournal.exportedName($0.key) && $0.value>0}),
+                  pending.unavailableSources.allSatisfy({["shared","legacy-and-journal"].contains($0)}) else{throw DiagnosticReviewError.invalidCapture}
+            pendingExport=pending
+        }else{pendingExport=nil}
         storageData = try Self.read(directory.appendingPathComponent("storage-status.json"))
         let status = try Self.object(storageData)
         guard Self.integer(status["schema"]) == 1, let values = status["status"] as? [String: Any] else { throw DiagnosticReviewError.invalidCapture }
         storage = Self.storageDocument(values)
+        var criticalFiles:[DiagnosticReviewFile]=[],sections:[DiagnosticReviewSection]=[],notices:[String]=[]
+        if let pendingExport {
+            if !pendingExport.unavailableSources.isEmpty{notices.append("원래 저장소의 일부 파일을 안전하게 읽을 수 없어 포함하지 못했습니다. 메모리 사본과 읽을 수 있는 자료만 포함하며, 기존 원본은 변경하지 않았습니다.")}
+        }
+        let issuesURL=directory.appendingPathComponent("storage-issues.json")
+        var storageIssues:DiagnosticStorageIssueSnapshot?
+        if FileManager.default.fileExists(atPath:issuesURL.path) {
+            let data=try Self.read(issuesURL),snapshot=try JSONDecoder().decode(DiagnosticStorageIssueSnapshot.self,from:data)
+            guard snapshot.isValid else{throw DiagnosticReviewError.invalidCapture}
+            storageIssues=snapshot
+            let fields=snapshot.issues.isEmpty ? [DiagnosticReviewField(label:"상태",value:"확인된 저장 문제 없음")]:snapshot.issues.map{
+                DiagnosticReviewField(label:$0.component.title,value:$0.cause.title+"\n"+$0.retry.message)
+            }
+            let section=DiagnosticReviewSection(title:"저장 재시도 상태 · 내보내기 준비 시점",fields:fields)
+            criticalFiles.append(DiagnosticReviewFile("storage-issues.json","저장 재시도 상태",original:data,preview:DiagnosticReviewDocument("저장 재시도 상태",[section])))
+            sections.append(section)
+        }
+        storageIssueSnapshot=storageIssues
+        func retryAdvice(_ components:Set<DiagnosticStorageIssue.Component>)->String {
+            storageIssues?.exportAdvice(for:components) ?? "이 자료만으로 자동 재시도 상태를 확인할 수 없습니다."
+        }
+        let criticalStatusURL=directory.appendingPathComponent("critical-storage-status.json")
+        if FileManager.default.fileExists(atPath:criticalStatusURL.path) {
+            let data=try Self.read(criticalStatusURL),status=try JSONDecoder().decode(DiagnosticCriticalJournal.Status.self,from:data)
+            guard [status.pendingErrors,status.pendingObservations,status.droppedErrors,status.droppedObservations,status.writeFailures,status.lastErrno,status.lastPolicy,status.writtenBytes,status.rotations].allSatisfy({$0>=0}) else{throw DiagnosticReviewError.invalidCapture}
+            if status.pendingErrors>0,pendingExport==nil{notices.append("중요 오류 기록이 아직 저장 대기 중입니다. 이 내보내기에 해당 오류의 전체 내용이 포함되지 않을 수 있습니다.\n"+retryAdvice([.criticalErrors,.termination]))}
+            if status.pendingObservations>0,pendingExport==nil{notices.append("일반 사건 기록이 아직 저장 대기 중입니다. 이 내보내기에 전체 내용이 포함되지 않을 수 있습니다.\n"+retryAdvice([.observations]))}
+            if status.droppedErrors>0{notices.append("오류 기록 대기 용량을 초과해 파일에 남지 못한 오류가 있습니다.")}
+            if status.droppedObservations>0{notices.append("일반 관측 기록 대기 용량을 초과해 파일에 남지 못한 관측이 있습니다.")}
+            let section=DiagnosticReviewSection(title:"사건 기록 저장 상태",fields:[
+                .init(label:"저장 대기 중인 오류 · 일반 사건",value:"\(status.pendingErrors) · \(status.pendingObservations)"),
+                .init(label:"대기 초과 오류 · 일반 사건 (누적)",value:"\(status.droppedErrors) · \(status.droppedObservations)"),
+                .init(label:"저장 실패 시도 (누적)",value:"\(status.writeFailures)")])
+            let document=DiagnosticReviewDocument("사건 기록 저장 상태",[section])
+            criticalFiles.append(DiagnosticReviewFile("critical-storage-status.json","사건 기록 저장 상태",original:data,preview:document))
+            sections.append(section)
+        }
+        let sharedURL=directory.appendingPathComponent("shared-storage-status.json")
+        if FileManager.default.fileExists(atPath:sharedURL.path) {
+            let data=try Self.read(sharedURL),stats=try JSONDecoder().decode(DiagnosticSharedStore.Stats.self,from:data)
+            if stats.pendingBytes>0,pendingExport==nil{notices.append("아직 저장 대기 중인 상세 기록은 이 내보내기에 포함되지 않습니다.\n"+retryAdvice([.detail]))}
+            if stats.rejected>0{notices.append("저장 대기 용량을 초과해 상세 기록을 받지 못한 이력이 있습니다. 모든 사건의 상세가 보관되어 있다고 보장할 수 없습니다.")}
+            if stats.incompleteFiles>0{notices.append("완료되지 않은 저장 파일이 있습니다. 해당 파일은 완성된 상세 기록에 포함되지 않습니다.")}
+            let document=DiagnosticReviewDocument("공유 상세 저장 상태",[.init(title:"저장과 중복 제거",fields:[
+                .init(label:"완료 · 대기 바이트",value:"\(stats.saved) · \(stats.pendingBytes)"),
+                .init(label:"새 관측 · 재사용 관측",value:"\(stats.storedFrames) · \(stats.reusedFrames)"),
+                .init(label:"실패 · 대기 초과 · 부분 파일",value:"\(stats.failures) · \(stats.rejected) · \(stats.incompleteFiles)"),
+                .init(label:"누적 파일 쓰기 바이트",value:"\(stats.writtenBytes)")])])
+            sharedStatus=DiagnosticReviewFile("shared-storage-status.json","공유 상세 저장 상태",original:data,preview:document)
+        }else{sharedStatus=nil}
+        let snapshotOwner=owner
+        for name in try FileManager.default.contentsOfDirectory(atPath:directory.path).filter(DiagnosticCriticalJournal.exportedName).sorted() {
+            let url=directory.appendingPathComponent(name)
+            guard FileManager.default.fileExists(atPath:url.path) else{continue}
+            try request.check()
+            try autoreleasepool {
+            let data=try Self.read(url)
+            let source=DiagnosticReviewSource(owner:snapshotOwner,url:url,bytes:data.count,digest:SHA256.hash(data:data).map{String(format:"%02x",$0)}.joined())
+            var count=0,omitted=0,dropped=[1:0,2:0]
+            var first:DiagnosticCriticalJournal.Event?,last:DiagnosticCriticalJournal.Event?
+            var recent:[DiagnosticCriticalJournal.Event]=[]
+            let scanned=DiagnosticCriticalLane.scan(data){event in
+                count+=1;if first==nil{first=event};last=event
+                if event.failure.stage == .captureDisposition && event.failure.code != 1{omitted+=1}
+                if event.failure.stage == .journalOverflow,[1,2].contains(event.failure.code){dropped[event.failure.code,default:0]+=event.context?.count ?? 0}
+                if recent.count==20{recent.removeFirst()};recent.append(event)
+            }
+            guard let decoded=scanned else{
+                notices.append("해석할 수 없는 사건 기록이 있습니다. 해당 원본은 그대로 포함합니다.")
+                let document=DiagnosticReviewDocument("불완전한 최소 사건 기록",[.init(title:"부분 저장",fields:[.init(label:"상태",value:"파일 머리말을 읽을 수 없습니다. 원본 바이트를 보존합니다.")])])
+                criticalFiles.append(DiagnosticReviewFile(name,"불완전한 최소 사건 기록",source:source,preview:document));sections+=document.sections;return
+            }
+            var fields:[DiagnosticReviewField]=[.init(label:"개별 사건 수",value:"\(count)"),
+                .init(label:"상세 저장 대기·실패 기록",value:"\(omitted)"),
+                .init(label:"해석하지 못한 부분 기록",value:"\(decoded.incomplete)"),
+                .init(label:"보관 구간 번호",value:"\(decoded.generation)")]
+            if decoded.incomplete>0{notices.append("일부 사건 기록이 불완전합니다. 해석하지 못한 부분도 원본에 그대로 포함합니다.")}
+            if let first,let last {
+                fields.append(.init(label:"최초 · 최종 기록 시각 (UTC 밀리초)",value:"\(first.milliseconds) · \(last.milliseconds)"))
+            }
+            for code in [1,2] {
+                let dropped=dropped[code,default:0]
+                if dropped>0{notices.append(code==1 ? "오류 기록 대기 용량을 초과해 파일에 남지 못한 오류가 있습니다.":"일반 관측 기록 대기 용량을 초과해 파일에 남지 못한 관측이 있습니다.")}
+                if dropped>0{fields.append(.init(label:code==1 ? "대기 용량 초과로 파일에 남지 못한 오류":"대기 용량 초과로 파일에 남지 못한 일반 관측",value:"\(dropped)"))}
+            }
+            let summary=DiagnosticReviewSection(title:"최소 사건 기록",fields:fields)
+            sections.append(summary)
+            let recentSections=recent.map{event in
+                DiagnosticReviewSection(title:"사건 \(event.sequence) · 단계 \(event.failure.stage.rawValue)",fields:[
+                    .init(label:"실행 · 시각",value:"\(event.run) · \(event.milliseconds)"),
+                    .init(label:"영역 · 코드 · errno",value:"\(event.failure.domain.rawValue) · \(event.failure.code) · \(event.failure.underlyingPOSIX)"),
+                    .init(label:"상세 사건 · 첫 입력 관측 구간",value:"\(event.context?.incident ?? 0) · \(event.context?.episode ?? 0)")])
+            }
+            let preview=DiagnosticReviewDocument("최소 사건 기록 · 최근 20건 미리보기",[summary]+recentSections)
+            criticalFiles.append(DiagnosticReviewFile(name,"최소 사건 기록",source:source,preview:preview))
+            }
+        }
+        self.criticalFiles=criticalFiles
+        critical=sections.isEmpty ? nil:DiagnosticReviewDocument("최소 사건 기록",sections)
+        self.exportWarnings=notices
+        owner.owned=true
     }
-    deinit { try? FileManager.default.removeItem(at: directory) }
 
-    private static func read(_ url: URL) throws -> Data {
+    fileprivate static func read(_ url: URL) throws -> Data {
         let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
         guard fd >= 0 else { throw DiagnosticReviewError.invalidCapture }
         defer { close(fd) }
         var info = stat()
         guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(),
-              info.st_mode & 0o077 == 0, info.st_size >= 0, info.st_size <= maximumFileBytes,
-              let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maximumFileBytes + 1),
-              data.count == Int(info.st_size) else { throw DiagnosticReviewError.invalidCapture }
+              info.st_mode & 0o077 == 0, info.st_size >= 0, info.st_size <= maximumFileBytes else { throw DiagnosticReviewError.invalidCapture }
+        // A failed first journal write may leave a real zero-byte file. Keep
+        // that original and show the incomplete-header notice instead of
+        // hiding every other record behind a failed snapshot load.
+        let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: maximumFileBytes + 1) ?? Data()
+        guard data.count == Int(info.st_size) else { throw DiagnosticReviewError.invalidCapture }
         return data
     }
-    private static func object(_ data: Data) throws -> [String: Any] {
+    fileprivate static func object(_ data: Data) throws -> [String: Any] {
         guard let value = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw DiagnosticReviewError.invalidCapture
         }
@@ -233,11 +476,14 @@ final class DiagnosticReviewSnapshot {
     }
     static func triggerTitle(_ trigger: Int) -> String {
         [1: "방금 발생한 문제 기록", 2: "입력 처리 지연 관측", 3: "접근성 조회 지연 관측",
-         4: "본문 길이 감소 관측", 5: "전환 대기 중단", 6: "자동 보정 시작"][trigger] ?? "알 수 없는 기록"
+         4: "본문 길이 감소 관측", 5: "전환 대기 중단", 6: "자동 보정 시작", 7: "공백 처리 관측", 8: "첫 입력 상세 관측"][trigger] ?? "알 수 없는 기록"
     }
-    private static func capture(_ object: [String: Any], phase: Int) throws -> DiagnosticReviewDocument {
-        let frames = object["frames"] as! [[String: Any]]
-        guard frames.count <= 16384 else { throw DiagnosticReviewError.invalidCapture }
+    fileprivate static func capture(_ object: [String: Any], phase: Int,
+        enumerate: ((([String:Any])throws->Void)throws->Void)? = nil) throws -> DiagnosticReviewDocument {
+        let enumerate = enumerate ?? {visit in
+            guard let frames=object["frames"] as? [[String:Any]],frames.count<=65536 else{throw DiagnosticReviewError.invalidCapture}
+            for frame in frames{try visit(frame)}
+        }
         var counts: [String: Int] = [:]
         var maxCallback: Int?, maxRead: Int?
         var measuredCPU = 0, maxCPU = 0
@@ -264,7 +510,10 @@ final class DiagnosticReviewSnapshot {
                          21: "경계 변경으로 인계 불허", 22: "인계할 이력 없음", 23: "인계 기한 초과", 24: "본문 불일치로 인계 불허",
                          25: "검증한 상태 인계", 26: "수동 변환 중", 27: "키보드 설정 중", 28: "첫 자음 보정 중", 29: "첫 자음 처리 예약 중",
                          30: "초기 관측 미완료", 31: "입력 관측 허용"]
-        for frame in frames {
+        var frameCount=0
+        try enumerate { frame in
+            frameCount+=1
+            guard frameCount<=65536 else{throw DiagnosticReviewError.invalidCapture}
             let kind = integer(frame["kind"]) ?? 0, code = integer(frame["category"]) ?? 0
             let duration = integer(frame["durationMicros"])
             let validWall = (frame["workEvidence"] as? [String: Any])?["clockValid"] as? Bool != false
@@ -352,11 +601,18 @@ final class DiagnosticReviewSnapshot {
             } ?? "용량 미확인"
             return count + " · " + bytes
         }
-        let issues = [("limited", "한도로 저장 생략"), ("retired", "기한 경과로 저장 생략"),
+        var issues = [("limited", "한도로 저장 생략"), ("retired", "기한 경과로 저장 생략"),
                       ("unavailable", "저장 불가"), ("encodingFailures", "진단 파일 생성 실패"),
                       ("statusWriteFailures", "저장 상태 기록 실패")].compactMap { key, label -> DiagnosticReviewField? in
             guard let count = integer(status[key]) else { return .init(label: label, value: "미확인") }
             return count > 0 ? .init(label: label, value: "\(count)회") : nil
+        }
+        if let budget=status["writeBudget"] as? [String:Any] {
+            for (key,label) in [("suppressedAutomatic","누적 쓰기 한도로 자동 기록 생략"),
+                                ("suppressedManual","누적 쓰기 한도로 수동 기록 생략"),
+                                ("persistenceFailures","쓰기 예산 저장 실패")] {
+                if let count=integer(budget[key]),count>0{issues.append(.init(label:label,value:"\(count)회"))}
+            }
         }
         return DiagnosticReviewDocument("저장 상태", [
             .init(title: "보관 중인 파일", fields: [
@@ -364,22 +620,17 @@ final class DiagnosticReviewSnapshot {
             .init(title: "저장 실패·생략 내역 (누적)", fields: issues.isEmpty
                 ? [.init(label: "저장 실패·생략", value: "기록된 내역 없음")] : issues)])
     }
-    func files(selected: Set<String>, environment: DiagnosticReviewEnvironment) throws -> [DiagnosticReviewFile] {
-        let chosen = incidents.filter { selected.contains($0.id) }
-        guard (!chosen.isEmpty || pendingMetadata), chosen.count == selected.count else { throw DiagnosticReviewError.emptySelection }
-        guard pendingOnly || chosen.count <= Self.selectionLimit else { throw DiagnosticReviewError.tooManySelections }
+    func files(selected: Set<String>, environment: DiagnosticReviewEnvironment,request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest(),allPending:Bool=false) throws -> [DiagnosticReviewFile] {
+        try request.check()
+        if allPending && !hasPendingCopies { throw DiagnosticReviewError.emptySelection }
+        let available = allPending ? pendingIncidents : incidents
+        let chosen = available.filter { selected.contains($0.id) }
+        guard (!chosen.isEmpty || !criticalFiles.isEmpty), chosen.count == selected.count else { throw DiagnosticReviewError.emptySelection }
+        guard allPending ? selected==pendingIncidentIDs:chosen.count <= Self.selectionLimit else { throw DiagnosticReviewError.tooManySelections }
+        var warnings=exportWarnings
+        if chosen.contains(where:{!$0.complete}){warnings.append("선택한 기록 중 발생 전 또는 후 기록이 없는 항목이 있습니다. 보관된 부분만 포함합니다.")}
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ko_KR"); formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        var scope: [DiagnosticReviewSection] = []
-        if pendingOnly {
-            let phases = chosen.reduce(0) { $0 + $1.originals.count }
-            let details = "상세 기록 " + String(phases) + "개 구간"
-            let status = pendingMetadata ? "저장 상태 기록 1개" : "저장 상태 기록 0개"
-            scope.append(.init(title: "대기 기록 내보내기", fields: [
-                .init(label: "이번 ZIP의 메모리 사본", value: details + " · " + status),
-                .init(label: "저장 재시도", value: "한Q를 계속 사용하면 원래 저장소에 자동으로 다시 저장합니다. ZIP을 내보낸 뒤에도 저장에 성공할 때까지 대기합니다.")
-            ]))
-        }
-        let preview = DiagnosticReviewDocument("요약", scope + [
+        let preview = DiagnosticReviewDocument("요약", [
             .init(title: "선택한 기록", fields: [.init(label: "기록 수", value: "\(chosen.count)건")])
         ] + chosen.enumerated().map { index, incident in
             let phases = incident.complete ? "발생 전·후 모두 있음"
@@ -389,16 +640,86 @@ final class DiagnosticReviewSnapshot {
                 .init(label: "전후 기록", value: phases)])
         })
         var files = [DiagnosticReviewFile(summary: preview), try DiagnosticReviewFile(environment: environment)]
+        var dependencies:[String:DiagnosticArchiveReader.FileEvidence]=[:]
         for (index, incident) in chosen.enumerated() {
             for phase in [0, 1] {
                 if let original = incident.originals[phase] {
-                    files.append(DiagnosticReviewFile(original.filename, "사건 \(index + 1) · \(original.preview.title)",
-                        original: original.data, preview: original.preview))
+                    try request.check()
+                    let reviewed=try original.review(request:request)
+                    warnings+=reviewed.document.exportWarnings
+                    for (name,evidence) in reviewed.dependencies {
+                        guard dependencies[name].map({$0==evidence}) ?? true else{throw DiagnosticReviewError.invalidCapture}
+                        dependencies[name]=evidence
+                    }
+                    files.append(DiagnosticReviewFile(original.filename, "사건 \(index + 1) · \(reviewed.document.title)",
+                        source:original.source,preview:reviewed.document))
                 }
             }
         }
+        var included=Set(files.map(\.path))
+        for name in dependencies.keys.sorted() where included.insert(name).inserted {
+            try request.check()
+            let url=directory.appendingPathComponent(name)
+            let verified=dependencies[name]!
+            let source=DiagnosticReviewSource(owner:owner,url:url,bytes:verified.bytes,digest:verified.digest)
+            try source.verify(request)
+            files.append(DiagnosticReviewFile(name,"공유 전후 관측",source:source,preview:DiagnosticReviewDocument("공유 전후 관측",[.init(title:"함께 저장하는 자료",fields:[.init(label:"내용",value:"선택한 사건을 복원하는 공유 관측과 메타데이터입니다. 공유 구간과 공통 정보에 필요한 다른 사건의 일부 정보가 포함될 수 있습니다.")])]),sharedDependency:true))
+        }
+        let selectedOriginals=chosen.flatMap{Array($0.originals.values)}.map(\.filename).sorted()
+        let sharedDependencies=files.map(\.path).filter{DiagnosticSharedStore.validName($0) && !selectedOriginals.contains($0)}.sorted()
+        if !sharedDependencies.isEmpty || selectedOriginals.contains(where:DiagnosticSharedStore.validName){
+            let manifest=try JSONSerialization.data(withJSONObject:["schema":1,"captures":selectedOriginals,"sharedDependencies":sharedDependencies],options:[.sortedKeys])
+            files.append(DiagnosticReviewFile("selection-manifest.json","선택한 원본과 공유 자료",original:manifest,preview:DiagnosticReviewDocument("선택한 원본과 공유 자료",[.init(title:"내보내기 구성",fields:[.init(label:"선택한 원본 파일",value:selectedOriginals.joined(separator:"\n")),.init(label:"공유 자료 수",value:"\(sharedDependencies.count)")])])))
+        }
+        if let sharedStatus{files.append(sharedStatus)}
+        if var pending=pendingExport {
+            let selectedNames=Set(selectedOriginals)
+            pending.captures=pending.captures.filter{selectedNames.contains($0.file)}
+            let data=try JSONEncoder().encode(pending)
+            let hasCopies = !pending.captures.isEmpty || !pending.journalFiles.isEmpty
+            let title=hasCopies ? "아직 앱에 저장되지 않은 기록":"포함하지 못한 자료"
+            var fields:[DiagnosticReviewField]=[]
+            if hasCopies {
+                fields.append(.init(label:"포함한 기록",value:"아직 앱에 저장되지 않은 기록을 이번 ZIP에 포함했습니다."))
+                if !pending.captures.isEmpty{fields.append(.init(label:"상세 구간",value:"\(pending.captures.count)개"))}
+                if !pending.journalFiles.isEmpty{fields.append(.init(label:"사건 기록",value:"\(pending.journalFiles.values.reduce(0,+))개"))}
+                var components:Set<DiagnosticStorageIssue.Component> = pending.captures.isEmpty ? []:[.detail]
+                for name in pending.journalFiles.keys {
+                    if name.hasPrefix("critical-memory-v3-errors-"){components.insert(.criticalErrors)}
+                    else if name.hasPrefix("critical-memory-v3-observations-"){components.insert(.observations)}
+                    else if name.hasPrefix("critical-memory-v3-terminal-"){components.insert(.termination)}
+                    else{components.formUnion([.criticalErrors,.observations,.termination])}
+                }
+                let states=storageIssueSnapshot?.issues.filter{components.contains($0.component)} ?? []
+                let retry=states.isEmpty ? "이 자료만으로 자동 재시도 상태를 확인할 수 없습니다.":states.map{$0.component.title+": "+$0.retry.message}.joined(separator:"\n")
+                fields.append(.init(label:"앱의 저장 상태",value:retry))
+                warnings.append("아직 앱에 저장되지 않은 상세 구간 \(pending.captures.count)개와 사건 기록 \(pending.journalFiles.values.reduce(0,+))개를 이번 ZIP에 포함했습니다.\n"+retry)
+            }
+            if !pending.unavailableSources.isEmpty{fields.append(.init(label:"빠진 자료",value:"원래 저장소에서 읽지 못한 파일이 있습니다. 읽을 수 있는 자료와 메모리에 남은 사본만 포함했습니다."))}
+            var file=DiagnosticReviewFile("pending-export.json",title,original:data,preview:DiagnosticReviewDocument(title,[.init(title:"내보내기에 포함한 범위",fields:fields)]))
+            file.archiveOnly = !hasCopies && pending.unavailableSources.isEmpty
+            files.append(file)
+        }
+        if allPending {
+            let pendingFiles = pendingExport?.journalFiles ?? [:]
+            files += criticalFiles.filter { pendingFiles[$0.path] != nil || $0.path == "storage-issues.json" || $0.path == "critical-storage-status.json" }
+        } else {
+            files.append(contentsOf: criticalFiles)
+        }
         files.append(DiagnosticReviewFile("storage-status.json", "저장 상태", original: storageData, preview: storage))
+        var seen=Set<String>();warnings=warnings.filter{seen.insert($0).inserted}
+        let notes=warnings.isEmpty ? []:[DiagnosticReviewSection(title:"포함 범위 안내",fields:warnings.map{.init(label:"확인된 제한",value:$0)})]
+        files[0]=DiagnosticReviewFile(summary:DiagnosticReviewDocument(preview.title,notes+preview.sections,exportWarnings:warnings))
         return files
+    }
+    fileprivate static func coverageWarnings(_ value:[String:Any],phase:Int)->[String] {
+        var result:[String]=[]
+        if let p=value["capturePreservation"] as? [String:Any],phase==1 {
+            if (integer(p["postOmittedFrames"]) ?? 0)>0{result.append("선택한 기록에 용량 제한으로 담지 못한 후속 관측이 있습니다.")}
+            if p["endedOnShutdown"] as? Bool == true{result.append("앱 종료로 후속 기록 구간이 짧아진 항목이 있습니다.")}
+        }
+        if let coverage=value["coverage"] as? [String:Any],(integer(coverage["sequenceGaps"]) ?? 0)>0{result.append("선택한 기록의 관측 순번에 공백이 있습니다. 실제 키 입력의 누락을 뜻하지는 않습니다.")}
+        return result
     }
 }
 
@@ -408,31 +729,38 @@ final class DiagnosticReviewArchive {
     let files: [DiagnosticReviewFile]
     let bytes: Int
     let sourceBytes: Int
-    private let digest: Data
-    init(files: [DiagnosticReviewFile]) throws {
+    var warningMessage:String? {
+        let warnings=files.first?.previewDocument?.exportWarnings ?? []
+        return warnings.isEmpty ? nil:warnings.joined(separator:"\n")
+    }
+    private let digest: String
+    init(files: [DiagnosticReviewFile],request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest()) throws {
+        try request.check()
         guard !files.isEmpty, Set(files.map(\.path)).count == files.count,
               files.allSatisfy({ file in
                   !file.path.hasPrefix("/") && !file.path.hasSuffix("/") &&
                   file.path.split(separator: "/", omittingEmptySubsequences: false).allSatisfy { !$0.isEmpty && $0 != "." && $0 != ".." }
               }) else { throw DiagnosticReviewError.invalidArchive }
-        self.files = files; sourceBytes = files.reduce(0) { $0 + $1.data.count }
+        self.files = files; sourceBytes = files.reduce(0) { $0 + $1.bytes }
         directory = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-ZIP-" + UUID().uuidString)
         url = directory.appendingPathComponent("진단기록.zip")
         let fm = FileManager.default
         do {
             try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            let space=try fm.attributesOfFileSystem(forPath:directory.path)[.systemFreeSize] as? NSNumber
+            guard let space,space.uint64Value>=UInt64(sourceBytes)*2+256*1024*1024 else{throw DiagnosticLogExport.Failure.insufficientSpace}
             let contents = directory.appendingPathComponent("HanQ-Diagnostics")
             try fm.createDirectory(at: contents, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
             for file in files {
+                try request.check()
                 let target = contents.appendingPathComponent(file.path)
                 try fm.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-                try file.data.write(to: target, options: .withoutOverwriting)
-                try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: target.path)
+                try file.copy(to:target,request:request)
             }
-            try DiagnosticLogExport.compress(contents, to: url)
+            try DiagnosticLogExport.compress(contents, to: url,request:request)
             try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
-            bytes = try fm.attributesOfItem(atPath: url.path)[.size] as? Int ?? 0
-            digest = Data(SHA256.hash(data: try Data(contentsOf: url)))
+            let verified=try DiagnosticArchiveIO.scan(url,maximum:Int.max,check:request.check)
+            bytes=verified.bytes;digest=verified.digest
         } catch { try? fm.removeItem(at: directory); throw error }
     }
     deinit { try? FileManager.default.removeItem(at: directory) }
@@ -441,10 +769,8 @@ final class DiagnosticReviewArchive {
         let fm = FileManager.default
         let temporary = destination.deletingLastPathComponent().appendingPathComponent(".HanQ-Review-" + UUID().uuidString)
         defer { try? fm.removeItem(at: temporary) }
-        let data = try Data(contentsOf: url)
-        guard data.count == bytes, !data.isEmpty, Data(SHA256.hash(data: data)) == digest else { throw DiagnosticReviewError.invalidArchive }
-        try data.write(to: temporary, options: .withoutOverwriting)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: temporary.path)
+        guard bytes>0 else{throw DiagnosticReviewError.invalidArchive}
+        try DiagnosticArchiveIO.copy(url,to:temporary,bytes:bytes,digest:digest)
         guard rename(temporary.path, destination.path) == 0 else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno)) }
     }
 }

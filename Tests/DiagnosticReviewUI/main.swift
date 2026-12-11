@@ -14,7 +14,7 @@ let fm = FileManager.default
 let root = fm.temporaryDirectory.appendingPathComponent("hanq-review-ui-" + UUID().uuidString)
 try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 defer { try? fm.removeItem(at: root) }
-let store = DiagnosticLogStore(directory: root.appendingPathComponent("store"), policy: .incidentDefault)
+let store = LegacyFixtureStore(directory: root.appendingPathComponent("store"), policy: .incidentDefault)
 let run = UUID().uuidString
 for incident in 1...12 {
     for phase in 0...1 {
@@ -190,6 +190,37 @@ check(!saveButton.isEnabled, "empty selection disables saving")
 checkbox(0).performClick(nil)
 awaitFiles(5)
 check(fileTable.numberOfRows == 5 && saveButton.isEnabled && selectionLabel?.stringValue == "선택한 기록 1/5건", "new selection replaces stale async results and enables saving without capacity gate")
+// Keep the general export available when the only saved data is its event journal.
+let eventsOnlyURL = root.appendingPathComponent("events-only-snapshot")
+let journalURL = root.appendingPathComponent("journal-source")
+for directory in [eventsOnlyURL, journalURL] {
+    try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+}
+try Data("{}".utf8).write(to: eventsOnlyURL.appendingPathComponent("review-dates.json"))
+try fm.copyItem(at: snapshotURL.appendingPathComponent("storage-status.json"),
+                to: eventsOnlyURL.appendingPathComponent("storage-status.json"))
+let journal = DiagnosticCriticalJournal(directory: journalURL)
+journal.record(.policy(.incidentTrigger, 3), observation: true)
+check(journal.flush(timeout: 5), "minimum event reaches the storage journal")
+let journalFD = open(journalURL.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+check(journalFD >= 0, "designated journal opens")
+let expectedEvents = try DiagnosticCriticalJournal.readFiles(journalFD)
+close(journalFD)
+check(expectedEvents.count == 1, "one nonempty journal segment")
+for (name, data) in expectedEvents {
+    try data.write(to: eventsOnlyURL.appendingPathComponent(name))
+}
+let eventsOnly = try DiagnosticReviewSnapshot(directory: eventsOnlyURL)
+let minimumFiles = try eventsOnly.files(selected: [], environment: environment)
+controller.install(eventsOnly)
+awaitFiles(minimumFiles.count)
+check(eventsOnly.incidents.isEmpty && controller.hasRecords, "zero detailed incidents still have a minimum event")
+check(selectionLabel?.stringValue == "선택한 기록 0/5건" && saveButton.isEnabled, "minimum event enables general export with zero selections")
+check(views.compactMap { $0 as? NSTextField }.contains { $0.stringValue.contains("최소 사건 기록 포함") }, "count explains the included event")
+let journalFile = minimumFiles.first { $0.path == expectedEvents[0].0 }
+let exportedEvent = try journalFile?.data
+check(exportedEvent == expectedEvents[0].1, "minimum-event export preserves journal bytes")
+
 controller.close()
 check(fm.fileExists(atPath: root.appendingPathComponent("store").path), "close preserves original store")
 
@@ -203,7 +234,21 @@ check(hidden.window!.isVisible == false, "hidden review fixture does not show or
 hidden.load(from: trace)
 let hiddenDeadline = Date().addingTimeInterval(5)
 while hiddenFiles.numberOfRows == 0 && Date() < hiddenDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
-check(hiddenFiles.numberOfRows == 5, "loading survives hidden/minimized review and collection OFF")
+var hiddenSnapshot: Result<DiagnosticReviewSnapshot, Error>?
+DiagnosticReviewController.loadSnapshot(from: trace) { hiddenSnapshot = $0 }
+let snapshotDeadline = Date().addingTimeInterval(5)
+while hiddenSnapshot == nil && Date() < snapshotDeadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
+check(hiddenSnapshot != nil, "independent review of the stopped trace completes")
+let reference = try hiddenSnapshot!.get()
+check(reference.incidents.count == 1 && reference.incidents[0].complete, "stopped trace contains both phases of the marked incident")
+let expectedPaths = try reference.files(selected: [reference.incidents[0].id], environment: environment).filter { !$0.archiveOnly }.map(\.path)
+let visiblePaths = (0..<hiddenFiles.numberOfRows).compactMap { row -> String? in
+    guard let cell = hidden.tableView(hiddenFiles, viewFor: hiddenFiles.tableColumns[0], row: row) else { return nil }
+    return descendants(cell).compactMap { ($0 as? NSTextField)?.toolTip }.first
+}
+let hiddenPreview = descendants(hidden.window!.contentView!).compactMap { $0 as? NSTextView }.first!
+check(hidden.hasRecords && hiddenPreview.string.contains("발생 전·후 모두 있음"), "hidden review presents both phases while collection is off")
+check(visiblePaths == expectedPaths, "hidden review lists exactly the selected files and their shared dependencies")
 hidden.close()
 let cancelled = DiagnosticReviewController(environment: environment)
 let cancelledTable = descendants(cancelled.window!.contentView!).compactMap { $0 as? NSTableView }.first { $0.numberOfColumns == 1 }!

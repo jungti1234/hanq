@@ -15,18 +15,24 @@ final class TestClock {
     func advance() { lock.lock(); value += 11; lock.unlock() }
 }
 let fm = FileManager.default
-let root = fm.temporaryDirectory.appendingPathComponent("hanq-review-integration-" + UUID().uuidString)
-try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-defer { try? fm.removeItem(at: root) }
+let isWriter = CommandLine.arguments.count == 3 && CommandLine.arguments[1] == "--write-before-restart"
+let root = isWriter ? URL(fileURLWithPath: CommandLine.arguments[2]) : fm.temporaryDirectory.appendingPathComponent("hanq-review-integration-" + UUID().uuidString)
+if !isWriter { try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700]) }
+defer { if !isWriter { try? fm.removeItem(at: root) } }
 let directory = root.appendingPathComponent("source")
 let clock = TestClock()
 let policy = DiagnosticLogRetentionPolicy(maximumAutomaticFiles: 4, maximumAutomaticBytes: 1_000_000, maximumManualBytes: 1_000_000)
-let trace = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
 func manifest(_ directory: URL) throws -> [String: Data] {
-    Dictionary(uniqueKeysWithValues: try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil).map {
-        ($0.lastPathComponent, Data(SHA256.hash(data: try Data(contentsOf: $0))))
-    })
+    var result:[String:Data]=[:]
+    for case let file as URL in fm.enumerator(at:directory,includingPropertiesForKeys:[.isRegularFileKey])! {
+        if try file.resourceValues(forKeys:[.isRegularFileKey]).isRegularFile==true {
+            result[String(file.path.dropFirst(directory.path.count+1))]=Data(SHA256.hash(data:try Data(contentsOf:file)))
+        }
+    }
+    return result
 }
+func originalPayload(_ name:String)->Bool {name.hasSuffix(".hqdiag") || name.hasPrefix("incident-") || name=="storage-status.json"}
+
 func snapshot(_ trace: InputIncidentTrace, to directory: URL, review: Bool = true) throws {
     let done = DispatchSemaphore(value: 0)
     var result: Result<Void, Error>?
@@ -39,14 +45,33 @@ func complete(_ trace: InputIncidentTrace, automatic: Bool = false) {
     if automatic { trace.captureForTest(.callbackDelay) } else { trace.mark() }
     trace.flush(); trace.finishCaptureWindowsForTest(); trace.flush()
 }
+if !isWriter {
+    let child = Process()
+    child.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
+    child.arguments = ["--write-before-restart",root.path]
+    try child.run()
+    child.waitUntilExit()
+    check(child.terminationReason == .exit && child.terminationStatus == 0, "first writer finished and released its exclusive store")
+    let restarted = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
+    restarted.flush(); complete(restarted)
+    let afterRestart = root.appendingPathComponent("restarted")
+    try snapshot(restarted, to: afterRestart)
+    let restored = try DiagnosticReviewSnapshot(directory: afterRestart)
+    check(restored.incidents.filter(\.manual).count == 3, "persistent collection resumes and preserves manual pairs after review/restart")
+    restarted.stopAndFlush()
+    print("PASS: process restart and exact review checks",checks)
+    try fm.removeItem(at: root)
+    exit(0)
+}
+let trace = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
 trace.context()
 let read = trace.beginRead(.mismatchAX)
 trace.endRead(.mismatchAX, read)
 trace.mark(); trace.flush()
 let pending = try manifest(directory)
-let pendingFiles = pending.keys.filter { $0.hasPrefix("incident-") }.count
-check((1...2).contains(pendingFiles) && pending.keys.contains { $0.hasPrefix("incident-1-0-") }, "real pre-capture exists before export (observed \(pendingFiles), total \(pending.count))")
-print("INFO: review integration starts with \(pendingFiles) capture files (one means post is pending)")
+let pendingFiles = pending.keys.filter { $0.hasSuffix(".hqdiag") && (try? DiagnosticSharedStore.readHeader(directory.appendingPathComponent($0)).0.role) != 1 }.count
+check(pendingFiles==1 || pendingFiles==2, "normal capture persists pre before post closure (observed \(pendingFiles), total \(pending.count))")
+print("INFO: review integration starts with \(pendingFiles) capture files (one means the post is pending)")
 DispatchQueue.global().asyncAfter(deadline: .now() + 0.1) { trace.finishCaptureWindowsForTest() }
 let firstURL = root.appendingPathComponent("first")
 try snapshot(trace, to: firstURL)
@@ -57,8 +82,8 @@ let original = try manifest(directory)
 let copyURL = root.appendingPathComponent("copy")
 try snapshot(trace, to: copyURL)
 check(try manifest(directory) == original, "review snapshot does not change captures, ownership index or storage status")
-for name in original.keys where name.hasPrefix("incident-") {
-    check(try Data(contentsOf: directory.appendingPathComponent(name)) == Data(contentsOf: copyURL.appendingPathComponent(name)), "real review copy preserves each source payload")
+for name in original.keys where name.hasPrefix("Shared-v1/") && name.hasSuffix(".hqdiag") {
+    check(try Data(contentsOf: directory.appendingPathComponent(name)) == Data(contentsOf: copyURL.appendingPathComponent(URL(fileURLWithPath:name).lastPathComponent)), "real review copy preserves each source payload")
 }
 let frozen = try manifest(firstURL)
 let env = DiagnosticReviewEnvironment(
@@ -67,16 +92,16 @@ let env = DiagnosticReviewEnvironment(
     diagnosticsEnabled: true, inputMonitoringEnabled: true, cachedAccessibilityPermission: true, updateRestricted: false)
 let selected = Set(first.incidents.map(\.id))
 let archive = try DiagnosticReviewArchive(files: first.files(selected: selected, environment: env))
-for file in archive.files where file.path.hasPrefix("incident-") || file.path == "storage-status.json" {
+for file in archive.files where originalPayload(file.path) {
     check(try file.data == Data(contentsOf: firstURL.appendingPathComponent(file.path)), "real writer payload is exported byte-for-byte with original name")
 }
 for _ in 0..<3 { complete(trace, automatic: true) }
 let active = root.appendingPathComponent("active")
 try snapshot(trace, to: active)
 let stored = try DiagnosticReviewSnapshot(directory: active)
-check(stored.incidents.filter { !$0.manual }.count == 2, "automatic retention still rotates whole pairs at its own file quota")
-check(stored.incidents.filter(\.manual).count == 1, "automatic rotation preserves the existing manual incident")
-check(try manifest(firstURL) == frozen, "live collection and rotation do not mutate the reviewed snapshot")
+check(stored.incidents.filter { !$0.manual }.count == 3, "current shared writer retains all recent automatic pairs despite the retired file quota")
+check(stored.incidents.filter(\.manual).count == 1, "new automatic captures preserve the existing manual incident")
+check(try manifest(firstURL) == frozen, "live collection do not mutate the reviewed snapshot")
 let exported = root.appendingPathComponent("saved.zip")
 try archive.save(to: exported)
 check(try Data(contentsOf: exported) == Data(contentsOf: archive.url), "selected ZIP remains exact after ongoing live captures")
@@ -85,11 +110,11 @@ let unzip = Process(); unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditt
 unzip.arguments = ["-x", "-k", exported.path, extracted.path]
 try unzip.run(); unzip.waitUntilExit()
 check(unzip.terminationStatus == 0, "real writer ZIP extracts")
-for file in archive.files where file.path.hasPrefix("incident-") || file.path == "storage-status.json" {
-    check(try Data(contentsOf: extracted.appendingPathComponent("HanQ-Diagnostics").appendingPathComponent(file.path)) == Data(contentsOf: firstURL.appendingPathComponent(file.path)), "extracted original remains exact after collection and rotation")
+for file in archive.files where originalPayload(file.path) {
+    check(try Data(contentsOf: extracted.appendingPathComponent("HanQ-Diagnostics").appendingPathComponent(file.path)) == Data(contentsOf: firstURL.appendingPathComponent(file.path)), "extracted original remains exact after collection")
 }
 let decoder = Process(); decoder.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-decoder.arguments = ["summarize-input-incident.py"] + archive.files.filter { $0.path.hasPrefix("incident-") || $0.path == "storage-status.json" }.map {
+decoder.arguments = ["summarize-input-incident.py"] + archive.files.filter { originalPayload($0.path) }.map {
     extracted.appendingPathComponent("HanQ-Diagnostics").appendingPathComponent($0.path).path
 }
 decoder.standardOutput = FileHandle.nullDevice
@@ -113,76 +138,84 @@ check(!trace.enabled && afterOffReview == beforeOffReview, "collection-OFF revie
 let legacy = root.appendingPathComponent("legacy-export")
 try snapshot(trace, to: legacy, review: false)
 check(!fm.fileExists(atPath: legacy.appendingPathComponent("review-dates.json").path), "legacy full export keeps its original file set")
-let restarted = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
-restarted.flush(); complete(restarted)
-let afterRestart = root.appendingPathComponent("restarted")
-try snapshot(restarted, to: afterRestart)
-let restored = try DiagnosticReviewSnapshot(directory: afterRestart)
-check(restored.incidents.filter(\.manual).count == 3, "persistent collection resumes and preserves manual pairs after review/restart")
-restarted.stopAndFlush()
+// A memory rescue has its own file names. Compare the standalone ZIP bytes,
+// then compare decoded content to the eventual on-disk shared captures.
 func checkPendingRecoveryArchive() throws {
     let store = root.appendingPathComponent("pending-recovery")
     let writer = InputIncidentTrace(destination: store, persistentOwnership: true, clock: clock.now)
     complete(writer)
-    let historical = try manifest(store).filter { $0.key.hasPrefix("incident-") }
-    check(historical.count == 2, "historical pair exists before a failed save")
-    check(chmod(store.path, 0o500) == 0, "make only the fixture store read-only")
-    defer { _ = chmod(store.path, 0o700); writer.stopAndFlush() }
-    for _ in 0..<4 { complete(writer) }
-    for _ in 0..<5 { complete(writer, automatic: true) }
-
-    func review(pending: Bool) throws -> DiagnosticReviewSnapshot {
-        let directory = root.appendingPathComponent(UUID().uuidString)
-        let done = DispatchSemaphore(value: 0)
-        var result: Result<Void, Error>?
-        writer.prepareExport(to: directory, reviewMetadata: true, pendingOnly: pending) {
-            result = $0
-            done.signal()
+    let shared = store.appendingPathComponent(DiagnosticSharedStore.directoryName, isDirectory: true)
+    func savedHashes() throws -> [String: Data] {
+        var hashes: [String: Data] = [:]
+        for name in try fm.contentsOfDirectory(atPath: shared.path) where DiagnosticSharedStore.validName(name) {
+            hashes[name] = Data(SHA256.hash(data: try Data(contentsOf: shared.appendingPathComponent(name))))
         }
-        check(done.wait(timeout: .now() + 10) == .success, "writer returns review snapshot")
-        try result!.get()
-        return try DiagnosticReviewSnapshot(directory: directory)
+        return hashes
     }
-    let pending = try review(pending: true)
-    check(pending.incidents.count == 9 && pending.incidents.allSatisfy(\.complete), "all nine pending pairs appear together")
-    let ids = Set(pending.incidents.map(\.id))
-    let archive = try DiagnosticReviewArchive(files: pending.files(selected: ids, environment: env))
-    let phases = archive.files.filter { $0.path.hasPrefix("incident-") }
-    check(phases.count == 18 && Set(pending.incidents.map(\.number)) == Set(2...10), "pending archive contains only the eighteen new phases")
+    let historical = try savedHashes()
+    let phaseCount = try historical.keys.filter { try DiagnosticSharedStore.readHeader(shared.appendingPathComponent($0)).0.role != 1 }.count
+    check(phaseCount == 2, "historical pair exists before a failed save (observed \(phaseCount))")
+    check(chmod(shared.path, 0o500) == 0, "make only the owned shared writer directory read-only")
+    defer { _ = chmod(shared.path, 0o700); writer.stopAndFlush() }
+    // The shared manual queue reserves four phases. Fill its two complete
+    // manual incidents, then use the independent automatic capture quota.
+    for _ in 0..<2 { complete(writer) }
+    for _ in 0..<7 { complete(writer, automatic: true) }
+    func review() throws -> DiagnosticReviewSnapshot {
+        let result = root.appendingPathComponent(UUID().uuidString)
+        try snapshot(writer, to: result)
+        return try DiagnosticReviewSnapshot(directory: result)
+    }
+    let pending = try review()
+    let selected = pending.incidents.filter { pending.pendingIncidentIDs.contains($0.id) }
+    check(selected.count == 9 && Set(selected.map(\.number)) == Set(2...10) && selected.allSatisfy(\.complete),
+          "all nine pending pairs appear together without the historical pair")
+    let archive = try DiagnosticReviewArchive(files: pending.files(selected: pending.pendingIncidentIDs,
+        environment: env, allPending: true))
+    let phaseNames = Set(selected.flatMap { $0.originals.values.map(\.filename) })
+    check(phaseNames.count == 18, "all eighteen pending phases are represented")
     let saved = root.appendingPathComponent("all-pending.zip")
     try archive.save(to: saved)
-    let expanded = root.appendingPathComponent("all-pending-restored")
+    let expanded = root.appendingPathComponent("pending-expanded")
     let unzip = Process()
     unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
     unzip.arguments = ["-x", "-k", saved.path, expanded.path]
     try unzip.run()
     unzip.waitUntilExit()
     check(unzip.terminationStatus == 0, "recover the saved pending archive")
-    for phase in phases {
-        let original = expanded.appendingPathComponent("HanQ-Diagnostics").appendingPathComponent(phase.path)
-        check(try Data(contentsOf: original) == phase.data, "pending ZIP restores each original byte")
+    let contents = expanded.appendingPathComponent("HanQ-Diagnostics")
+    for file in archive.files {
+        check(try Data(contentsOf: contents.appendingPathComponent(file.path)) == file.data,
+              "pending ZIP restores each original byte")
     }
-    check(try Set(review(pending: true).incidents.map(\.id)) == ids, "saving the ZIP keeps the writer's original queue")
-    check(chmod(store.path, 0o700) == 0, "restore write access")
+    check(try review().pendingIncidentIDs == pending.pendingIncidentIDs, "exporting keeps the original queue")
+    check(chmod(shared.path, 0o700) == 0, "restore access to the designated shared writer")
     let drained = DispatchSemaphore(value: 0)
     var finalState: DiagnosticQuitState?
-    writer.prepareForQuit { state in finalState = state; drained.signal() }
+    writer.prepareForQuit { finalState = $0; drained.signal() }
     check(drained.wait(timeout: .now() + 10) == .success && finalState?.hasPending == false, "final save drains the queue")
-    let empty = try review(pending: true)
-    check(empty.incidents.isEmpty && !empty.pendingMetadata, "empty pending review excludes stored history")
+    let all = try review()
+    check(!all.hasPendingCopies && all.pendingIncidentIDs.isEmpty, "empty pending review excludes stored history")
     do {
-        _ = try empty.files(selected: [], environment: env)
+        _ = try all.files(selected: [], environment: env, allPending: true)
         check(false, "reject empty pending archive")
-    } catch DiagnosticReviewError.emptySelection {}
-    let all = try review(pending: false)
+    } catch DiagnosticReviewError.emptySelection { }
     check(all.incidents.count == 10 && all.incidents.allSatisfy(\.complete), "ordinary review retains history and recovered pairs")
-    let disk = try manifest(store)
-    check(historical.allSatisfy { disk[$0.key] == $0.value }, "historical originals retain their bytes")
-    for incident in pending.incidents {
-        let recovered = all.incidents.first { $0.id == incident.id }
-        check(recovered?.originals.mapValues(\.data) == incident.originals.mapValues(\.data), "recovered phases match both archived payloads")
+    let published = try savedHashes()
+    check(historical.allSatisfy { published[$0.key] == $0.value }, "published historical data stays byte-identical")
+    for incident in selected {
+        let restored = all.incidents.first { $0.id == incident.id }!
+        for (phase, original) in incident.originals {
+            let fromZIP = try DiagnosticArchiveReader.expand(original.filename, in: contents)
+            let fromDisk = try DiagnosticArchiveReader.expand(restored.originals[phase]!.filename, in: all.directory)
+            let options = JSONSerialization.WritingOptions.sortedKeys
+            check(try fromZIP.metadata == fromDisk.metadata &&
+                  JSONSerialization.data(withJSONObject: fromZIP.frames, options: options) ==
+                  JSONSerialization.data(withJSONObject: fromDisk.frames, options: options),
+                  "the recovered incident, phase and every observation match the pending ZIP")
+        }
     }
 }
 try checkPendingRecoveryArchive()
 
-print("PASS: review/collection/storage integration \(checks) checks (real writer, temporary store, no installed app)")
+print("PASS: original collection, shared pending archive and ZIP checks", checks)

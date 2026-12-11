@@ -378,6 +378,10 @@ def check(record_path, operations=None):
 
 
 def main():
+    if any(arg.startswith('--bounded-input-incidents') for arg in sys.argv[1:]) or (
+            'verify-diagnostics' in sys.argv[1:] and '--bounded' in sys.argv[1:]):
+        print('The bounded diagnostic option is retired. Use explicit preservation for an investigation.', file=sys.stderr)
+        return 64
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest='command', required=True)
     prepare_parser = commands.add_parser('prepare', help='기존 한Q 종료·권한 초기화·새 앱 실행')

@@ -33,7 +33,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     private static let worker = DispatchQueue(label: "hanq.diagnostics.review", qos: .utility)
     private let environment: DiagnosticReviewEnvironment
     private var snapshot: DiagnosticReviewSnapshot?
-    var hasRecords: Bool { snapshot?.incidents.isEmpty == false }
+    var hasRecords: Bool { snapshot?.hasRecords == true }
     private var selected = Set<String>()
     private var archive: DiagnosticReviewArchive?
     private var generation = 0
@@ -68,12 +68,19 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
                     self.watchingPending = false
                     if let previous = self.loadedPendingState, previous != state, !self.saving {
                         self.loadedPendingState = nil
+                        self.archive = nil
+                        self.saveButton.isEnabled = false
+                        self.visibleFiles.removeAll()
+                        self.fileTable.reloadData()
+                        self.statusLabel.stringValue = "현재 저장 대기 기록을 다시 확인하고 있습니다."
                         self.load(from: trace)
                     } else { self.watchPending(trace) }
                 }
             }
         }
     }
+    private var visibleIncidents: [DiagnosticReviewIncident] = []
+    private var visibleFiles: [DiagnosticReviewFile] = []
     private let pendingOnly: Bool
     init(environment: DiagnosticReviewEnvironment, pendingOnly: Bool = false) {
         self.pendingOnly = pendingOnly
@@ -96,13 +103,11 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         generation += 1
         let request = generation
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-" + UUID().uuidString)
-        Self.loadSnapshot(from: trace, directory: directory, pendingOnly: pendingOnly) { [weak self] result in
+        Self.loadSnapshot(from: trace, directory: directory) { [weak self] result in
             guard let self, !self.closed, self.generation == request else { return }
             self.installLoadResult(result)
             if self.pendingOnly, case .success(let snapshot) = result {
-                self.loadedPendingState = DiagnosticQuitState(
-                    detailPhases: snapshot.incidents.reduce(0) { $0 + $1.originals.count },
-                    errors: snapshot.pendingMetadata ? 1 : 0, observations: 0)
+                self.loadedPendingState = snapshot.pendingState
                 self.watchPending(trace)
             }
         }
@@ -112,9 +117,8 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     /// Pending post-captures finish before this decides whether logs exist.
     static func loadSnapshot(from trace: InputIncidentTrace,
                              directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-" + UUID().uuidString),
-                             pendingOnly: Bool = false,
                              completion: @escaping (Result<DiagnosticReviewSnapshot, Error>) -> Void) {
-        trace.prepareExport(to: directory, reviewMetadata: true, pendingOnly: pendingOnly) { result in
+        trace.prepareExport(to: directory, reviewMetadata: true) { result in
             worker.async {
                 let loaded: Result<DiagnosticReviewSnapshot, Error>
                 do { try result.get(); loaded = .success(try DiagnosticReviewSnapshot(directory: directory)) }
@@ -137,11 +141,20 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         guard !closed else { return }
         self.snapshot = snapshot
         selected.removeAll()
-        if pendingOnly { selected = Set(snapshot.incidents.map(\.id)) }
-        else if let first = snapshot.incidents.first { selected = [first.id] }
-        countLabel.stringValue = "전체 \(snapshot.incidents.count)건 · 최신순"
+        if pendingOnly {
+            selected = snapshot.pendingIncidentIDs
+            visibleIncidents = snapshot.pendingIncidents
+        } else {
+            visibleIncidents = snapshot.incidents
+            if let first = visibleIncidents.first { selected = [first.id] }
+        }
+        if pendingOnly {
+            countLabel.stringValue = "저장 대기 중인 상세 기록 \(selected.count)건 · 오류·사건 기록 \(snapshot.pendingJournalCount)개"
+        } else {
+            countLabel.stringValue = "전체 \(snapshot.incidents.count)건 · 최신순" + (snapshot.critical == nil ? "" : " · 최소 사건 기록 포함")
+        }
         prepareSelection()
-        if !snapshot.incidents.isEmpty { recordTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
+        if !visibleIncidents.isEmpty { recordTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
     }
 
     private func label(_ title: String, size: CGFloat = 13, bold: Bool = false) -> NSTextField {
@@ -281,14 +294,15 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        tableView === recordTable ? snapshot?.incidents.count ?? 0 : archive?.files.count ?? 0
+        tableView === recordTable ? visibleIncidents.count : visibleFiles.count
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         if tableView === fileTable {
-            guard let files = archive?.files, files.indices.contains(row) else { return nil }
-            let field = label(files[row].title); field.toolTip = files[row].path; return cell(field)
+            guard visibleFiles.indices.contains(row) else { return nil }
+            let field = label(visibleFiles[row].title); field.toolTip = visibleFiles[row].path; return cell(field)
         }
-        guard let incidents = snapshot?.incidents, incidents.indices.contains(row) else { return nil }
+        let incidents = visibleIncidents
+        guard incidents.indices.contains(row) else { return nil }
         let incident = incidents[row]
         switch tableColumn?.identifier.rawValue {
         case "check":
@@ -310,7 +324,8 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         if notification.object as? NSTableView === fileTable { showFile() }
     }
     @objc private func toggleRecord(_ sender: NSButton) {
-        guard !saving, let incidents = snapshot?.incidents, incidents.indices.contains(sender.tag) else { return }
+        let incidents = visibleIncidents
+        guard !pendingOnly, !saving, incidents.indices.contains(sender.tag) else { return }
         let id = incidents[sender.tag].id
         if selected.contains(id) {
             selected.remove(id)
@@ -325,23 +340,24 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         let request = generation
         selectionLabel.stringValue = pendingOnly ? "대기 기록 전체 사본 · 내보내도 원본은 저장 대기에 남습니다." : "선택한 기록 \(selected.count)/\(DiagnosticReviewSnapshot.selectionLimit)건"
         recordTable.reloadData()
-        archive = nil; savedURL = nil
+        archive = nil; visibleFiles.removeAll(); savedURL = nil
         finderButton.isHidden = true; feedbackButton.isHidden = true
         saveButton.isEnabled = false; fileTable.reloadData(); textView.string = ""
         previewTitle.stringValue = "미리보기"
-        guard let snapshot, !selected.isEmpty || snapshot.pendingMetadata else {
+        guard let snapshot, pendingOnly ? snapshot.hasPendingCopies : (!selected.isEmpty || snapshot.critical != nil) else {
             statusLabel.stringValue = pendingOnly ? "내보낼 대기 기록이 없습니다." : snapshot?.incidents.isEmpty == true ? "보관 중인 기록이 없습니다." : "저장할 기록을 하나 이상 선택해 주세요."
             return
         }
-        let selection = selected, environment = environment
+        let selection = selected, environment = environment, pendingOnly = pendingOnly
         statusLabel.stringValue = "선택한 기록의 ZIP을 준비하고 있습니다…"
         Self.worker.async { [weak self] in
-            let result = Result { try DiagnosticReviewArchive(files: snapshot.files(selected: selection, environment: environment)) }
+            let result = Result { try DiagnosticReviewArchive(files: snapshot.files(selected: selection, environment: environment, allPending: pendingOnly)) }
             DispatchQueue.main.async { [weak self] in
                 guard let self, self.generation == request else { return }
                 switch result {
                 case .success(let archive):
                     self.archive = archive
+                    self.visibleFiles = archive.files.filter { !$0.archiveOnly }
                     self.fileTable.reloadData()
                     self.fileTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
                     self.showFile()
@@ -354,8 +370,8 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         }
     }
     private func showFile() {
-        guard let files = archive?.files, files.indices.contains(fileTable.selectedRow) else { return }
-        let file = files[fileTable.selectedRow]
+        guard visibleFiles.indices.contains(fileTable.selectedRow) else { return }
+        let file = visibleFiles[fileTable.selectedRow]
         previewTitle.stringValue = file.title
         let value = NSMutableAttributedString(string: file.readableText, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
         let paragraphs = NSMutableParagraphStyle(); paragraphs.lineSpacing = 5; paragraphs.paragraphSpacing = 4
@@ -402,6 +418,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     func windowShouldClose(_ sender: NSWindow) -> Bool { !saving }
     func windowWillClose(_ notification: Notification) {
         closed = true
-        generation += 1; archive = nil; snapshot = nil; onClose?()
+        generation += 1; archive = nil; snapshot = nil
+        visibleFiles.removeAll(); visibleIncidents.removeAll(); onClose?()
     }
 }

@@ -94,12 +94,16 @@ check(heldCaptures.last?.captureBacklog?.requestOverflow[3]==1,"ingress overflow
 check(heldCaptures.last?.capturePreservation?.requests.count==16,"all admitted contended requests retain scalar context")
 
 // Real timer closes one second after the last merged request.
-var timedCaptures:[InputIncidentTrace.Capture]=[]
-let timed=InputIncidentTrace(destination:nil,writer:{timedCaptures.append($0)})
-timed.captureForTest(.axDelay);timed.flush();Thread.sleep(forTimeInterval:0.6)
-timed.captureForTest(.boundaryInterrupted);timed.flush();Thread.sleep(forTimeInterval:0.6);timed.flush()
-check(timedCaptures.count==1,"merged request extends post instead of ending at first request plus one second")
-Thread.sleep(forTimeInterval:0.6);timed.flush()
+var timedCaptures:[InputIncidentTrace.Capture]=[],timedClock=100.0
+let timedPost=DispatchSemaphore(value:0)
+let timed=InputIncidentTrace(destination:nil,clock:{timedClock},writer:{timedCaptures.append($0);if $0.phase==1{timedPost.signal()}})
+timed.captureForTest(.axDelay);timed.flush();timedClock+=0.1
+let lastTimedRequest=ProcessInfo.processInfo.systemUptime
+timed.captureForTest(.boundaryInterrupted);timed.flush()
+check(timedCaptures.count==1,"merged request retains one pre")
+check(timedPost.wait(timeout:.now()+8) == .success,"real three-second post timer fires")
+timed.flush()
+check(ProcessInfo.processInfo.systemUptime-lastTimedRequest>=2.9,"post timer retains the full three-second interval")
 check(timedCaptures.count==2 && timedCaptures.last?.capturePreservation?.requests.count==2,"real delayed post includes both trigger requests")
 
 // Shutdown flushes a deferred window and identifies shortened post coverage.
@@ -156,13 +160,18 @@ let ordered=InputIncidentTrace(destination:folder,clock:{orderTime})
 ordered.captureForTest(.axDelay);ordered.flush();ordered.finishCaptureWindowsForTest();ordered.flush()
 orderTime=802;ordered.sourceBoundary(.manualEditUnverified,queued:31,awaitingOnset:1);ordered.flush()
 orderTime=811;ordered.captureForTest(.callbackDelay);ordered.flush()
-func stored()->[URL]{((try? FileManager.default.contentsOfDirectory(at:folder,includingPropertiesForKeys:nil)) ?? []).filter{$0.pathExtension=="json"}}
-check(stored().count==2,"new automatic pre waits behind older unfinished deferred pre")
+let sharedDirectory = folder.appendingPathComponent(DiagnosticSharedStore.directoryName)
+func stored() -> [URL] {
+    let files = (try? FileManager.default.contentsOfDirectory(at:sharedDirectory, includingPropertiesForKeys:nil)) ?? []
+    return files.filter { $0.pathExtension == "hqdiag" && (try? DiagnosticSharedStore.readHeader($0).0.role) != 1 }
+}
+let beforeFinish = try! stored().map { try DiagnosticSharedStore.readHeader($0).0 }
+check(beforeFinish.allSatisfy { $0.phase == 0 || $0.incident == 1 }, "only closed windows publish post captures")
 ordered.finishCaptureWindowsForTest();ordered.flush();orderTime=822;ordered.drainCapturesForTest();ordered.flush()
-check(stored().count==6,"chronological store receives all three pre/post groups")
-let orderedDocs=stored().compactMap{try? RecorderTrace.decode(Data(contentsOf:$0))}
-check(orderedDocs.count==6 && Set(orderedDocs.map{$0.incident})==Set([1,2,3]),"strict saved incidents have no retired deferred group")
-check(orderedDocs.compactMap{$0.storageBeforeWrite?.retired}.allSatisfy{$0==0},"ordered automatic publication has zero retirement")
+check(stored().count == 6, "shared store receives all three pre/post groups")
+let orderedDocs = try! stored().map { try RecorderTrace.decode(DiagnosticArchiveReader.normalized($0.lastPathComponent, in: sharedDirectory)) }
+check(Set(orderedDocs.map { $0.incident }) == Set([1,2,3]), "strict decoder accepts all saved groups")
+check(ordered.sharedStatsForTest()?.retiredFiles == 0, "unexpired automatic captures remain present")
 
 // OFF also accounts for a protected post already queued behind a stalled writer.
 let cancelHeld=DispatchSemaphore(value:0),cancelRelease=DispatchSemaphore(value:0)

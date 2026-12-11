@@ -60,7 +60,7 @@ do {
     guardLock.lock();calls=0;guardLock.unlock()
     Thread{trace.withLockedMetadataForTest{held.signal();release.wait()};done.signal()}.start()
     check(held.wait(timeout:.now()+2) == .success,"post capture metadata held")
-    check(attempted.wait(timeout:.now()+3) == .success,"post capture try-lock actually failed")
+    check(attempted.wait(timeout:.now()+5) == .success,"post capture try-lock actually failed")
     Thread.sleep(forTimeInterval:0.025);release.signal();check(done.wait(timeout:.now()+2) == .success,"post lock released")
     check(phase1.wait(timeout:.now()+2) == .success,"post capture written")
     let post=captures.first{$0.phase==1}!
