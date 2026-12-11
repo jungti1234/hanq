@@ -216,6 +216,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let inputDiagnosticExportItem = NSMenuItem(title:"진단 기록 내보내기…",action:#selector(exportInputDiagnostics),keyEquivalent:"")
     private var changingInputDiagnostics=false
     private(set) var diagnosticReview:DiagnosticReviewController?
+    private(set) var pendingDiagnosticReview:DiagnosticReviewController?
+    var diagnosticQuitPreparer:(@escaping(DiagnosticQuitState)->Void)->Void={InputIncidentTrace.shared.prepareForQuit(completion:$0)}
+    var diagnosticQuitStateReader: DiagnosticQuitCoordinator.ReadState = { InputIncidentTrace.shared.readQuitState($0) }
+    var diagnosticQuitResumer:()->Void={InputIncidentTrace.shared.cancelQuitPreparation()}
+    var presentDiagnosticQuitWindow: (NSWindow) -> Void = { window in
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    var diagnosticQuitReply:(Bool)->Void={NSApp.reply(toApplicationShouldTerminate:$0)}
+    private lazy var diagnosticQuit=DiagnosticQuitCoordinator(
+        prepare:{[weak self] completion in self?.diagnosticQuitPreparer(completion)},
+        readState:{[weak self] completion in self?.diagnosticQuitStateReader(completion)},
+        resume:{[weak self] in self?.diagnosticQuitResumer()},
+        decide:{[weak self] state,reply in self?.showDiagnosticQuit(state,reply:reply)},
+        exportPending:{[weak self] in self?.exportPendingDiagnostics()})
+    private var diagnosticQuitAlert: DiagnosticQuitAlert?
     private var hasDiagnosticLogs=false
     let menuStatus = NSMenuItem(title: "준비 중", action: nil, keyEquivalent: "")
 
@@ -880,6 +897,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
     }
+    func exportPendingDiagnostics(){
+        if let pendingDiagnosticReview{pendingDiagnosticReview.showWindow(nil);NSApp.activate(ignoringOtherApps:true);return}
+        let review=DiagnosticReviewController(environment:diagnosticReviewEnvironment(),pendingOnly:true)
+        pendingDiagnosticReview=review
+        review.onClose={ [weak self] in self?.pendingDiagnosticReview=nil }
+        review.onFeedback={ [weak self] in self?.openFeedback() }
+        review.showWindow(nil);NSApp.activate(ignoringOtherApps:true)
+        review.load(from:InputIncidentTrace.shared)
+    }
+    private func showDiagnosticQuit(_ state:DiagnosticQuitState?,reply:@escaping(DiagnosticQuitCoordinator.Choice)->Void){
+        if let diagnosticQuitAlert {
+            diagnosticQuitAlert.update(state, choice: reply)
+            return
+        }
+        let prompt = DiagnosticQuitAlert()
+        diagnosticQuitAlert = prompt
+        prompt.update(state, choice: reply)
+        presentDiagnosticQuitWindow(prompt.alert.window)
+    }
     private func diagnosticReviewEnvironment()->DiagnosticReviewEnvironment {
         let defaults=UserDefaults.standard,info=Bundle.main.infoDictionary ?? [:]
         let os=ProcessInfo.processInfo.operatingSystemVersion
@@ -1030,6 +1066,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return false
     }
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+    func applicationShouldTerminate(_ sender:NSApplication)->NSApplication.TerminateReply {
+        let started = diagnosticQuit.request { [weak self] allowed in
+            self?.diagnosticQuitAlert?.alert.window.orderOut(nil)
+            self?.diagnosticQuitAlert = nil
+            self?.diagnosticQuitReply(allowed)
+        }
+        return started ? .terminateLater : .terminateCancel
+    }
     func applicationWillTerminate(_ notification: Notification) {
         statusIcon.stop()
         updater.stop()
@@ -1037,7 +1081,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         safetyPulseTimer?.invalidate()
         hud.hide()
         stopMapping()
-        InputIncidentTrace.shared.stopAndFlush()
+        InputIncidentTrace.shared.stopAfterQuitPreparation()
     }
 }
 

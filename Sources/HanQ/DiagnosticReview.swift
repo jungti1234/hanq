@@ -152,12 +152,17 @@ enum DiagnosticReviewError: LocalizedError {
 final class DiagnosticReviewSnapshot {
     static let selectionLimit = 5
     let directory: URL
+    let pendingOnly: Bool
+    let pendingMetadata: Bool
     let incidents: [DiagnosticReviewIncident]
     let storage: DiagnosticReviewDocument
     private let storageData: Data
     private static let maximumFileBytes = 32 * 1024 * 1024
     init(directory: URL) throws {
         self.directory = directory
+        let pendingURL = directory.appendingPathComponent("pending-metadata.json")
+        pendingOnly = FileManager.default.fileExists(atPath: pendingURL.path)
+        pendingMetadata = pendingOnly ? try JSONDecoder().decode(Bool.self, from: Self.read(pendingURL)) : false
         let datesURL = directory.appendingPathComponent("review-dates.json")
         let dates = try JSONDecoder().decode([String: Double].self, from: Self.read(datesURL))
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
@@ -361,10 +366,20 @@ final class DiagnosticReviewSnapshot {
     }
     func files(selected: Set<String>, environment: DiagnosticReviewEnvironment) throws -> [DiagnosticReviewFile] {
         let chosen = incidents.filter { selected.contains($0.id) }
-        guard !chosen.isEmpty, chosen.count == selected.count else { throw DiagnosticReviewError.emptySelection }
-        guard chosen.count <= Self.selectionLimit else { throw DiagnosticReviewError.tooManySelections }
+        guard (!chosen.isEmpty || pendingMetadata), chosen.count == selected.count else { throw DiagnosticReviewError.emptySelection }
+        guard pendingOnly || chosen.count <= Self.selectionLimit else { throw DiagnosticReviewError.tooManySelections }
         let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ko_KR"); formatter.dateFormat = "yyyy-MM-dd HH:mm:ss"
-        let preview = DiagnosticReviewDocument("요약", [
+        var scope: [DiagnosticReviewSection] = []
+        if pendingOnly {
+            let phases = chosen.reduce(0) { $0 + $1.originals.count }
+            let details = "상세 기록 " + String(phases) + "개 구간"
+            let status = pendingMetadata ? "저장 상태 기록 1개" : "저장 상태 기록 0개"
+            scope.append(.init(title: "대기 기록 내보내기", fields: [
+                .init(label: "이번 ZIP의 메모리 사본", value: details + " · " + status),
+                .init(label: "저장 재시도", value: "한Q를 계속 사용하면 원래 저장소에 자동으로 다시 저장합니다. ZIP을 내보낸 뒤에도 저장에 성공할 때까지 대기합니다.")
+            ]))
+        }
+        let preview = DiagnosticReviewDocument("요약", scope + [
             .init(title: "선택한 기록", fields: [.init(label: "기록 수", value: "\(chosen.count)건")])
         ] + chosen.enumerated().map { index, incident in
             let phases = incident.complete ? "발생 전·후 모두 있음"

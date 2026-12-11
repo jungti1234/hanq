@@ -520,6 +520,21 @@ final class InputIncidentTrace {
             ? InputIncidentPreferences.defaultDirectory.deletingLastPathComponent().appendingPathComponent("InvestigationArchives"):nil
         return InputIncidentTrace(destination:option.directory,initiallyEnabled:option.enabled,persistentOwnership:option.persistent,retention:option.preserve ? .investigation:.incidentDefault,archiveDirectory:archive)
     }()
+    // The serial writer owns these copies until publication or explicit exit.
+    private struct PendingPhase {
+        let data: Data
+        let incident: Int
+        let phase: Int
+        let automatic: Bool
+        let date = Date().timeIntervalSince1970
+        var name: String { "incident-\(incident)-\(phase)-pending.json" }
+    }
+    private var pendingPhases: [PendingPhase] = []
+    private var retryScheduled = false
+    // Accessed on decisionQueue. Reuse 307's existing per-lane window budgets
+    // when a closed window still has unpublished data on the writer queue.
+    private var pendingOwners: [Int: Bool] = [:]
+    private var preparingQuit = false
     private let runID=UUID().uuidString
     private let gate:DiagnosticCollectionGate
     private let configured:Bool
@@ -760,7 +775,7 @@ final class InputIncidentTrace {
         let time=clock(),enqueued=observationClock(),reference=event.map{EventReference($0,$0.type)}
         decisionQueue.async{[self] in
             defer{captureCredits[reason.rawValue-1].signal()}
-            guard gate.generation==generation else{return}
+            guard !preparingQuit,gate.generation==generation else{return}
             collectDecisionOverflow();collectCaptureOverflow();let counters=collectObservationCounters()
             withObservation(.capture,.main,reason.rawValue,observedAt:time,enqueuedAt:enqueued){timing in
                 guard gate.generation==generation else{return}
@@ -775,6 +790,7 @@ final class InputIncidentTrace {
                     scheduleClose(window);return
                 }
                 let pending=windows.values.filter{($0.before.trigger == .manual)==(reason == .manual)}.count
+                    + pendingOwners.filter { windows[$0.key] == nil && $0.value == (reason == .manual) }.count
                 guard pending<(reason == .manual ? 4:16) else{
                     captureWindowOverflow[reason.rawValue,default:0]+=1;return
                 }
@@ -865,8 +881,76 @@ final class InputIncidentTrace {
         var annotated=capture;annotated.storageBeforeWrite=storage.status
         do {
             let data=try JSONEncoder().encode(annotated)
-            _ = storage.save(data,incident:capture.incident,phase:capture.phase,automatic:capture.trigger != .manual)
+            let phase = PendingPhase(data: data, incident: capture.incident, phase: capture.phase,
+                                     automatic: capture.trigger != .manual)
+            if !pendingPhases.isEmpty || storage.save(data, incident: phase.incident, phase: phase.phase, automatic: phase.automatic) == .unavailable {
+                pendingPhases.append(phase)
+                decisionQueue.async { [self] in pendingOwners[phase.incident] = !phase.automatic }
+            }
+            scheduleStorageRetry()
         } catch {storage.encodingFailed(incident:capture.incident,phase:capture.phase,automatic:capture.trigger != .manual)}
+    }
+    private func scheduleStorageRetry() {
+        guard !retryScheduled, !pendingPhases.isEmpty || storage?.metadataPending == true else { return }
+        retryScheduled = true
+        queue.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self else { return }
+            self.retryScheduled = false
+            self.retryStorage()
+            self.scheduleStorageRetry()
+        }
+    }
+    private func retryStorage() {
+        guard let storage else { return }
+        storage.retryMetadata()
+        let originalOwners = Set(pendingPhases.map(\.incident))
+        while let first = pendingPhases.first {
+            let outcome = storage.save(first.data, incident: first.incident, phase: first.phase, automatic: first.automatic)
+            guard outcome == .saved else { break }
+            pendingPhases.removeFirst()
+        }
+        let finished = originalOwners.subtracting(pendingPhases.map(\.incident))
+        if !finished.isEmpty {
+            decisionQueue.async { [self] in for id in finished { pendingOwners.removeValue(forKey: id) } }
+        }
+    }
+    private var quitState: DiagnosticQuitState {
+        DiagnosticQuitState(detailPhases: pendingPhases.count, errors: storage?.metadataPending == true ? 1 : 0, observations: 0)
+    }
+    func readQuitState(_ completion: @escaping (DiagnosticQuitState) -> Void) {
+        queue.async { [self] in completion(quitState) }
+    }
+    func prepareForQuit(completion: @escaping (DiagnosticQuitState) -> Void) {
+        decisionQueue.async { [self] in
+            preparingQuit = true
+            finishWindowsForQuit()
+            queue.async { [self] in
+                retryStorage()
+                scheduleStorageRetry()
+                completion(quitState)
+            }
+        }
+    }
+    func cancelQuitPreparation() { decisionQueue.async { [self] in preparingQuit = false } }
+    func stopAfterQuitPreparation() {
+        timer?.cancel()
+        timer = nil
+        _ = gate.pause()
+    }
+    private func copyPending(to directory: URL) throws {
+        guard let storage else { throw DiagnosticLogExport.Failure.noLogs }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false,
+                                               attributes: [.posixPermissions: 0o700])
+        func copy(_ data: Data, _ name: String) throws {
+            let url = directory.appendingPathComponent(name)
+            try data.write(to: url, options: .withoutOverwriting)
+            try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        }
+        for phase in pendingPhases { try copy(phase.data, phase.name) }
+        let dates = Dictionary(uniqueKeysWithValues: pendingPhases.map { ($0.name, $0.date) })
+        try copy(try JSONEncoder().encode(dates), "review-dates.json")
+        try copy(try JSONEncoder().encode(DiagnosticLogStore.StatusDocument(status: storage.status)), "storage-status.json")
+        try copy(try JSONEncoder().encode(storage.metadataPending), "pending-metadata.json")
     }
     // No extra event tag, AX call, event copy, key post or source selection.
     func event(_ lane:Lane,_ type:CGEventType,_ event:CGEvent,consumed:Bool=false,duration:Double=0,started:CallbackStart?=nil){
@@ -1160,7 +1244,11 @@ final class InputIncidentTrace {
     }
     // Freeze the export's event boundary on the decision queue. New incidents
     // do not extend this wait; already requested post-captures finish first.
-    func prepareExport(to directory:URL,reviewMetadata:Bool=false,completion:@escaping(Result<Void,Error>)->Void){
+    func prepareExport(to directory:URL,reviewMetadata:Bool=false,pendingOnly:Bool=false,completion:@escaping(Result<Void,Error>)->Void){
+        if pendingOnly {
+            queue.async { [self] in completion(Result { try copyPending(to: directory) }) }
+            return
+        }
         decisionQueue.async{[self] in
             let incidents=Set(windows.keys)
             finishExport(incidents:incidents,to:directory,reviewMetadata:reviewMetadata,deadline:DispatchTime.now()+15,completion:completion)
@@ -1194,7 +1282,10 @@ final class InputIncidentTrace {
     // future observations and let an in-progress storage transaction complete.
     func stopAndFlush(){
         timer?.cancel();timer=nil
-        decisionQueue.sync{
+        decisionQueue.sync { finishWindowsForQuit() }
+        flush();_ = gate.pause()
+    }
+    private func finishWindowsForQuit() {
             lock.lock();defer{lock.unlock()}
             for window in windows.values.sorted(by:{$0.before.incident<$1.before.incident}) where !window.submitted {
                 if !window.closed {
@@ -1203,8 +1294,6 @@ final class InputIncidentTrace {
                 }
                 submitWindow(window)
             }
-        }
-        flush();_ = gate.pause()
     }
     deinit{timer?.cancel()}
 }
@@ -1371,6 +1460,17 @@ final class DiagnosticLogStore {
         var birth:Int64?=nil,birthNanos:Int64?=nil
     }
     private let persistentOwnership:Bool
+    private var statusNeedsRetry = false
+    private var indexNeedsRetry = false
+    var metadataPending: Bool { statusNeedsRetry || indexNeedsRetry }
+    func retryMetadata() {
+        if statusNeedsRetry { statusNeedsRetry = !writeStatus() }
+        if indexNeedsRetry, let dir = openDirectory() {
+            defer { close(dir) }
+            // persistOwnership verifies the previously owned index before replacing it.
+            if persistOwnership(dir) { indexNeedsRetry = false; ownershipHealthy = true }
+        }
+    }
     private var ownershipPrepared=false,ownershipHealthy=true
     private let ownershipName=".automatic-ownership-v1.index"
     private var ownershipFile:File?
@@ -1700,6 +1800,7 @@ final class DiagnosticLogStore {
         status.maxWriteMicros=max(status.maxWriteMicros,status.lastWriteMicros)
         if elapsed>60_000_000_000{status.writeTimingClipped+=1}
         let statusFailed = !writeStatus()
+        statusNeedsRetry = statusFailed
         if statusFailed{status.statusWriteFailures+=1}
         if persistentOwnership,ownershipHealthy {
             var ownershipFailed=false
@@ -1707,6 +1808,7 @@ final class DiagnosticLogStore {
                 ownershipFailed = !persistOwnership(dir);close(dir)
             }else{ownershipFailed=true}
             if ownershipFailed {
+                indexNeedsRetry = true
                 ownershipHealthy=false
                 if !statusFailed{status.statusWriteFailures+=1}
             }
@@ -1822,7 +1924,6 @@ final class DiagnosticLogStore {
         let existing=automatic ? groups:manualGroups
         if phase==0 {
             guard incident>(automatic ? latestAutomatic:latestManual) else{return .retired}
-            if automatic{latestAutomatic=incident}else{latestManual=incident}
         }else{
             guard existing.contains(where:{(automatic ? $0.incident==incident:$0.key==key) && $0.files.count==1 && $0.files[0].phase==0}) else{return .retired}
         }
@@ -1857,6 +1958,9 @@ final class DiagnosticLogStore {
                 return failed(5,errno)
             }
         }
+        if phase == 0 {
+            if automatic { latestAutomatic = incident } else { latestManual = incident }
+        }
         if automatic {
             if let i=groups.firstIndex(where:{$0.incident==incident}){groups[i].files.append(published)}
             else{groups.append(Group(incident:incident,files:[published]))}
@@ -1867,4 +1971,126 @@ final class DiagnosticLogStore {
         return .saved
     }
 
+}
+
+struct DiagnosticQuitState:Equatable {
+    let detailPhases:Int,errors:Int,observations:Int
+    var hasPending:Bool{detailPhases>0 || errors>0 || observations>0}
+}
+
+/// AppKit termination and updater relaunch use the same nonblocking decision.
+/// A stalled filesystem is unknown, never evidence that the queue is empty.
+final class DiagnosticQuitCoordinator {
+    enum Choice { case cancel, export, discard, quit }
+    typealias ReadState = (@escaping (DiagnosticQuitState) -> Void) -> Void
+    private let prepare: ReadState
+    private let readState: ReadState
+    private let resume: () -> Void
+    private let decide: (DiagnosticQuitState?, @escaping (Choice) -> Void) -> Void
+    private let exportPending: () -> Void
+    private let refreshInterval: TimeInterval
+    private var reply: ((Bool) -> Void)?
+    private var generation = 0
+    private var readNumber = 0
+    private var confirmationTimeout: TimeInterval = 3
+    private var showing = false
+    private var displayed: DiagnosticQuitState?
+    private var confirmingQuit = false
+    var active: Bool { reply != nil }
+
+    init(prepare: @escaping ReadState, readState: @escaping ReadState, resume: @escaping () -> Void,
+         decide: @escaping (DiagnosticQuitState?, @escaping (Choice) -> Void) -> Void,
+         exportPending: @escaping () -> Void, refreshInterval: TimeInterval = 1) {
+        self.prepare = prepare
+        self.readState = readState
+        self.resume = resume
+        self.decide = decide
+        self.exportPending = exportPending
+        self.refreshInterval = refreshInterval
+    }
+
+    @discardableResult func request(timeout: Double = 3, reply: @escaping (Bool) -> Void) -> Bool {
+        guard !active else { return false }
+        generation += 1
+        let current = generation
+        self.reply = reply
+        confirmationTimeout = max(0, timeout)
+        prepare { state in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(current) else { return }
+                if !self.showing && !state.hasPending { self.finish(true); return }
+                self.present(state, current)
+                self.scheduleRead(current)
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTimeout) { [weak self] in
+            guard let self, self.isCurrent(current), !self.showing else { return }
+            // The original preparation must finish before an empty count is meaningful.
+            self.present(nil, current)
+        }
+        return true
+    }
+
+    private func isCurrent(_ current: Int) -> Bool { active && generation == current }
+
+    private func present(_ state: DiagnosticQuitState?, _ current: Int) {
+        guard !showing || displayed != state else { return }
+        showing = true
+        displayed = state
+        decide(state) { [weak self] choice in
+            DispatchQueue.main.async {
+                guard let self, self.isCurrent(current) else { return }
+                if choice == .cancel { self.finish(false); return }
+                guard self.displayed == state else { return }
+                switch choice {
+                case .export where state?.hasPending != false: self.finish(false, export: true)
+                case .discard where state?.hasPending != false: self.finish(true)
+                case .quit where state?.hasPending == false && !self.confirmingQuit:
+                    self.confirmingQuit = true
+                    self.read(current)
+                default: break
+                }
+            }
+        }
+    }
+
+    private func scheduleRead(_ current: Int) {
+        let number = readNumber
+        DispatchQueue.main.asyncAfter(deadline: .now() + refreshInterval) { [weak self] in
+            guard let self, self.isCurrent(current), self.readNumber == number else { return }
+            self.read(current)
+        }
+    }
+
+    private func read(_ current: Int) {
+        readNumber += 1
+        let number = readNumber
+        if confirmingQuit {
+            DispatchQueue.main.asyncAfter(deadline: .now() + confirmationTimeout) { [weak self] in
+                guard let self, self.isCurrent(current), self.readNumber == number, self.confirmingQuit else { return }
+                self.confirmingQuit = false
+                self.present(nil, current)
+            }
+        }
+        readState { state in
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.isCurrent(current), self.readNumber == number else { return }
+                if self.confirmingQuit && !state.hasPending { self.finish(true); return }
+                self.confirmingQuit = false
+                self.present(state, current)
+                self.scheduleRead(current)
+            }
+        }
+    }
+
+    private func finish(_ allowed: Bool, export: Bool = false) {
+        guard let reply else { return }
+        self.reply = nil
+        showing = false
+        displayed = nil
+        confirmingQuit = false
+        if !allowed { resume() }
+        reply(allowed)
+        if export { exportPending() }
+    }
 }

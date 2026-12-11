@@ -55,11 +55,32 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     private let feedbackButton = NSButton(title: "피드백 열기", target: nil, action: nil)
     private let cancelButton = NSButton(title: "취소", target: nil, action: nil)
 
-    init(environment: DiagnosticReviewEnvironment) {
+    private var watchingPending = false
+    private var loadedPendingState: DiagnosticQuitState?
+    private func watchPending(_ trace: InputIncidentTrace) {
+        guard pendingOnly, !closed, !watchingPending else { return }
+        watchingPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self, weak trace] in
+            guard let self, let trace, !self.closed else { return }
+            trace.readQuitState { state in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.closed else { return }
+                    self.watchingPending = false
+                    if let previous = self.loadedPendingState, previous != state, !self.saving {
+                        self.loadedPendingState = nil
+                        self.load(from: trace)
+                    } else { self.watchPending(trace) }
+                }
+            }
+        }
+    }
+    private let pendingOnly: Bool
+    init(environment: DiagnosticReviewEnvironment, pendingOnly: Bool = false) {
+        self.pendingOnly = pendingOnly
         self.environment = environment
         let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 850),
             styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        window.title = "한Q - 진단 기록 내보내기"
+        window.title = pendingOnly ? "한Q - 대기 기록 내보내기" : "한Q - 진단 기록 내보내기"
         window.isReleasedWhenClosed = false
         window.minSize = NSSize(width: 900, height: 740)
         window.contentView = DiagnosticReviewBackground(frame: window.contentView!.bounds)
@@ -75,9 +96,15 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         generation += 1
         let request = generation
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-" + UUID().uuidString)
-        Self.loadSnapshot(from: trace, directory: directory) { [weak self] result in
+        Self.loadSnapshot(from: trace, directory: directory, pendingOnly: pendingOnly) { [weak self] result in
             guard let self, !self.closed, self.generation == request else { return }
             self.installLoadResult(result)
+            if self.pendingOnly, case .success(let snapshot) = result {
+                self.loadedPendingState = DiagnosticQuitState(
+                    detailPhases: snapshot.incidents.reduce(0) { $0 + $1.originals.count },
+                    errors: snapshot.pendingMetadata ? 1 : 0, observations: 0)
+                self.watchPending(trace)
+            }
         }
     }
 
@@ -85,8 +112,9 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     /// Pending post-captures finish before this decides whether logs exist.
     static func loadSnapshot(from trace: InputIncidentTrace,
                              directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-" + UUID().uuidString),
+                             pendingOnly: Bool = false,
                              completion: @escaping (Result<DiagnosticReviewSnapshot, Error>) -> Void) {
-        trace.prepareExport(to: directory, reviewMetadata: true) { result in
+        trace.prepareExport(to: directory, reviewMetadata: true, pendingOnly: pendingOnly) { result in
             worker.async {
                 let loaded: Result<DiagnosticReviewSnapshot, Error>
                 do { try result.get(); loaded = .success(try DiagnosticReviewSnapshot(directory: directory)) }
@@ -109,7 +137,8 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         guard !closed else { return }
         self.snapshot = snapshot
         selected.removeAll()
-        if let first = snapshot.incidents.first { selected = [first.id] }
+        if pendingOnly { selected = Set(snapshot.incidents.map(\.id)) }
+        else if let first = snapshot.incidents.first { selected = [first.id] }
         countLabel.stringValue = "전체 \(snapshot.incidents.count)건 · 최신순"
         prepareSelection()
         if !snapshot.incidents.isEmpty { recordTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false) }
@@ -266,7 +295,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
             let button = NSButton(checkboxWithTitle: "", target: self, action: #selector(toggleRecord(_:)))
             button.tag = row; button.state = selected.contains(incident.id) ? .on : .off
             button.setAccessibilityLabel("\(incident.title) 내보내기 선택")
-            button.isEnabled = !saving && (selected.contains(incident.id) || selected.count < DiagnosticReviewSnapshot.selectionLimit)
+            button.isEnabled = !pendingOnly && !saving && (selected.contains(incident.id) || selected.count < DiagnosticReviewSnapshot.selectionLimit)
             if !button.isEnabled && !saving { button.toolTip = DiagnosticReviewError.tooManySelections.localizedDescription }
             return cell(button, centered: true)
         case "date":
@@ -294,14 +323,14 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     private func prepareSelection() {
         generation += 1
         let request = generation
-        selectionLabel.stringValue = "선택한 기록 \(selected.count)/\(DiagnosticReviewSnapshot.selectionLimit)건"
+        selectionLabel.stringValue = pendingOnly ? "대기 기록 전체 사본 · 내보내도 원본은 저장 대기에 남습니다." : "선택한 기록 \(selected.count)/\(DiagnosticReviewSnapshot.selectionLimit)건"
         recordTable.reloadData()
         archive = nil; savedURL = nil
         finderButton.isHidden = true; feedbackButton.isHidden = true
         saveButton.isEnabled = false; fileTable.reloadData(); textView.string = ""
         previewTitle.stringValue = "미리보기"
-        guard let snapshot, !selected.isEmpty else {
-            statusLabel.stringValue = snapshot?.incidents.isEmpty == true ? "보관 중인 기록이 없습니다." : "저장할 기록을 하나 이상 선택해 주세요."
+        guard let snapshot, !selected.isEmpty || snapshot.pendingMetadata else {
+            statusLabel.stringValue = pendingOnly ? "내보낼 대기 기록이 없습니다." : snapshot?.incidents.isEmpty == true ? "보관 중인 기록이 없습니다." : "저장할 기록을 하나 이상 선택해 주세요."
             return
         }
         let selection = selected, environment = environment

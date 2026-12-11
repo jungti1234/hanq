@@ -120,4 +120,69 @@ try snapshot(restarted, to: afterRestart)
 let restored = try DiagnosticReviewSnapshot(directory: afterRestart)
 check(restored.incidents.filter(\.manual).count == 3, "persistent collection resumes and preserves manual pairs after review/restart")
 restarted.stopAndFlush()
+func checkPendingRecoveryArchive() throws {
+    let store = root.appendingPathComponent("pending-recovery")
+    let writer = InputIncidentTrace(destination: store, persistentOwnership: true, clock: clock.now)
+    complete(writer)
+    let historical = try manifest(store).filter { $0.key.hasPrefix("incident-") }
+    check(historical.count == 2, "historical pair exists before a failed save")
+    check(chmod(store.path, 0o500) == 0, "make only the fixture store read-only")
+    defer { _ = chmod(store.path, 0o700); writer.stopAndFlush() }
+    for _ in 0..<4 { complete(writer) }
+    for _ in 0..<5 { complete(writer, automatic: true) }
+
+    func review(pending: Bool) throws -> DiagnosticReviewSnapshot {
+        let directory = root.appendingPathComponent(UUID().uuidString)
+        let done = DispatchSemaphore(value: 0)
+        var result: Result<Void, Error>?
+        writer.prepareExport(to: directory, reviewMetadata: true, pendingOnly: pending) {
+            result = $0
+            done.signal()
+        }
+        check(done.wait(timeout: .now() + 10) == .success, "writer returns review snapshot")
+        try result!.get()
+        return try DiagnosticReviewSnapshot(directory: directory)
+    }
+    let pending = try review(pending: true)
+    check(pending.incidents.count == 9 && pending.incidents.allSatisfy(\.complete), "all nine pending pairs appear together")
+    let ids = Set(pending.incidents.map(\.id))
+    let archive = try DiagnosticReviewArchive(files: pending.files(selected: ids, environment: env))
+    let phases = archive.files.filter { $0.path.hasPrefix("incident-") }
+    check(phases.count == 18 && Set(pending.incidents.map(\.number)) == Set(2...10), "pending archive contains only the eighteen new phases")
+    let saved = root.appendingPathComponent("all-pending.zip")
+    try archive.save(to: saved)
+    let expanded = root.appendingPathComponent("all-pending-restored")
+    let unzip = Process()
+    unzip.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+    unzip.arguments = ["-x", "-k", saved.path, expanded.path]
+    try unzip.run()
+    unzip.waitUntilExit()
+    check(unzip.terminationStatus == 0, "recover the saved pending archive")
+    for phase in phases {
+        let original = expanded.appendingPathComponent("HanQ-Diagnostics").appendingPathComponent(phase.path)
+        check(try Data(contentsOf: original) == phase.data, "pending ZIP restores each original byte")
+    }
+    check(try Set(review(pending: true).incidents.map(\.id)) == ids, "saving the ZIP keeps the writer's original queue")
+    check(chmod(store.path, 0o700) == 0, "restore write access")
+    let drained = DispatchSemaphore(value: 0)
+    var finalState: DiagnosticQuitState?
+    writer.prepareForQuit { state in finalState = state; drained.signal() }
+    check(drained.wait(timeout: .now() + 10) == .success && finalState?.hasPending == false, "final save drains the queue")
+    let empty = try review(pending: true)
+    check(empty.incidents.isEmpty && !empty.pendingMetadata, "empty pending review excludes stored history")
+    do {
+        _ = try empty.files(selected: [], environment: env)
+        check(false, "reject empty pending archive")
+    } catch DiagnosticReviewError.emptySelection {}
+    let all = try review(pending: false)
+    check(all.incidents.count == 10 && all.incidents.allSatisfy(\.complete), "ordinary review retains history and recovered pairs")
+    let disk = try manifest(store)
+    check(historical.allSatisfy { disk[$0.key] == $0.value }, "historical originals retain their bytes")
+    for incident in pending.incidents {
+        let recovered = all.incidents.first { $0.id == incident.id }
+        check(recovered?.originals.mapValues(\.data) == incident.originals.mapValues(\.data), "recovered phases match both archived payloads")
+    }
+}
+try checkPendingRecoveryArchive()
+
 print("PASS: review/collection/storage integration \(checks) checks (real writer, temporary store, no installed app)")
