@@ -109,6 +109,8 @@ Sparkle 2.10.0 공식 아카이브와 SHA-256은 `scripts/prepare-sparkle.sh`에
 
 `bash scripts/test-update-policy.sh`는 정책 서명·경계·만료·적용 범위와 네트워크 실패·정책 철회의 기능 복귀 결정을 검사한다. `test-lifecycle.sh`는 제한 시 입력 해제·재활성화 방지·설정 보존도 확인한다. 실서버 조회는 `bash scripts/test-update-network.sh`로 별도 확인한다. `bash scripts/test-update-integration.sh`는 별도 번들에서 실제 안내창·AppDelegate 제한·오프라인 복귀·서명된 정책 철회를 함께 검사한다. `--interactive`는 재확인 버튼을 직접 확인할 때 사용한다. 운영 정책·실제 한Q 설정·전역 입력 탭은 변경하지 않는다.
 
+예약 확인의 메뉴 표시는 `python3 Tests/UpdateIntegration/Scheduled/run.py`로 검증한다. 독립 앱에서 루프백 시험 피드를 읽고 실제 Sparkle 창을 ‘나중에 알림’으로 닫는다. 이 시험에는 입력 권한이 필요하지 않다.
+
 실제 Sparkle 설치 검증용 별도 앱은 `Tests/UpdateEndToEnd/`와 `scripts/prepare-update-e2e.sh`에 있다. 새 임시 폴더를 만들고 같은 경로를 서버와 준비 스크립트에 전달한다. 서버가 실행된 뒤 다른 터미널에서 준비 스크립트를 실행한다.
 
 ```sh

@@ -46,6 +46,16 @@ final class StatusItemController {
     private var menuOpen = false
     private var stopped = true
     private var disabled = false
+    private var availableVersion: String?
+    private lazy var updateBadge = UpdateBadge()
+
+    private final class UpdateBadge: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+        override func draw(_ dirtyRect: NSRect) {
+            NSColor.systemBlue.setFill()
+            NSBezierPath(ovalIn: bounds).fill()
+        }
+    }
     private let now: () -> TimeInterval
     private let loadImage: () -> NSImage?
     private let settleDelay: TimeInterval
@@ -112,6 +122,36 @@ final class StatusItemController {
     }
 
     func setMenuOpen(_ open: Bool) { menuOpen = open }
+
+    func setAvailableVersion(_ version: String?) {
+        guard availableVersion != version else { return }
+        availableVersion = version
+        if let button = item?.button { updateReminder(on: button) }
+    }
+
+    private func updateReminder(on button: NSStatusBarButton) {
+        guard let version = availableVersion else {
+            updateBadge.removeFromSuperview()
+            button.toolTip = "한Q"
+            button.setAccessibilityLabel("한Q")
+            return
+        }
+        if updateBadge.superview !== button {
+            updateBadge.removeFromSuperview()
+            updateBadge.translatesAutoresizingMaskIntoConstraints = false
+            updateBadge.setAccessibilityElement(false)
+            button.addSubview(updateBadge)
+            NSLayoutConstraint.activate([
+                updateBadge.trailingAnchor.constraint(equalTo: button.trailingAnchor, constant: -2),
+                updateBadge.topAnchor.constraint(equalTo: button.topAnchor, constant: 1),
+                updateBadge.widthAnchor.constraint(equalToConstant: 5),
+                updateBadge.heightAnchor.constraint(equalToConstant: 5)
+            ])
+        }
+        let label = "한Q, \(version) 업데이트 가능"
+        button.toolTip = label
+        button.setAccessibilityLabel(label)
+    }
 
     func setDisabled(_ value: Bool) {
         disabled = value
@@ -248,8 +288,7 @@ final class StatusItemController {
             button.imagePosition = .noImage
             button.title = "한Q"
         }
-        button.toolTip = "한Q"
-        button.setAccessibilityLabel("한Q")
+        updateReminder(on: button)
         button.appearsDisabled = disabled
         button.needsDisplay = true
     }

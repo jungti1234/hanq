@@ -356,6 +356,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         showWindow()
         if !permissionGranted { requestAccessibility() }
         updater.onRestrictionChange = { [weak self] restricted in self?.setUpdateRestricted(restricted) }
+        updater.onAvailableVersionChange = { [weak self] version in self?.statusIcon.setAvailableVersion(version) }
         updater.start()
         #if HANQ_DEVELOPMENT
         showDevelopmentTestPanels()
