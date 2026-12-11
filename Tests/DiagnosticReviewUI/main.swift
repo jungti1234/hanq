@@ -26,6 +26,17 @@ for incident in 1...12 {
 }
 let snapshotURL = root.appendingPathComponent("snapshot")
 try store.copyExportSnapshot(to: snapshotURL, reviewMetadata: true)
+// Exercise the actual list cell with a known timestamp and a leading zero.
+let knownTime = try JSONDecoder().decode([String: Double].self,
+    from: Data(contentsOf: snapshotURL.appendingPathComponent("review-dates.json")))
+var moment = DateComponents()
+moment.calendar = Calendar(identifier: .gregorian)
+moment.timeZone = .current
+moment.year = 2026; moment.month = 12; moment.day = 7
+moment.hour = 10; moment.minute = 42; moment.second = 18
+let preciseTime = moment.date!.timeIntervalSince1970 + 0.024
+try JSONEncoder().encode(knownTime.mapValues { _ in preciseTime })
+    .write(to: snapshotURL.appendingPathComponent("review-dates.json"), options: .atomic)
 let snapshot = try DiagnosticReviewSnapshot(directory: snapshotURL)
 let environment = DiagnosticReviewEnvironment(
     appVersion: "0.3.1-beta.1", build: "306", macOSVersion: "15.7.9", modelIdentifier: "Mac14,7", keyboardLayout: .twoSet,
@@ -43,6 +54,11 @@ check(tables.count == 2, "record list and included-file list")
 check(!views.contains { $0 is NSTabView || $0 is NSSegmentedControl }, "no tabs or range selector")
 let recordTable = tables.first { $0.numberOfColumns == 4 }!
 let fileTable = tables.first { $0.numberOfColumns == 1 }!
+let dateColumn = recordTable.tableColumns.first { $0.identifier.rawValue == "date" }!
+let dateView = controller.tableView(recordTable, viewFor: dateColumn, row: 0) as? NSTableCellView
+check(dateView?.textField?.stringValue == "12-07 10:42:18.024",
+      "saved timestamp retains millisecond precision in the record list")
+
 let deadline = Date().addingTimeInterval(15)
 while fileTable.numberOfRows == 0 && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
 check(recordTable.numberOfRows == 12, "all records exist beyond five visible rows")

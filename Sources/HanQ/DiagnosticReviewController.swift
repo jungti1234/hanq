@@ -270,7 +270,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
             if !button.isEnabled && !saving { button.toolTip = DiagnosticReviewError.tooManySelections.localizedDescription }
             return cell(button, centered: true)
         case "date":
-            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ko_KR"); formatter.dateFormat = "MM-dd HH:mm:ss"
+            let formatter = DateFormatter(); formatter.locale = Locale(identifier: "ko_KR"); formatter.dateFormat = "MM-dd HH:mm:ss.SSS"
             return cell(label(incident.savedAt.map(formatter.string) ?? "저장 시각 미확인"))
         case "kind": return cell(label(incident.manual ? "수동" : "자동"))
         default:
