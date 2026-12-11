@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 
 let onsetKoreanID="com.apple.inputmethod.Korean.2SetKorean"
-struct OnsetSnapshot { let element:AXUIElement;let text:String;let selection:NSRange }
+struct OnsetSnapshot { let element:AXUIElement;let text:String;let selection:NSRange;var observation:EditorTextWindow?=nil }
 final class OnsetRecoveryEngine:NSObject {
     let marker:Int64=0x48414E5100000000 | Int64(UInt32.random(in:1...UInt32.max))
     var canBeginRepair: () -> Bool = { true }
@@ -123,7 +123,7 @@ final class OnsetRecoveryEngine:NSObject {
         guard gateAcknowledged(now:now) else{resumeObservedAt=nil;resumeField=nil;return}
         observePassedIdentity()
         refreshAcknowledgedPassedBaseline()
-        guard currentLayout() != nil,let snap=snapshot(),snap.selection.length==0 else{
+        guard currentLayout() != nil,let snap=snapshot(local:true),snap.selection.length==0 else{
             resumeObservedAt=nil;resumeField=nil;return
         }
         guard let field=resumeField,CFEqual(field,snap.element),let since=resumeObservedAt else{
@@ -171,7 +171,7 @@ final class OnsetRecoveryEngine:NSObject {
     func publishPassedBaseline(_ snap:OnsetSnapshot?){
         guard enabled,!recovering,pending.isEmpty,retainedInput.isEmpty,prefixRemainder.isEmpty,
               let layout=currentLayout(),let snap,snap.selection.length==0 else{gate?.configurePassedBaseline(nil);return}
-        if let last=publishedPassedBaselines.last,CFEqual(last.snapshot.element,snap.element),InputFocusAccess.sameText(last.snapshot.text,snap.text),last.snapshot.selection==snap.selection {
+        if let last=publishedPassedBaselines.last,(last.snapshot.observation ?? .entire)==(snap.observation ?? .entire),CFEqual(last.snapshot.element,snap.element),InputFocusAccess.sameText(last.snapshot.text,snap.text),last.snapshot.selection==snap.selection {
             gate?.configurePassedBaseline(last.revision,sourceID:layout.sourceID);return
         }
         publishedPassedRevision+=1
@@ -207,7 +207,7 @@ final class OnsetRecoveryEngine:NSObject {
         guard let snap else{if !transientReadFailure{gate.discardPassed()};return true}
         if let field=passedField,!CFEqual(field,snap.element){traceReentryObservation("history_field_changed",hasSnapshot:true);gate.discardPassed(reason:.field_changed);return false}
         passedField=snap.element
-        let baseline=passedBaseline.flatMap{CFEqual($0.element,snap.element) && $0.selection.length==0 ? $0:nil}
+        let baseline=passedBaseline.flatMap{($0.observation ?? .entire) == (snap.observation ?? .entire) && CFEqual($0.element,snap.element) && $0.selection.length==0 ? $0:nil}
         switch OnsetLateSequenceDetector.inspect(keys:p.keys,before:baseline?.text ?? "",caret:baseline?.selection.location ?? 0,text:snap.text,selection:snap.selection,sourceID:p.first.sourceID) {
         case .waiting:traceReentryObservation("history_wait",hasSnapshot:true);return true
         case .complete:traceReentryObservation("history_complete",hasSnapshot:true);gate.discardPassed(reason:.already_composed);return false
@@ -280,8 +280,8 @@ final class OnsetRecoveryEngine:NSObject {
     static func firstConsonantBaseline(_ previous:OnsetSnapshot?,current:OnsetSnapshot)->String? {
         // With only one character present there is no surrounding user content
         // to guess or replace. The detector still requires the exact onset key.
-        if current.text.utf16.count == 1,current.selection == NSRange(location:1,length:0){return ""}
-        guard let previous,CFEqual(previous.element,current.element),previous.selection.length == 0 else{return nil}
+        if (current.observation ?? .entire) == .entire,current.text.utf16.count == 1,current.selection == NSRange(location:1,length:0){return ""}
+        guard let previous,(previous.observation ?? .entire) == (current.observation ?? .entire),CFEqual(previous.element,current.element),previous.selection.length == 0 else{return nil}
         let length=previous.text.utf16.count
         if length>0,
            current.selection == NSRange(location:length+2,length:0),
@@ -367,6 +367,7 @@ final class OnsetRecoveryEngine:NSObject {
     var nextBufferedID:Int64=0
     var postedBuffered=0
     // Deterministic failure tests inject only the OS-facing operations.
+    var testObservation:(()->OnsetSnapshot?)?
     var testSnapshot:(()->OnsetSnapshot?)?
     var testCanSelect:(()->Bool)?
     var testCanReplaceText:(()->Bool)?
@@ -477,7 +478,7 @@ final class OnsetRecoveryEngine:NSObject {
         }
         sample();gate?.beat()
     }
-    func snapshot()->OnsetSnapshot?{
+    func snapshot(local:Bool=false)->OnsetSnapshot?{
         let incidentRead=InputIncidentTrace.shared.beginRead(.onsetAX)
         defer{InputIncidentTrace.shared.endRead(.onsetAX,incidentRead)}
         if let testSnapshot{return testSnapshot()}
@@ -502,10 +503,16 @@ final class OnsetRecoveryEngine:NSObject {
                 unavailableReason="active_composition";return nil
             }
         }
-        let content=InputFocusAccess.attributes(element,[kAXValueAttribute,kAXSelectedTextRangeAttribute])
-        guard let text=content[0] as? String else{unavailableReason="text_unreadable";return nil}
-        guard let raw=content[1],CFGetTypeID(raw)==AXValueGetTypeID() else{unavailableReason="selection_unreadable";return nil}
-        var range=CFRange();guard AXValueGetValue(raw as! AXValue,.cfRange,&range),range.location>=0,range.length>=0,range.location+range.length<=text.utf16.count else{unavailableReason="selection_invalid";return nil}
+        let content=InputFocusAccess.attributes(element,[local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute])
+        guard let selected=EditorTextWindow.selection(content[1]) else{unavailableReason="selection_unreadable";return nil}
+        let text:String, range:NSRange, observation:EditorTextWindow?
+        if local {
+            guard let view=EditorTextWindow.read(element,count:content[0],selected:content[1]) else{return snapshot()}
+            text=view.text;range=view.selection;observation=view.window
+        } else {
+            guard let value=content[0] as? String, NSMaxRange(selected)<=value.utf16.count else{unavailableReason="selection_invalid";return nil}
+            text=value;range=selected;observation=nil
+        }
         guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
         if InputIncidentTrace.shared.enabled {
             let trace=InputIncidentTrace.shared
@@ -514,7 +521,7 @@ final class OnsetRecoveryEngine:NSObject {
             let change=incidentShapeProbe.observe(identity:identity,text:text,selection:NSRange(location:range.location,length:range.length),generation:trace.collectionGeneration,ax:evidence)
             trace.shape(.onsetAX,identity:identity,count:text.utf16.count,selected:range.length>0,editing:recovering,change:change)
         } else {incidentShapeProbe.reset()}
-        return OnsetSnapshot(element:element,text:text,selection:NSRange(location:range.location,length:range.length))
+        return OnsetSnapshot(element:element,text:text,selection:NSRange(location:range.location,length:range.length),observation:observation)
     }
     func observeAvailability(_ snap:OnsetSnapshot?){
         let availability=snap == nil ? unavailableReason : "tracking"
@@ -590,11 +597,22 @@ final class OnsetRecoveryEngine:NSObject {
             lastEditable=nil;earlyBaseline=nil;lastText=nil;outsideObservation.reset()
             return
         }
-        let observed=snapshot();traceReentryObservation(observed == nil ? unavailableReason:"tracking",hasSnapshot:observed != nil);observeAvailability(observed)
+        let observed=snapshot(local:true);traceReentryObservation(observed == nil ? unavailableReason:"tracking",hasSnapshot:observed != nil);observeAvailability(observed)
         sampleEarly(observed)
     }
 
     func beginRecovery(_ candidate:OnsetRecoveryPlan,_ snap:OnsetSnapshot,deferred:OnsetInputGate.Reservation?=nil,passed:OnsetInputGate.PassedInput?=nil){
+        if let window=snap.observation {
+            guard candidate.matches(text:snap.text,selection:snap.selection),
+                  let full=snapshot(),full.observation==nil,CFEqual(full.element,snap.element),
+                  let before=window.expanding(candidate.before,observed:snap.text,selection:snap.selection,
+                                              full:full.text,fullSelection:full.selection) else{return}
+            var absolute=candidate
+            absolute.before=before
+            absolute.caret += window.leading
+            beginRecovery(absolute,full,deferred:deferred,passed:passed)
+            return
+        }
         guard canBeginRepair() else{onset.cancel();emergencyStop("manual_edit_busy");return}
         if candidate.replayedText != nil {
             guard candidate.isCommittedLate,canReplaceCommittedText(snap.element) else{gate?.discardPassed();log("committed_replacement_unsupported");return}

@@ -102,4 +102,49 @@ for prefix in [String(repeating:"한",count:600),String(repeating:"한",count:30
         check(InputFocusAccess.sameText(prefix+a,prefix+b)==(prefix+a==prefix+b),"missing recent separator keeps original fallback")
     }}
 }
+func checkEditorTextWindows() {
+    let text = String(repeating: "가", count: 1_500) as NSString
+    let caret = NSRange(location: 640, length: 0)
+    var ranges: [NSRange] = []
+    let read: (NSRange) -> (AXError, String?) = { range in
+        ranges.append(range)
+        return (.success, text.substring(with: range))
+    }
+    let observation = EditorTextWindow.resolve(count: text.length, selection: caret, read: read)
+    check(ranges.count == 1 && ranges[0].length < 200, "one bounded read for a long document")
+    check(observation?.absoluteSelection == caret, "local caret returns to the document coordinate")
+    let next = NSRange(location: caret.location + 1, length: 0)
+    let advanced = EditorTextWindow.resolve(count: text.length, selection: next, preferred: observation?.window, read: read)
+    check(advanced?.window == observation?.window && advanced?.absoluteSelection == next,
+          "adjacent keys keep the same local coordinate space")
+    let unavailable = EditorTextWindow.resolve(count: text.length, selection: caret) { _ in (.cannotComplete, nil) }
+    check(unavailable == nil, "failed AX read provides no local view")
+    let invalid = EditorTextWindow.resolve(count: 4, selection: NSRange(location: 5, length: 0), read: read)
+    check(invalid == nil, "caret beyond the reported document is rejected")
+
+    let short = "가나다" as NSString
+    let unknown = EditorTextWindow.resolve(count: nil, selection: NSRange(location: 2, length: 0)) { range in
+        guard NSMaxRange(range) <= short.length else { return (.illegalArgument, nil) }
+        return (.success, short.substring(with: range))
+    }
+    check(unknown?.text == short as String && unknown?.absoluteSelection.location == 2,
+          "provider with no length is read through its last available UTF-16 unit")
+
+    let window = EditorTextWindow(leading: 3, trailing: 1)
+    let localCaret = NSRange(location: 1, length: 0)
+    let fullCaret = NSRange(location: 4, length: 0)
+    func expanded(_ full: String, _ selection: NSRange) -> String? {
+        window.expanding("ㄱ", observed: "간", selection: localCaret, full: full, fullSelection: selection)
+    }
+    check(expanded("앞🙂간끝", fullCaret) == "앞🙂ㄱ끝", "verified local span preserves complete surrounding text")
+    check(expanded("앞🙂난끝", fullCaret) == nil, "changed observed span rejects expansion")
+    check(expanded("앞🙂간끝", localCaret) == nil, "moved document caret rejects expansion")
+    check(expanded("앞🙂간끝뒤", fullCaret) == nil, "changed trailing extent rejects expansion")
+    let split = EditorTextWindow(leading: 2, trailing: 1)
+    let surrogate = split.expanding("�ㄱ", observed: "�가", selection: NSRange(location: 2, length: 0),
+                                    full: "x😀가y", fullSelection: fullCaret)
+    check(surrogate == "x😀ㄱy", "a window starting inside an emoji preserves its complete scalar")
+}
+checkEditorTextWindows()
+
 print("PASS \(checks) keyboard-focus routing and canonical text equality checks; no OS keys posted")

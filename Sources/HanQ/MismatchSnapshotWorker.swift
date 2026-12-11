@@ -15,13 +15,13 @@ final class MismatchSnapshotWorker {
     private let queue=DispatchQueue(label:"hanq.mismatch.snapshot",qos:.userInitiated)
     private let readOperation:((pid_t)->MismatchSnapshotResult)?
     init(read:((pid_t)->MismatchSnapshotResult)?=nil){readOperation=read}
-    func request(pid:pid_t,semantics:Bool=false,completion:@escaping (MismatchSnapshotResult)->Void){
+    func request(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,completion:@escaping (MismatchSnapshotResult)->Void){
         queue.async {
-            let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics)
+            let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics,local:local,preferred:preferred)
             DispatchQueue.main.async{completion(result)}
         }
     }
-    static func read(pid:pid_t,semantics:Bool=false)->MismatchSnapshotResult {
+    static func read(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil)->MismatchSnapshotResult {
         let began=ProcessInfo.processInfo.systemUptime
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
         defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead)}
@@ -46,7 +46,7 @@ final class MismatchSnapshotWorker {
         guard let element=focused() else{return result(nil,"focused_element_unreadable")}
         let start=ProcessInfo.processInfo.systemUptime
         var values:CFArray?
-        let baseNames=[kAXRoleAttribute,kAXSubroleAttribute,kAXValueAttribute,kAXSelectedTextRangeAttribute]
+        let baseNames=[kAXRoleAttribute,kAXSubroleAttribute,local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute]
         // One optional attribute batch on the existing bounded idle worker;
         // input callbacks never perform these supplemental IPCs or await it.
         let names=(baseNames + (collectSemantics ? ["AXPlaceholderValue",kAXTitleAttribute,kAXDescriptionAttribute,kAXNumberOfCharactersAttribute,kAXWindowAttribute]:[])) as CFArray
@@ -59,6 +59,19 @@ final class MismatchSnapshotWorker {
         guard error == .success,let list=values as? [AnyObject],list.count>=4 else{return result(nil,"attribute_batch_unreadable")}
         guard let role=list[0] as? String,["AXTextArea","AXTextField"].contains(role) else{return result(nil,"not_supported_text_field")}
         guard list[1] as? String != "AXSecureTextField" else{return result(nil,"secure_text_field")}
+        if local {
+            guard let view=EditorTextWindow.read(element,count:list[2],selected:list[3],preferred:preferred) else{return Self.read(pid:pid,semantics:semantics)}
+            guard let final=focused(),CFEqual(element,final) else{return result(nil,"focus_changed_during_snapshot")}
+            var evidence:InputIncidentAXEvidence?,window:AXUIElement?
+            if collectSemantics,list.count>=9 {
+                if view.window == .entire {
+                    var measured=InputIncidentAXEvidence.attributes(list,value:view.text,verified:view.text,route:route)
+                    measured.0.representation=0 // AXValue was not requested.
+                    (evidence,window)=measured
+                } else if CFGetTypeID(list[8])==AXUIElementGetTypeID() {window=(list[8] as! AXUIElement)}
+            }
+            return result(MismatchSnapshot(element:element,text:view.text,selection:view.selection,observation:view.window,incidentAX:evidence,incidentWindow:window,incidentGeneration:diagnosticGeneration))
+        }
         guard let text=MismatchTextReader.value(element,batchValue:list[2]) else{return result(nil,"text_unreadable")}
         let raw=list[3]
         guard CFGetTypeID(raw)==AXValueGetTypeID() else{return result(nil,"selection_unreadable")}

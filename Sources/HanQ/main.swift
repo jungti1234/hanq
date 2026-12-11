@@ -115,6 +115,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let snap=self.mismatchRecovery.engine.snapshot(allowComboBox:true) else{return nil}
             return SourceSwitchBarrier.Snapshot(field:snap.element,text:snap.text,selection:snap.selection)
         }
+        barrier.readObservation = { [weak self, weak barrier] in
+            guard let self, self.permissionGranted, !self.updateRestricted, !IsSecureEventInputEnabled() else { return nil }
+            self.mismatchRecovery.engine.followFrontmost()
+            guard let snap = self.mismatchRecovery.engine.snapshot(allowComboBox:true, local:true, preferred:barrier?.ledgerWindow) else { return nil }
+            return (.init(field:snap.element, text:snap.text, selection:snap.selection), snap.observation ?? .entire)
+        }
         barrier.ready = { [weak self] in
             guard let self else{return false}
             return !self.mismatchRecovery.busy && self.onsetRecovery.engine?.recovering != true && self.onsetRecovery.engine?.gate?.reservation() == nil

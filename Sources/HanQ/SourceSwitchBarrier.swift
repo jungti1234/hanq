@@ -11,6 +11,34 @@ final class SourceSwitchBarrier {
     struct Snapshot { let field:AXUIElement; let text:String; let selection:NSRange }
     static let marker:Int64 = 0x4851535749544348
     var read:()->Snapshot? = {nil}
+    var readObservation: (() -> (Snapshot, EditorTextWindow)?)?
+    private(set) var ledgerWindow = EditorTextWindow.entire
+
+    /// Source changes and explicit edits still use 307's complete document
+    /// checks. Restore its absolute coordinates before those checks run.
+    private func fullSnapshot() -> Snapshot? {
+        guard let snap = read() else { return nil }
+        guard ledgerWindow != .entire, let field, CFEqual(field, snap.field) else { return snap }
+        let full = snap.text as NSString
+        let start = ledgerWindow.leading
+        guard let tail = ledgerWindow.trailing, start <= full.length,
+              tail <= full.length - start else { return nil }
+        let prefix = full.substring(to:start)
+        let suffix = full.substring(from:full.length-tail)
+        func absolute(_ local: MismatchReplayLedger) -> MismatchReplayLedger {
+            var result = MismatchReplayLedger(before: prefix + local.before + suffix,
+                                              caret: start + local.caret)
+            result.segments = local.segments
+            result.postDeletionPrefixCount = local.postDeletionPrefixCount
+            return result
+        }
+        ledger = ledger.map(absolute)
+        priorKeyLedger = priorKeyLedger.map(absolute)
+        selectedRange = selectedRange.map(ledgerWindow.absolute)
+        ledgerWindow = .entire
+        return snap
+    }
+
     var readFocus:(()->AXUIElement?)?
     var source:()->String = InputSourceAccess.currentID
     var ready:()->Bool = {true}
@@ -231,7 +259,7 @@ final class SourceSwitchBarrier {
         ledger=acknowledged;selectedRange=nil;mismatchedSnapshot=nil
         trace("source_initial_body_removed")
     }
-    func resetObservation(){deferredHistoryEpoch=nil;field=nil;ledger=nil;priorKeyLedger=nil;deletionHistory=nil;mismatchedSnapshot=nil;lastTextMatch=nil;lastKeyAt=0;priorKeyAt=0;historyStarted=0;selectedRange=nil;pendingSelectAll=false;selectionCommitPending=false;awaitingSelection=false;selectionAttempts=0}
+    func resetObservation(){ledgerWindow = .entire;deferredHistoryEpoch=nil;field=nil;ledger=nil;priorKeyLedger=nil;deletionHistory=nil;mismatchedSnapshot=nil;lastTextMatch=nil;lastKeyAt=0;priorKeyAt=0;historyStarted=0;selectedRange=nil;pendingSelectAll=false;selectionCommitPending=false;awaitingSelection=false;selectionAttempts=0}
     // Backspace can remove one component of live Hangul rather than commit the
     // remaining syllable. Reuse only our observed key prefix, after the editor
     // proves its entire text and caret. Never decompose existing editor text.
@@ -280,6 +308,38 @@ final class SourceSwitchBarrier {
         guard let field,CFEqual(field,snap.element) else{incidentTrace.decision(.handoff,.handoffField);return nil}
         guard source()==mismatchKoreanID else{incidentTrace.decision(.handoff,.handoffSource);return nil}
         guard historyStarted>boundary else{incidentTrace.decision(.handoff,historyStarted==0 ? .handoffUninitialized:.handoffBoundary);return nil}
+        // Rebase the full ledger only for this read. The source transaction
+        // keeps its original absolute coordinates and verifies the whole field.
+        if (snap.observation ?? .entire) != ledgerWindow {
+            guard ledgerWindow == .entire, let window=snap.observation else { return nil }
+            if ledger?.postDeletionPrefixCount != nil || priorKeyLedger?.postDeletionPrefixCount != nil {
+                guard let full = fullSnapshot(), CFEqual(full.field, snap.element),
+                      window.expanding(snap.text, observed: snap.text, selection: snap.selection,
+                                       full: full.text, fullSelection: full.selection) != nil else { return nil }
+                resolveDeletionBoundary(full)
+            }
+            let histories = allowPrior ? [(ledger,lastKeyAt),(priorKeyLedger,priorKeyAt)] : [(ledger,lastKeyAt)]
+            for (history,time) in histories {
+                let elapsed = now()-time
+                guard let history, let tail = window.trailing,
+                      elapsed >= 0, elapsed <= 5 else { continue }
+                let before = history.before as NSString
+                guard window.leading <= history.caret, tail <= before.length-history.caret else { continue }
+                let range = NSRange(location: window.leading, length: before.length-window.leading-tail)
+                var local = MismatchReplayLedger(before: before.substring(with: range), caret: history.caret-window.leading)
+                local.segments = history.segments
+                local.postDeletionPrefixCount = history.postDeletionPrefixCount
+                let observed = Snapshot(field: snap.element, text: snap.text, selection: snap.selection)
+                local = resolvingDeletionBoundary(observed, local)
+                guard let plan = local.lastTwoSetPlan() else { continue }
+                if (local.selection == snap.selection && InputFocusAccess.sameText(local.text, snap.text))
+                    || plan.matches(text:snap.text,selection:snap.selection)
+                    || plan.partialFailurePlan(text:snap.text,selection:snap.selection) != nil {
+                    return (plan,time)
+                }
+            }
+            return nil
+        }
         resolveDeletionBoundary(.init(field:snap.element,text:snap.text,selection:snap.selection))
         let histories=allowPrior ? [(ledger,lastKeyAt),(priorKeyLedger,priorKeyAt)]:[(ledger,lastKeyAt)]
         var rejection=InputIncidentTrace.DecisionReason.handoffNoHistory
@@ -312,7 +372,7 @@ final class SourceSwitchBarrier {
     private func refreshIdleField() {
         guard !busy,isReady(),let field else{return}
         let focused:AXUIElement?
-        if let readFocus {focused=readFocus()} else{focused=read()?.field}
+        if let readFocus {focused=readFocus()} else{focused=fullSnapshot()?.field}
         guard let focused,!CFEqual(field,focused) else{return}
         resetObservation()
         trace("observation_field_changed")
@@ -363,7 +423,7 @@ final class SourceSwitchBarrier {
     func adoptVerifiedReplay(_ replay:MismatchReplayLedger, snapshot:MismatchSnapshot) {
         guard manualEdit==nil,replay.text==snapshot.text,replay.selection==snapshot.selection else{return}
         guard transactionField == nil || CFEqual(transactionField!,snapshot.element) else{return}
-        field=snapshot.element;ledger=replay;selectedRange=nil;externalEditPending=false
+        field=snapshot.element;ledgerWindow = .entire;ledger=replay;selectedRange=nil;externalEditPending=false
         priorKeyLedger=nil;lastKeyAt=now();historyStarted=MismatchRecoveryEngine.sourceEventTime()
         trace("repair_history_adopted")
     }
@@ -383,7 +443,7 @@ final class SourceSwitchBarrier {
         }
         let flags=event.flags.intersection([.maskCommand,.maskControl,.maskAlternate])
         if heldCode==51,flags.isEmpty,!event.flags.contains(.maskShift) {
-            let snap=read()
+            let snap=fullSnapshot()
             if let snap {restoreDeletionHistory(snap)}
             var saved:(field:AXUIElement,ledger:MismatchReplayLedger,started:CGEventTimestamp)?
             if let snap,let field,CFEqual(field,snap.field),selectedRange==nil,
@@ -397,7 +457,8 @@ final class SourceSwitchBarrier {
         }
         if event.getIntegerValueField(.keyboardEventKeycode)==0,flags == .maskCommand,!event.flags.contains(.maskShift) {
             refreshIdleField()
-            if ledger == nil,let snap=read(){field=snap.field;ledger=MismatchReplayLedger(before:snap.text,caret:snap.selection.location)}
+            if ledgerWindow != .entire, fullSnapshot() == nil { resetObservation() }
+            if ledger == nil,let snap=fullSnapshot(){field=snap.field;ledger=MismatchReplayLedger(before:snap.text,caret:snap.selection.location)}
             selectedRange=ledger.map{NSRange(location:0,length:$0.text.utf16.count)}
             pendingSelectAll=selectedRange != nil
             selectionCommitPending=pendingSelectAll
@@ -416,11 +477,19 @@ final class SourceSwitchBarrier {
         guard id.hasPrefix("com.apple.keylayout." ) || MismatchKeyboardLayout.supports(id) else{resetObservation();return}
         refreshIdleField()
         if ledger == nil {
-            guard let snap=read(),snap.selection.location>=0,snap.selection.length>=0,
-                  NSMaxRange(snap.selection)<=snap.text.utf16.count else{return}
+            var initial: (Snapshot, EditorTextWindow)?
+            if deletionHistory == nil, let observed = readObservation?(),
+               observed.1.trailing != nil, observed.0.selection.length == 0 {
+                initial = observed
+            } else if let full = fullSnapshot() {
+                initial = (full, .entire)
+            }
+            guard let (snap, window) = initial, snap.selection.location >= 0,
+                  snap.selection.length >= 0, NSMaxRange(snap.selection) <= snap.text.utf16.count else { return }
             restoreDeletionHistory(snap)
             if ledger == nil {
                 field=snap.field
+                ledgerWindow=window
                 ledger=MismatchReplayLedger(before:(snap.text as NSString).replacingCharacters(in:snap.selection,with:""),caret:snap.selection.location)
             }
         }
@@ -493,7 +562,7 @@ final class SourceSwitchBarrier {
             busy=true;target=id;targetTimestamp=timestamp;deadline=now()+1;waitReason=nil;lastTextMatch=nil
             trace("waiting_for_editor");schedule();return true
         }
-        if ledger == nil,let snap=read(){field=snap.field;ledger=MismatchReplayLedger(before:snap.text,caret:snap.selection.location);selectedRange=snap.selection}
+        if ledger == nil,let snap=fullSnapshot(){field=snap.field;ledger=MismatchReplayLedger(before:snap.text,caret:snap.selection.location);selectedRange=snap.selection}
         guard field != nil,ledger != nil else{return false}
         if !busy { transactionField=field }
         busy=true;target=id;targetTimestamp=timestamp;deadline=now()+1.0;waitReason=nil;lastTextMatch=nil;trace("waiting_for_editor");schedule();return true
@@ -545,14 +614,14 @@ final class SourceSwitchBarrier {
                 replayNext();return
             }
             let focused:AXUIElement?
-            if let readFocus {focused=readFocus()} else{focused=read()?.field}
+            if let readFocus {focused=readFocus()} else{focused=fullSnapshot()?.field}
             guard let focused else{wait("waiting_for_focus");return}
             guard let transactionField,CFEqual(transactionField,focused) else{fail("focus_changed");return}
             replayNext();return
         }
         // A missing AX reply is not evidence that another field owns focus.
         // Keep later keys queued and retry within the existing deadline.
-        guard let snap=read() else{wait("waiting_for_snapshot");return}
+        guard let snap=fullSnapshot() else{wait("waiting_for_snapshot");return}
         guard let transactionField,CFEqual(transactionField,snap.field) else{fail("focus_changed");return}
         if externalEditPending {
             guard isReady() else{wait("waiting_for_repair");return}
