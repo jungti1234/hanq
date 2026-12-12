@@ -26,7 +26,7 @@ func capture(_ id: Int, _ phase: Int, runID: String? = nil, trigger: Int? = nil)
         "incident": id, "phase": phase, "trigger": cause,
         "frames": frames, "discardedOldFrames": 4,
         "clipboard": "SECRET_CLIPBOARD", "password": "SECRET_PASSWORD", "path": "/SECRET/PATH",
-        "capturePreservation": ["postOmittedFrames": 2, "endedOnShutdown": phase == 1, "requests": [["trigger": cause, "detail": cause == 6 ? 1 : 0]]],
+        "capturePreservation": ["postOmittedFrames": 2, "postMetadataLimited": phase == 1, "endedOnShutdown": phase == 1, "requests": [["trigger": cause, "detail": cause == 6 ? 1 : 0]]],
         "observationDelivery": ["overflow": ["1": 3], "coalesced": ["1": 5], "omitted": ["1": 7]]]
     return try JSONSerialization.data(withJSONObject: object)
 }
@@ -50,6 +50,7 @@ check(files.contains { $0.path == "environment.json" }, "environment is uncondit
 let rawFiles = files.filter { $0.path.hasPrefix("incident-") }
 check(rawFiles.count == 2, "whole original pre and post pair included")
 let text = files.map(\.readableText).joined()
+check(text.contains("부가 정보 제한") && text.contains("일부 상태 기준값, 앱 정보 또는 누적 통계"), "post metadata warning survives review")
 for secret in ["SECRET_INPUT", "SECRET_CLIPBOARD", "SECRET_PASSWORD", "SECRET_UNKNOWN", "SECRET/PATH", "keyClass", "timestampMicros", "incomingFlags", "998877", "123456789"] {
     check(!text.contains(secret), "preview does not display arbitrary strings or raw event metadata: \(secret)")
 }

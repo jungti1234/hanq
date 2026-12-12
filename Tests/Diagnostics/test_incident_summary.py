@@ -92,6 +92,18 @@ class IncidentSummaryTests(unittest.TestCase):
         preserved=dict(deferred=True,requests=[request],postCapacity=4096,postOmittedFrames=0,closed=True,closedMilliseconds=1020,endedOnShutdown=False)
         backlog=dict(automaticCapacity=16,manualCapacity=4,requestCapacityPerTrigger=16,requestsPerWindow=32,pendingAutomatic=1,pendingManual=0,requested={'5':1},merged={},deferred={'5':1},requestOverflow={},windowOverflow={},postOverflow={},discardedOnDisable={},submittedWindows=1,completedWindows=0)
         data=dict(schema=1,trigger=5,frames=[],capturePreservation=preserved,captureBacklog=backlog)
+        limited=dict(preserved, postMetadataLimited=True)
+        self.assertTrue(summary.capture_preservation(limited)["postMetadataLimited"])
+        for base in [preserved, limited]:
+            cutoff=dict(base, endedForLowSpace=True)
+            self.assertTrue(summary.capture_preservation(cutoff)["endedForLowSpace"])
+            for invalid in [dict(cutoff, endedForLowSpace=1), dict(cutoff, endedOnShutdown=True),
+                            dict(cutoff, closed=False, closedMilliseconds=None)]:
+                with self.assertRaises(ValueError):
+                    summary.capture_preservation(invalid)
+        for invalid in [False, 1, "true", None]:
+            with self.assertRaises(ValueError):
+                summary.capture_preservation(dict(preserved, postMetadataLimited=invalid))
         result=summary.summarize(data)
         self.assertEqual(result['capture_preservation']['requests'][0]['detail'],31)
         self.assertEqual(result['capture_backlog']['deferred'],{'5':1})

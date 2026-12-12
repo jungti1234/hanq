@@ -1377,6 +1377,7 @@ final class InputIncidentTrace {
         let deferred:Bool;let requests:[CaptureRequest]
         let postCapacity:Int;let postOmittedFrames:Int;let closed:Bool;let closedMilliseconds:Int?;let endedOnShutdown:Bool
         var endedForLowSpace: Bool? = nil
+        var postMetadataLimited: Bool? = nil
     }
     struct CaptureBacklog:Codable {
         let automaticCapacity:Int;let manualCapacity:Int;let requestCapacityPerTrigger:Int;let requestsPerWindow:Int
@@ -1402,8 +1403,8 @@ final class InputIncidentTrace {
         let lossCountersMayLag=true
         let skippedEvents:[Int:Int]
         let skippedAuxiliary:[Int:Int]
-        let decisionDelivery:DecisionDelivery
-        let observationDelivery:ObservationDelivery
+        var decisionDelivery:DecisionDelivery
+        var observationDelivery:ObservationDelivery
         let captureTiming:DecisionTiming
         let trigger:Trigger;let incident:Int;let phase:Int;let discardedOldFrames:Int;var frames:DiagnosticFrameSelection
         // Prior completed writes only. The companion status includes this write.
@@ -1412,6 +1413,30 @@ final class InputIncidentTrace {
         var capturePreservation:CapturePreservation?=nil
         var captureBacklog:CaptureBacklog?=nil
         var clockOriginMicros:Int?=nil
+        // The reserved envelope always fits one request, coverage and the captured
+        // packets. Expanded summaries may grow while a shared window is open.
+        func fittingPostMetadata(reserved: Int, lease: DiagnosticCaptureLease) -> Capture {
+            let extra = metadataMemoryCharge - reserved
+            if extra <= 0 || lease.grow(extra) { return self }
+
+            var limited = self
+            limited.capturePreservation?.postMetadataLimited = true
+            limited.shapeBaselines = nil
+            if limited.metadataMemoryCharge <= reserved { return limited }
+            limited.applicationInfo = nil
+            if limited.metadataMemoryCharge <= reserved { return limited }
+
+            // Keep the original packet sequence even when cumulative delivery
+            // dictionaries alone outgrow the envelope. Missing stats are flagged.
+            limited.captureBacklog = nil
+            limited.decisionDelivery = DecisionDelivery(capacity: decisionDelivery.capacity,
+                                                        overflow: [:], waits: [:])
+            limited.observationDelivery = ObservationDelivery(capacity: observationDelivery.capacity,
+                readCapacity: observationDelivery.readCapacity, processed: [:], overflow: [:],
+                omitted: [:], coalesced: [:], waits: [:])
+            return limited
+        }
+
         var metadataMemoryCharge:Int {
             func dictionary<K,V>(_ value:[K:V])->Int{128+value.count*4*(MemoryLayout<K>.stride+MemoryLayout<V>.stride+16)}
             var result=MemoryLayout<Self>.stride+4096
@@ -1473,13 +1498,25 @@ final class InputIncidentTrace {
     // closures receive value snapshots; a window slot is held through both writes.
     private final class CaptureWindow {
         var manualResult: DiagnosticManualCapture?
-        var before:Capture;var after:Capture?
+        let trigger: Trigger
+        let incident: Int
+        let deferredBefore: Capture?
+        let postMetadataReservation: Int
+        var after: Capture?
         var requests:[CaptureRequest];let deferred:Bool;let generation:Int32
         var post:[DiagnosticPackedFrame]=[];var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
         var closedMilliseconds:Int?;var endedOnShutdown=false
         var endedForLowSpace: Bool?
-        init(_ before:Capture,_ request:CaptureRequest,deferred:Bool,generation:Int32){
-            self.before=before;self.requests=[request];self.deferred=deferred;self.generation=generation
+        var postMetadataLimited = false
+        init(_ before:Capture,_ request:CaptureRequest,deferred:Bool,generation:Int32,postMetadataReservation:Int){
+            trigger = before.trigger
+            incident = before.incident
+            // Only the legacy deferred writer needs a second copy of the pre.
+            // For an immediate save its lease follows the writer. The window
+            // retains only its post reservation and the request identity.
+            deferredBefore = deferred ? before : nil
+            self.postMetadataReservation = postMetadataReservation
+            self.requests=[request];self.deferred=deferred;self.generation=generation
         }
     }
     private var windows:[Int:CaptureWindow]=[:]
@@ -1655,7 +1692,7 @@ final class InputIncidentTrace {
             lock.lock()
             clearObservationHistory(active: false)
             lock.unlock()
-            let incomplete = overflow != capturePostOverflow || windows.values.contains { $0.postOmitted > 0 }
+            let incomplete = overflow != capturePostOverflow || windows.values.contains { $0.postOmitted > 0 || $0.postMetadataLimited }
             queue.async { [self] in
                 // One bounded final flush. If the device already reported
                 // ENOSPC, keep unsaved payloads available for the quit dialog.
@@ -1736,11 +1773,11 @@ final class InputIncidentTrace {
             if let previous=window.post.last,previous.sequence==frame.sequence {
                 if previous.data != packet.data {
                     if sharedStore==nil || window.postLease?.grow(max(0,packet.accountedBytes-previous.accountedBytes))==true{window.post[window.post.count-1]=packet}
-                    else{window.postOmitted+=1;capturePostOverflow[window.before.trigger.rawValue,default:0]+=1}
+                    else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
                 }
                 continue
             }
-            if window.post.count<capacity,(sharedStore==nil || window.postLease?.grow(packet.accountedBytes)==true){window.post.append(packet)}else{window.postOmitted+=1;capturePostOverflow[window.before.trigger.rawValue,default:0]+=1}
+            if window.post.count<capacity,(sharedStore==nil || window.postLease?.grow(packet.accountedBytes)==true){window.post.append(packet)}else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
         }
     }
     private func updatePreservedLastFrame(){preservePreviousFrame()}
@@ -1771,7 +1808,7 @@ final class InputIncidentTrace {
     }
     private func backlogSnapshot()->CaptureBacklog {
         CaptureBacklog(automaticCapacity:sharedStore==nil ? 16:128,manualCapacity:4,requestCapacityPerTrigger:16,requestsPerWindow:32,
-            pendingAutomatic:windows.values.filter{$0.before.trigger != .manual}.count,pendingManual:windows.values.filter{$0.before.trigger == .manual}.count,
+            pendingAutomatic:windows.values.filter{$0.trigger != .manual}.count,pendingManual:windows.values.filter{$0.trigger == .manual}.count,
             requested:captureRequested,merged:captureMerged,deferred:captureDeferred,requestOverflow:captureRequestOverflow,windowOverflow:captureWindowOverflow,postOverflow:capturePostOverflow,discardedOnDisable:captureDiscarded,submittedWindows:submittedWindows,completedWindows:completedWindows)
     }
     private func collectCaptureOverflow(){
@@ -1894,9 +1931,9 @@ final class InputIncidentTrace {
                     request.journalApplications = readSpan.applications
                 }
                 captureRequested[reason.rawValue,default:0]+=1
-                if sharedStore==nil,reason != .manual,reason != .recoveryStarted,let window=windows.values.filter({!$0.closed && $0.before.trigger != .manual && $0.requests.count<32 && $0.post.count<capacity && request.milliseconds-($0.requests.last?.milliseconds ?? 0)<1000}).max(by:{$0.before.incident<$1.before.incident}) {
+                if sharedStore==nil,reason != .manual,reason != .recoveryStarted,let window=windows.values.filter({!$0.closed && $0.trigger != .manual && $0.requests.count<32 && $0.post.count<capacity && request.milliseconds-($0.requests.last?.milliseconds ?? 0)<1000}).max(by:{$0.incident<$1.incident}) {
                     window.requests.append(request);captureMerged[reason.rawValue,default:0]+=1
-                    let code=reason == window.before.trigger ? reason.rawValue%8:reason.rawValue%8+8
+                    let code=reason == window.trigger ? reason.rawValue%8:reason.rawValue%8+8
                     observationOmitted[observationCode(.capture,.main,code),default:0]+=1
                     scheduleClose(window);return
                 }
@@ -1907,7 +1944,7 @@ final class InputIncidentTrace {
                     coreContext.applicationInfo = applicationRegistry.snapshot(DiagnosticApplicationReferences.ids(refs.packed))
                 }
                 // The request occurrence was recorded before detailed admission.
-                let pending=windows.values.filter{($0.before.trigger == .manual)==(reason == .manual)}.count
+                let pending=windows.values.filter{($0.trigger == .manual)==(reason == .manual)}.count
                 guard pending<(reason == .manual ? 4:(sharedStore==nil ? 16:128)) else{
                     captureWindowOverflow[reason.rawValue,default:0]+=1
                     OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);manual?.finish(.incomplete);return
@@ -1922,20 +1959,20 @@ final class InputIncidentTrace {
                     observationOmitted[observationCode(.capture,.main,reason.rawValue%8+8),default:0]+=1
                 }else if reason != .manual{lastTrigger=clock()}
                 let before=snapshot(reason,timing:timing,incident:captures,applications:request.journalApplications)
-                let preLease=sharedStore==nil ? nil:captureMemory.lease(before.frames.packets.reduce(before.metadataMemoryCharge){$0+$1.accountedBytes},manual:reason == .manual)
-                let postLease=sharedStore==nil ? nil:captureMemory.lease(before.metadataMemoryCharge,manual:reason == .manual)
+                let metadata = sharedStore == nil ? 0 : before.metadataMemoryCharge
+                let preLease=sharedStore==nil ? nil:captureMemory.lease(before.frames.packets.reduce(metadata){$0+$1.accountedBytes},manual:reason == .manual)
+                let postLease=sharedStore==nil ? nil:captureMemory.lease(metadata,manual:reason == .manual)
                 guard sharedStore==nil || (preLease != nil && postLease != nil) else {
                     captureWindowOverflow[reason.rawValue,default:0]+=1
                     OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);manual?.finish(.incomplete);return
                 }
-                let window=CaptureWindow(before,request,deferred:deferred,generation:generation)
+                let window=CaptureWindow(before,request,deferred:deferred,generation:generation,postMetadataReservation:metadata)
                 window.manualResult=manual
                 window.postLease=postLease
                 windows[captures]=window
                 if !deferred {
                     var value=before;value.capturePreservation=preservation(window);value.captureBacklog=backlogSnapshot()
                     queue.async{[self] in if gate.generation==generation || finishingGeneration==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
-                    if sharedStore != nil{window.before.frames=DiagnosticFrameSelection([])}
                 }
                 scheduleClose(window)
             }
@@ -1946,7 +1983,7 @@ final class InputIncidentTrace {
     }
     private func scheduleClose(_ window:CaptureWindow){
         window.revision+=1
-        let revision=window.revision,incident=window.before.incident,generation=window.generation
+        let revision=window.revision,incident=window.incident,generation=window.generation
         decisionQueue.asyncAfter(deadline:.now()+3){[self] in
             guard gate.generation==generation,let current=windows[incident],!current.closed,current.revision==revision else{return}
             closeWindow(current)
@@ -1955,15 +1992,15 @@ final class InputIncidentTrace {
     private func closeWindow(_ window:CaptureWindow){
         collectDecisionOverflow();collectCaptureOverflow();let counters=collectObservationCounters()
         let time=clock(),enqueued=observationClock()
-        withObservation(.capture,.main,window.before.trigger.rawValue+24,observedAt:time,enqueuedAt:enqueued){timing in
-            guard gate.generation==window.generation,windows[window.before.incident] === window else{return}
+        withObservation(.capture,.main,window.trigger.rawValue+24,observedAt:time,enqueuedAt:enqueued){timing in
+            guard gate.generation==window.generation,windows[window.incident] === window else{return}
             mergeObservationCounters(counters);preservePreviousFrame();window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000)
-            window.after=snapshot(window.before.trigger,timing:timing,incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
+            window.after=snapshot(window.trigger,timing:timing,incident:window.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             if window.deferred{drainDeferred()}else{submitWindow(window)}
         }
     }
     private func drainDeferred(){
-        let pending=windows.values.filter{$0.deferred && !$0.submitted}.sorted{$0.before.incident<$1.before.incident}
+        let pending=windows.values.filter{$0.deferred && !$0.submitted}.sorted{$0.incident<$1.incident}
         let ready=Array(pending.prefix(while:{$0.closed}))
         guard !ready.isEmpty else{return}
         let remaining=10-(clock()-lastTrigger)
@@ -1984,22 +2021,23 @@ final class InputIncidentTrace {
         window.submitted=true;submittedWindows+=1
         let manual=window.manualResult
         if window.postOmitted>0{manual?.finish(.incomplete)}
-        var before=window.before
         let value=preservation(window),backlog=backlogSnapshot()
-        before.capturePreservation=value;before.captureBacklog=backlog
+        var before=window.deferredBefore
+        before?.capturePreservation=value;before?.captureBacklog=backlog
         after.capturePreservation=value;after.captureBacklog=backlog
-        if sharedStore != nil,window.postLease?.grow(after.metadataMemoryCharge) != true {
-            capturePostOverflow[before.trigger.rawValue,default:0]+=max(1,after.frames.count)
-            var context=DiagnosticCriticalJournal.Context(trace:runID,incident:before.incident,sequence:sequence,lane:0,kind:before.trigger.rawValue,category:1,count:after.frames.count,episode:0);context.requestID=window.requests.first?.requestID
-            OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:context,observation:true)
-            manual?.finish(.incomplete)
-            windows.removeValue(forKey:before.incident);return
+        window.after = nil
+        let generation=window.generation,incident=window.incident,postLease=window.postLease
+        if let postLease {
+            after = after.fittingPostMetadata(reserved: window.postMetadataReservation, lease: postLease)
+            if after.capturePreservation?.postMetadataLimited == true {
+                window.postMetadataLimited = true
+                manual?.finish(.incomplete)
+            }
         }
-        let writeBefore=window.deferred,generation=window.generation,incident=before.incident,postLease=window.postLease
-        queue.async{[self] in
+        queue.async{[self, before, after] in
             let attemptedPost=gate.generation==generation || finishingGeneration==generation
             if !attemptedPost{manual?.finish(.incomplete)}
-            if writeBefore, attemptedPost { write(before, manual: manual) }
+            if let before, attemptedPost { write(before, manual: manual) }
             if attemptedPost { write(after, lease: postLease, manual: manual) }
             decisionQueue.async{[self] in
                 lock.lock();defer{lock.unlock()}
@@ -2340,7 +2378,7 @@ final class InputIncidentTrace {
         decisionQueue.async{[self] in
             let generation=gate.generation
             lock.lock()
-            let manualWindows=windows.values.filter{$0.before.trigger == .manual}
+            let manualWindows=windows.values.filter{$0.trigger == .manual}
             let posts=manualWindows.filter{!$0.submitted}
             let now=Int(max(0,(clock()-origin)*1000))
             let metadata=snapshot(.manual,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:0,frames:[]).metadataMemoryCharge
@@ -2391,7 +2429,7 @@ final class InputIncidentTrace {
     }
     private func finishExport(incidents:Set<Int>,to directory:URL,reviewMetadata:Bool,request:DiagnosticSnapshotRequest,deadline:DispatchTime,completion:@escaping(Result<Void,Error>)->Void){
         do{try request.check()}catch{completion(.failure(error));return}
-        let pending=windows.values.filter{incidents.contains($0.before.incident) && !$0.submitted}
+        let pending=windows.values.filter{incidents.contains($0.incident) && !$0.submitted}
         if !pending.isEmpty {
             request.report(.waiting,pending.count,incidents.count)
             guard DispatchTime.now()<deadline else{completion(.failure(DiagnosticLogExport.Failure.busy));return}
@@ -2506,11 +2544,11 @@ final class InputIncidentTrace {
     private func finishCaptureWindowsForQuit(lowSpace:Bool=false){
         lock.lock();defer{lock.unlock()}
         preservePreviousFrame()
-        for window in windows.values.sorted(by:{$0.before.incident<$1.before.incident}) where !window.submitted {
+        for window in windows.values.sorted(by:{$0.incident<$1.incident}) where !window.submitted {
             if !window.closed {
                 window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown = !lowSpace
                 if lowSpace { window.endedForLowSpace = true }
-                window.after=snapshot(window.before.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
+                window.after=snapshot(window.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             }
             submitWindow(window)
         }

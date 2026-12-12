@@ -195,6 +195,36 @@ cancel.mark();cancel.flush()
 check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[3]==1,"queued original post cancellation counted by trigger")
 check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[5]==1,"deferred window cancellation counted independently")
 
+// No second reservation for an already funded post. A growing aggregate
+// must not cost an accepted window its observed packets or identity.
+do {
+    let memory = DiagnosticCaptureMemory()
+    let reservation = post.metadataMemoryCharge
+    let held = memory.lease(memory.limit, manual: false)!
+    let unchanged = post.fittingPostMetadata(reserved: reservation, lease: held)
+    check(unchanged.capturePreservation?.postMetadataLimited == nil, "reserved envelope is sufficient")
+    var expanded = post
+    let manyCounters = Dictionary(uniqueKeysWithValues: (0..<1024).map { ($0, 1) })
+    expanded.observationDelivery = .init(capacity: 4096, readCapacity: 128, processed: manyCounters,
+                                         overflow: [:], omitted: [:], coalesced: [:], waits: [:])
+    check(expanded.metadataMemoryCharge > reservation, "fixture needs additional metadata")
+    let partial = expanded.fittingPostMetadata(reserved: reservation, lease: held)
+    check(partial.capturePreservation?.postMetadataLimited == true && partial.metadataMemoryCharge <= reservation,
+          "bounded fallback identifies incomplete statistics")
+    check(partial.frames.map(\.sequence) == post.frames.map(\.sequence) &&
+          partial.capturePreservation?.requests.first?.requestID == post.capturePreservation?.requests.first?.requestID &&
+          partial.coverage?.frames == post.coverage?.frames && strict(partial), "post identity and observations survive pressure")
+    var cutoff = partial
+    cutoff.capturePreservation?.endedForLowSpace = true
+    check(strict(cutoff), "an early low space stop and the metadata limit can coexist")
+    cutoff.capturePreservation?.endedForLowSpace = false
+    check(!strict(cutoff), "reject spurious low space flags")
+    let manual = memory.lease(reservation, manual: true)!
+    let full = expanded.fittingPostMetadata(reserved: reservation, lease: manual)
+    check(memory.status.manual == expanded.metadataMemoryCharge && full.observationDelivery.processed == manyCounters,
+          "only the growth is charged when capacity remains")
+}
+
 // Strict metadata rejects arbitrary strings and unknown nested fields.
 var object=(try! JSONSerialization.jsonObject(with:encoded(post))) as! [String:Any]
 var preserved=object["capturePreservation"] as! [String:Any];preserved["text"]="PRIVATE";object["capturePreservation"]=preserved

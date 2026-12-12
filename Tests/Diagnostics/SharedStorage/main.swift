@@ -151,6 +151,63 @@ for file in selected where DiagnosticSharedStore.validName(file.path){check(try 
 let archive=try! DiagnosticReviewArchive(files:selected)
 check(archive.bytes>0,"selected dependency archive built")
 trace.stopAndFlush()
+// Overlap automatic windows while detail writes are denied. Rebuild the
+// request IDs and both ordered ranges from disk after the writer recovers.
+do {
+    let folder = directory("overlapping-posts")
+    let failureLock = NSLock()
+    var deny = false
+    func blockWrites(_ value: Bool) {
+        failureLock.lock()
+        deny = value
+        failureLock.unlock()
+    }
+    var now = 100.0
+    let recorder = InputIncidentTrace(destination: folder, clock: { now }, sharedWriter: { fd, data, size in
+        failureLock.lock()
+        let blocked = deny
+        failureLock.unlock()
+        if blocked { errno = EACCES; return -1 }
+        return Darwin.write(fd, data, size)
+    })
+    recorder.flush()
+    for i in 1...1384 { recorder.replayFrameForTest(frame(i, i * 9800 / 1384)) }
+    now = 110
+    blockWrites(true)
+    for _ in 1...25 { recorder.captureForTest(.axDelay); recorder.flush() }
+    check(recorder.sharedStatsForTest()?.submitted == 25, "each automatic pre reached storage")
+    for i in 1...211 { recorder.replayFrameForTest(frame(1384 + i, 10000 + i * 2900 / 211)) }
+    now = 113
+    recorder.finishCaptureWindowsForTest()
+    recorder.flush()
+    let pending = recorder.sharedStatsForTest()!
+    check(pending.submitted == 50 && pending.rejected == 0 && pending.pendingBytes > 0,
+          "all admitted posts reach the blocked writer")
+    blockWrites(false)
+    let ready = DispatchSemaphore(value: 0)
+    recorder.prepareForQuit { _ in ready.signal() }
+    check(ready.wait(timeout: .now() + 10) == .success, "restore queued data")
+    recorder.flush()
+    let saved = recorder.sharedStatsForTest()!
+    check(saved.saved == 50 && saved.pendingBytes == 0 && recorder.captureMemoryForTest().automatic == 0,
+          "all memory leases are returned after recovery")
+    let shared = folder.appendingPathComponent(DiagnosticSharedStore.directoryName)
+    var seen = [String: Set<Int>]()
+    for name in names(shared) {
+        let item = try DiagnosticSharedStore.expand(name, in: shared)
+        let phase = item.header.phase
+        let expected = phase == 0 ? Array(1...1384) : Array(1385...1595)
+        check(item.frames.map(\.sequence) == expected, "restored exact observation order")
+        guard case .object(let root) = item.metadata,
+              case .object(let context)? = root["capturePreservation"],
+              case .array(let requests)? = context["requests"],
+              case .object(let first)? = requests.first, case .string(let id)? = first["requestID"]
+        else { fatalError("missing request ID") }
+        check(seen[id, default: []].insert(phase).inserted, "each phase is unique")
+    }
+    check(seen.count == 25 && seen.values.allSatisfy { $0 == Set([0, 1]) }, "all pairs reconstructed")
+    recorder.stopAndFlush()
+}
 // A late post keeps its pre until 72h after the pair's final phase.
 var pairTime=1_000_000.0
 let paired=DiagnosticSharedStore(directory:directory("paired-age"),clock:{pairTime})
