@@ -37,7 +37,10 @@ def build_fixture(root, port):
     for folder in ["MacOS", "Frameworks", "Resources/Config.bundle/Contents"]:
         (app / folder).mkdir(parents=True)
     subprocess.run(["ditto", sparkle / "Sparkle.framework", app / "Frameworks/Sparkle.framework"], check=True)
-    modules = ["AppUpdater", "InputDiagnostics", "StatusItemController", "UpdatePolicy", "UpdatePolicyClient", "UserFacingText"]
+    modules = [
+        "AppUpdater", "DiagnosticArchiveFormat", "DiagnosticSharedStorage", "InputDiagnostics",
+        "StatusItemController", "UpdatePolicy", "UpdatePolicyClient", "UserFacingText",
+    ]
     sources = [REPO / "Sources/HanQ" / (name + ".swift") for name in modules]
     shutil.copy2(REPO / "Resources/HanQ-MenuBar-Template.pdf", app / "Resources")
     executable = app / "MacOS/HanQReminderTrial"
