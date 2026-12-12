@@ -36,7 +36,7 @@ final class MismatchSnapshotWorker {
                 var values: CFArray?
                 let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
                 guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
-                      let rows = values as? [AnyObject], rows.count == 2 else { return }
+                      let rows = InputFocusAccess.attributeRows(values), rows.count == 2 else { return }
                 applications = .observed(target: pid, owner: owner, role: rows[0], subrole: rows[1])
             }
         }

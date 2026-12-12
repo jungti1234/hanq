@@ -137,6 +137,13 @@ final class InputFocusAccess {
         return NSRunningApplication(processIdentifier:pid)
     }
 
+    // Check the runtime type before Foundation can send an array message
+    // to a scalar returned by the accessibility provider.
+    static func attributeRows(_ response: CFTypeRef?) -> [AnyObject]? {
+        guard let response, CFGetTypeID(response) == CFArrayGetTypeID() else { return nil }
+        return response as? [AnyObject]
+    }
+
     static func attributes(_ element:AXUIElement,_ names:[String])->[CFTypeRef?] {
         resolveAttributes(names,batch:{
             var values:CFArray?
