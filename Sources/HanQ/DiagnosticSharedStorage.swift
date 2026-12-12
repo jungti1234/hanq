@@ -139,7 +139,9 @@ final class DiagnosticCaptureMemory {
     struct Status {let automatic:Int,manual:Int,peakAutomatic:Int,peakManual:Int}
     private let lock=NSLock()
     private var automatic=0,manual=0,peakAutomatic=0,peakManual=0
-    let limit=8*1024*1024
+    static let laneBudget = 8 * 1024 * 1024
+    static let minimumMetadata = 64 * 1024
+    let limit = DiagnosticCaptureMemory.laneBudget
     func reserve(_ bytes:Int,manual isManual:Bool)->Bool {
         lock.lock();defer{lock.unlock()}
         guard bytes>=0,bytes<=limit-(isManual ? manual:automatic) else{return false}
@@ -157,6 +159,10 @@ final class DiagnosticCaptureLease {
     private var bytes:Int
     fileprivate init(_ owner:DiagnosticCaptureMemory,manual:Bool,bytes:Int){self.owner=owner;self.manual=manual;self.bytes=bytes}
     func grow(_ amount:Int)->Bool{guard owner.reserve(amount,manual:manual) else{return false};bytes+=amount;return true}
+    // Called only after the capture has handed the frozen phase to the writer.
+    fileprivate func coversAutomaticPhase(frameBytes: Int) -> Bool {
+        !manual && bytes >= DiagnosticCaptureMemory.minimumMetadata + frameBytes
+    }
     deinit{owner.release(bytes,manual:manual)}
 }
 
@@ -360,10 +366,29 @@ final class DiagnosticSharedStore {
     }
     @discardableResult func submit(_ input:Input)->Bool {
         lock.lock();defer{lock.unlock()};counters.submitted+=1
-        let cost=input.frames.reduce(0){$0+$1.accountedBytes}+32768
-        let kind=waiting.filter{($0.trigger==1)==(input.trigger==1)}
-        let sameKind=kind.reduce(0){$0+$1.frames.reduce(0){$0+$1.accountedBytes}+32768}
-        guard kind.count<(input.trigger==1 ? 4:64),sameKind+cost<=8*1024*1024 else{counters.rejected+=1;disposition(input,6);input.completion?(false);return false}
+        let frameBytes = input.frames.reduce(0) { $0 + $1.accountedBytes }
+        let cost = frameBytes + 32768
+        let manual = input.trigger == 1
+        let kind = waiting.filter { ($0.trigger == 1) == manual }
+        let sameKind = kind.reduce(0) { $0 + $1.frames.reduce(0) { $0 + $1.accountedBytes } + 32768 }
+
+        // Automatic captures already own both phase reservations. A second,
+        // smaller count limit could discard a post even when it was fully funded.
+        // Keep the independent manual and unreserved submission limits.
+        let phaseLimit: Int
+        if manual {
+            phaseLimit = 4
+        } else if input.lease?.coversAutomaticPhase(frameBytes: frameBytes) == true {
+            phaseLimit = DiagnosticCaptureMemory.laneBudget / DiagnosticCaptureMemory.minimumMetadata
+        } else {
+            phaseLimit = 64
+        }
+        guard kind.count < phaseLimit, sameKind + cost <= DiagnosticCaptureMemory.laneBudget else {
+            counters.rejected += 1
+            disposition(input, 6)
+            input.completion?(false)
+            return false
+        }
         waiting.append(input);waitingBytes+=cost
         _ = drain()
         let completed=pending==nil && waiting.isEmpty && counters.lastFailure==nil

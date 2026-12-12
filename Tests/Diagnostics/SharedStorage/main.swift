@@ -232,6 +232,77 @@ do {
     check(seen.count == 25 && seen.values.allSatisfy { $0 == Set([0, 1]) }, "all pairs reconstructed")
     recorder.stopAndFlush()
 }
+// The old 64-phase queue discarded the post of incident 33 after
+// admission. Cover both sides of that boundary and the full byte budget.
+for count in [32, 33, 64] {
+    let folder = directory("automatic-queue-\(count)")
+    let gate = NSLock()
+    var denied = count == 64
+    var time = 110.0
+    let trace = InputIncidentTrace(destination: folder, clock: { time }, observationClock: { 0 },
+                                   sharedWriter: { fd, data, size in
+        gate.lock()
+        let reject = denied
+        gate.unlock()
+        if reject { errno = EACCES; return -1 }
+        return Darwin.write(fd, data, size)
+    })
+    trace.flush()
+    gate.lock()
+    denied = true
+    gate.unlock()
+    // No packets in the last case: 128 metadata reservations fill 8 MiB.
+    if count < 64 { trace.replayFrameForTest(frame(1, 0)) }
+    for _ in 0..<count {
+        trace.captureForTest(.axDelay)
+        trace.flush()
+    }
+    if count < 64 { trace.replayFrameForTest(frame(2, 1000)) }
+    time += 3
+    trace.finishCaptureWindowsForTest()
+    trace.flush()
+    let held = trace.sharedStatsForTest()!
+    check(held.submitted == count * 2 && held.saved == 0 && held.rejected == 0,
+          "each reserved automatic phase survives the outage")
+    let memory = trace.captureMemoryForTest()
+    check(memory.automatic <= 8 * 1024 * 1024 && memory.manual == 0 &&
+          (count < 64 || memory.automatic == 8 * 1024 * 1024), "automatic queue stays inside its budget")
+    gate.lock()
+    denied = false
+    gate.unlock()
+    let ready = DispatchSemaphore(value: 0)
+    trace.prepareForQuit { _ in ready.signal() }
+    check(ready.wait(timeout: .now() + 15) == .success, "retry the entire automatic queue")
+    trace.flush()
+    let shared = folder.appendingPathComponent(DiagnosticSharedStore.directoryName)
+    var phases = [Int: Set<Int>]()
+    for file in names(shared) {
+        let item = try DiagnosticSharedStore.expand(file, in: shared)
+        let header = item.header
+        let expected = count < 64 ? [header.phase + 1] : []
+        check(item.frames.map(\.sequence) == expected, "preserve packets for each queued phase")
+        check(phases[header.incident, default: []].insert(header.phase).inserted, "no duplicate retries")
+    }
+    check(phases.count == count && phases.values.allSatisfy { $0 == [0, 1] }, "all accepted pairs on disk")
+    check(trace.captureMemoryForTest().automatic == 0 && trace.sharedStatsForTest()?.pendingBytes == 0,
+          "retry releases queue memory")
+    trace.stopAndFlush()
+}
+// Plain submissions without a reservation still have a fixed queue limit.
+for prepared in [false, true] {
+    var denied = !prepared
+    let store = DiagnosticSharedStore(directory: directory("unreserved-queue-\(prepared)"),
+                                      retryClock: { 100 }, writer: { fd, data, size in
+        if denied { errno = EACCES; return -1 }
+        return Darwin.write(fd, data, size)
+    })
+    if prepared { check(store.prepare(), "prepare owner before blocking the payload") }
+    denied = true
+    for incident in 1...66 { store.submit(input([], incident)) }
+    let expected = prepared ? 65 : 64
+    check(store.pendingCount == expected && store.stats.rejected == 66 - expected,
+          "64 unreserved phases plus an active write only if the owner is ready")
+}
 // A late post keeps its pre until 72h after the pair's final phase.
 var pairTime=1_000_000.0
 let paired=DiagnosticSharedStore(directory:directory("paired-age"),clock:{pairTime})

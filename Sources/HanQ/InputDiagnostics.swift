@@ -1446,7 +1446,7 @@ final class InputIncidentTrace {
             result+=(shapeBaselines?.count ?? 0)*MemoryLayout<ShapeBaseline>.stride*2
             result+=(applicationInfo?.records.reduce(0){$0+$1.memoryCharge} ?? 0)+(applicationInfo?.unavailableReferences.count ?? 0)*16
             result+=(capturePreservation?.requests.count ?? 1)*(MemoryLayout<CaptureRequest>.stride+64)*2
-            return max(65536,result)
+            return max(DiagnosticCaptureMemory.minimumMetadata, result)
         }
     }
     private struct Identity:Hashable {let token:UInt64;let type:UInt32;let domain:Int}
