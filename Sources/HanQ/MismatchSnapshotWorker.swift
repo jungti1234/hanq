@@ -1,4 +1,5 @@
 import AppKit
+import Carbon
 
 struct MismatchSnapshotResult {
     let snapshot:MismatchSnapshot?
@@ -24,8 +25,22 @@ final class MismatchSnapshotWorker {
     static func read(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil)->MismatchSnapshotResult {
         let began=ProcessInfo.processInfo.systemUptime
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
-        defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead)}
         let focusAccess=InputFocusAccess()
+        var applications: DiagnosticApplicationPIDs?
+        if incidentRead != nil {
+            focusAccess.observeForeignElement = { element, owner in
+                // This worker has no edit target in the other process. Read
+                // only the two classification attributes, never its text.
+                guard applications == nil, InputIncidentTrace.shared.enabled, !IsSecureEventInputEnabled() else { return }
+                AXUIElementSetMessagingTimeout(element, 0.05)
+                var values: CFArray?
+                let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
+                guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
+                      let rows = values as? [AnyObject], rows.count == 2 else { return }
+                applications = .observed(target: pid, owner: owner, role: rows[0], subrole: rows[1])
+            }
+        }
+        defer {InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead,applications:applications)}
         let application=AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(application,0.05)
         var focusMs=0.0,attributesMs=0.0
@@ -58,7 +73,8 @@ final class MismatchSnapshotWorker {
         attributesMs=(ProcessInfo.processInfo.systemUptime-start)*1000
         guard error == .success,let list=values as? [AnyObject],list.count>=4 else{return result(nil,"attribute_batch_unreadable")}
         guard let role=list[0] as? String,["AXTextArea","AXTextField"].contains(role) else{return result(nil,"not_supported_text_field")}
-        guard list[1] as? String != "AXSecureTextField" else{return result(nil,"secure_text_field")}
+        guard list[1] as? String != "AXSecureTextField" else{applications=nil;return result(nil,"secure_text_field")}
+        if incidentRead != nil { applications = .observed(target: pid, owner: focusAccess.lastOwner, role: role, subrole: list[1]) }
         if local {
             guard let view=EditorTextWindow.read(element,count:list[2],selected:list[3],preferred:preferred) else{return Self.read(pid:pid,semantics:semantics)}
             guard let final=focused(),CFEqual(element,final) else{return result(nil,"focus_changed_during_snapshot")}
@@ -70,7 +86,7 @@ final class MismatchSnapshotWorker {
                     (evidence,window)=measured
                 } else if CFGetTypeID(list[8])==AXUIElementGetTypeID() {window=(list[8] as! AXUIElement)}
             }
-            return result(MismatchSnapshot(element:element,text:view.text,selection:view.selection,observation:view.window,incidentAX:evidence,incidentWindow:window,incidentGeneration:diagnosticGeneration))
+            return result(MismatchSnapshot(element:element,text:view.text,selection:view.selection,observation:view.window,incidentAX:evidence,incidentWindow:window,incidentGeneration:diagnosticGeneration,diagnosticApplications:applications))
         }
         guard let text=MismatchTextReader.value(element,batchValue:list[2]) else{return result(nil,"text_unreadable")}
         let raw=list[3]
@@ -88,6 +104,6 @@ final class MismatchSnapshotWorker {
         if collectSemantics,InputIncidentTrace.shared.collectionGeneration==diagnosticGeneration,InputIncidentTrace.shared.enabled {
             (evidence,window)=InputIncidentAXEvidence.attributes(list,value:text,verified:content.text,route:route)
         }
-        return result(MismatchSnapshot(element:element,text:content.text,selection:selection,selectedText:content.selectedText,incidentAX:evidence,incidentWindow:window,incidentGeneration:diagnosticGeneration))
+        return result(MismatchSnapshot(element:element,text:content.text,selection:selection,selectedText:content.selectedText,incidentAX:evidence,incidentWindow:window,incidentGeneration:diagnosticGeneration,diagnosticApplications:applications))
     }
 }

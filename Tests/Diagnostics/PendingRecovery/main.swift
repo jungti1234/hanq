@@ -122,7 +122,13 @@ check(!savedSelection[0].readableText.contains("이번 ZIP에 포함했습니다
 // A journal-only rescue reports that journal's retry state, not a different
 // detail writer which happens to be stopped at the same time.
 let journal=DiagnosticCriticalJournal(directory:directory("journal-pending"),writer:{_,_,_ in errno=ENOSPC;return -1})
-journal.record(.posix(.probeLaunch,EIO));_ = journal.flush(timeout:2)
+func journalContext(_ app: String, pid: Int32) -> DiagnosticCriticalJournal.Context {
+    var context = DiagnosticCriticalJournal.Context(trace: UUID().uuidString, incident: 1, sequence: 1, lane: 7, kind: 2, category: 2, count: 1, episode: 0)
+    context.applicationReferences = .init(target: 1, owner: 1)
+    context.applicationInfo = .init(records: [.init(id: 1, pid: pid, name: app, bundleID: "test." + app)], unavailableReferences: [])
+    return context
+}
+journal.record(.posix(.probeLaunch,EIO), context: journalContext("PendingEditor", pid: 101));_ = journal.flush(timeout:2)
 let journalCopy=directory("journal-copy")
 var journalPending=DiagnosticPendingExport()
 for (name,data,count) in try journal.pendingExport(){try DiagnosticSharedStore.writeExport(data,to:journalCopy.appendingPathComponent(name));journalPending.journalFiles[name]=count}
@@ -135,7 +141,7 @@ try DiagnosticSharedStore.writeExport(try JSONEncoder().encode(journalIssues),to
 // An independent, already-persisted journal is visible in a normal review.
 let savedDirectory = directory("saved-journal")
 let savedJournal = DiagnosticCriticalJournal(directory: savedDirectory)
-savedJournal.record(.posix(.storageRead, EIO))
+savedJournal.record(.posix(.storageRead, EIO), context: journalContext("SavedEditor", pid: 102))
 check(savedJournal.flush(timeout: 2), "unrelated journal was persisted before preparing the pending export")
 let savedDirectoryFD = open(savedDirectory.path, O_RDONLY | O_DIRECTORY)
 check(savedDirectoryFD >= 0, "saved journal test directory opens")
@@ -154,6 +160,16 @@ check(!journalOnly.contains { $0.path == previouslySaved.0 },
       "pending-only export excludes the independent saved journal")
 check(journalOnly.filter { journalPending.journalFiles[$0.path] != nil }.count == 1,
       "pending-only export includes exactly the rescued journal")
+func includedJournalApps(_ files: [DiagnosticReviewFile]) throws -> Set<String> {
+    guard let inventory = files.first(where: { $0.path == "applications.json" }) else { return [] }
+    let entries = try JSONDecoder().decode([DiagnosticReviewApplications.Entry].self, from: inventory.data)
+    let names = Set(entries.compactMap { $0.application.name })
+    check(names.allSatisfy { inventory.readableText.contains($0) }, "preview includes each identity from its own ZIP")
+    return names
+}
+check(try includedJournalApps(journalFiles) == ["PendingEditor", "SavedEditor"], "normal ZIP identities match both included journals")
+check(try includedJournalApps(journalOnly) == ["PendingEditor"], "pending-only ZIP identity comes only from the rescued journal")
+check(!journalOnly.contains { $0.path == "applications.json" && $0.readableText.contains("SavedEditor") }, "pending-only preview excludes unrelated saved identities")
 let journalNotice=journalFiles.first{$0.path=="pending-export.json"}!
 check(journalNotice.readableText.contains(DiagnosticStorageIssue.Retry.automatic.message) && !journalNotice.readableText.contains(DiagnosticStorageIssue.Retry.stopped.message),"journal-only rescue shows only its actual retry state")
 let rescuedJournal=journalFiles.first{journalPending.journalFiles[$0.path] != nil}!

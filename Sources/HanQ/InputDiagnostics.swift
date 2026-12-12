@@ -4,6 +4,91 @@ import CryptoKit
 import Darwin
 import Carbon
 import OSLog
+import AppKit
+
+// Only existing snapshot PIDs enter the diagnostic worker. No window title,
+// URL, document path, input text or AX object is accepted by this interface.
+struct DiagnosticApplicationPIDs {
+    let target:pid_t
+    var owner:pid_t?=nil
+
+    // A missing value or failed AX query does not establish a field's privacy.
+    // The AX API can positively report that a non-secure text role has no subrole.
+    static func observed(target: pid_t, owner: pid_t?, role: Any?, subrole: Any?) -> Self? {
+        guard target > 0, let role = role as? String,
+              ["AXTextField", "AXTextArea", "AXComboBox", "AXSearchField"].contains(role) else { return nil }
+        if let value = subrole as? String {
+            guard value != "AXSecureTextField" else { return nil }
+        } else {
+            guard let value = subrole as AnyObject?, CFGetTypeID(value) == AXValueGetTypeID() else { return nil }
+            let ax = value as! AXValue
+            var error = AXError.success
+            guard AXValueGetType(ax) == .axError, AXValueGetValue(ax, .axError, &error),
+                  error == .attributeUnsupported || error == .noValue else { return nil }
+        }
+        return Self(target: target, owner: owner)
+    }
+}
+// Decision-worker-owned bounded cache. A running-app object distinguishes a
+// terminated process from a later process reusing its PID. Names are fetched
+// once per cached process; ordinary frames carry only numeric references.
+final class DiagnosticApplicationRegistry {
+    struct Resolved {
+        var name:String?,bundleID:String?,version:String?,build:String?,launchMilliseconds:Int64?
+        var isCurrent:()->Bool={true}
+    }
+    private struct Entry {let record:DiagnosticApplicationRecord,isCurrent:()->Bool;var used:Int}
+    private let resolve:(pid_t)->Resolved?,capacity:Int
+    private var entries:[Int:Entry]=[:],byPID:[pid_t:Int]=[:],next=0,use=0
+    init(capacity:Int=128,resolve:@escaping (pid_t)->Resolved?=DiagnosticApplicationRegistry.runningApplication){self.capacity=max(1,min(128,capacity));self.resolve=resolve}
+    static func runningApplication(_ pid:pid_t)->Resolved? {
+        guard let app=NSRunningApplication(processIdentifier:pid),!app.isTerminated,app.processIdentifier==pid else{return nil}
+        let info=app.bundleURL.flatMap{Bundle(url:$0)?.infoDictionary}
+        let result=Resolved(name:app.localizedName,bundleID:app.bundleIdentifier,
+            version:info?["CFBundleShortVersionString"] as? String,build:info?["CFBundleVersion"] as? String,
+            launchMilliseconds:app.launchDate.map{Int64(max(0,min($0.timeIntervalSince1970*1000,9_000_000_000_000_000)))},
+            isCurrent:{!app.isTerminated && app.processIdentifier==pid})
+        return result.isCurrent() ? result:nil
+    }
+    func reset(){entries=[:];byPID=[:]}
+    private func reference(_ pid:pid_t?)->Int {
+        guard let pid,pid>0,next<Int(Int32.max) else{return 0};use+=1
+        if let id=byPID[pid],var entry=entries[id],entry.isCurrent(){entry.used=use;entries[id]=entry;return id}
+        let value=resolve(pid)
+        next+=1
+        var record=DiagnosticApplicationRecord(id:next,pid:pid,launchMilliseconds:value?.launchMilliseconds)
+        func bounded(_ text:String?,_ limit:Int)->String? {
+            guard let text else{return nil};var output=String.UnicodeScalarView(),visited=0
+            for scalar in text.unicodeScalars {
+                if output.count>=limit || visited>=limit*4{record.shortened=true;break};visited+=1
+                if CharacterSet.controlCharacters.contains(scalar){record.shortened=true;continue}
+                output.append(scalar)
+            }
+            return output.isEmpty ? nil:String(output)
+        }
+        record.name=bounded(value?.name,256);record.bundleID=bounded(value?.bundleID,256)
+        record.version=bounded(value?.version,64);record.build=bounded(value?.build,64)
+        if entries.count>=capacity,let oldest=entries.min(by:{$0.value.used<$1.value.used}) {
+            entries.removeValue(forKey:oldest.key)
+            if byPID[oldest.value.record.pid]==oldest.key{byPID.removeValue(forKey:oldest.value.record.pid)}
+        }
+        entries[next]=Entry(record:record,isCurrent:value?.isCurrent ?? {true},used:use);byPID[pid]=next
+        return next
+    }
+    func references(_ pids:DiagnosticApplicationPIDs?)->DiagnosticApplicationReferences? {
+        guard let pids else{return nil}
+        let result=DiagnosticApplicationReferences(target:reference(pids.target),owner:reference(pids.owner))
+        return result.packed==0 ? nil:result
+    }
+    func snapshot(_ ids:Set<Int>)->DiagnosticApplicationSnapshot? {
+        guard !ids.isEmpty else{return nil}
+        let records=ids.sorted().compactMap{entries[$0]?.record}
+        return DiagnosticApplicationSnapshot(records:records,unavailableReferences:ids.subtracting(records.map(\.id)).sorted())
+    }
+    #if HANQ_DIAGNOSTIC_TESTING
+    var countForTest:Int{entries.count}
+    #endif
+}
 
 /// Opt-in incident tracing. No text, keycodes, clipboard or AX content is logged.
 /// Independent probes let us distinguish a stuck main loop from stale permission
@@ -177,6 +262,8 @@ final class DiagnosticCriticalLane {
         var activityUnchanged:Bool?=nil
         var detailPolicy:Int?=nil // 1 full detail, 2 compact background observation
         var readToken:String?=nil
+        var applicationReferences:DiagnosticApplicationReferences?=nil
+        var applicationInfo:DiagnosticApplicationSnapshot?=nil
     }
     struct Event:Codable {
         enum ContextOmission:String,Codable {case encodingFailed,segmentCapacity}
@@ -1113,10 +1200,12 @@ final class InputIncidentTrace {
         var ax:InputIncidentAXEvidence?=nil
         var caretPrecedingClass:Int?=nil
         var selectionMotion:Int?=nil
+        var applications:DiagnosticApplicationReferences?=nil
     }
     struct ShapePoint:Codable {let field:Int;let count:Int;let selected:Bool;var evidence:ShapeEvidence}
     struct ShapeBaseline:Codable {let lane:Lane;let active:Bool;let current:ShapePoint;let previous:ShapePoint?}
     struct Frame:Codable {
+        var applications:DiagnosticApplicationReferences?=nil
         let sequence:Int;var milliseconds:Int;let lane:Lane;let kind:Kind
         let event:Int;let edge:Int;let category:Int;let inputOrigin:Int;let consumed:Bool
         let durationMicros:Int;let count:Int;let selected:Bool;let field:Int
@@ -1140,6 +1229,12 @@ final class InputIncidentTrace {
         let trigger:Int;let milliseconds:Int;let afterSequence:Int
         let lane:Int;let detail:Int;let event:Int;let inputOrigin:Int
         var requestID:String?=nil
+        // The storage disposition records the identity of this specific slow read.
+        // Published capture requests keep the existing wire format.
+        var journalApplications: DiagnosticApplicationReferences?
+        private enum CodingKeys: String, CodingKey {
+            case trigger, milliseconds, afterSequence, lane, detail, event, inputOrigin, requestID
+        }
     }
     struct CapturePreservation:Codable {
         let deferred:Bool;let requests:[CaptureRequest]
@@ -1158,6 +1253,7 @@ final class InputIncidentTrace {
         let frames:Int,sequenceGaps:Int,historyEvictions:Int,historyByteEvictions:Int,encodingFailures:Int
     }
     struct Capture:Encodable {
+        var applicationInfo:DiagnosticApplicationSnapshot?=nil
         var coverage:CaptureCoverage?=nil
         let schema=1
         let runID:String
@@ -1185,6 +1281,7 @@ final class InputIncidentTrace {
             result+=dictionary(observationDelivery.processed)+dictionary(observationDelivery.overflow)+dictionary(observationDelivery.omitted)+dictionary(observationDelivery.coalesced)+dictionary(observationDelivery.waits)
             if let backlog=captureBacklog{for value in [backlog.requested,backlog.merged,backlog.deferred,backlog.requestOverflow,backlog.windowOverflow,backlog.postOverflow,backlog.discardedOnDisable]{result+=dictionary(value)}}
             result+=(shapeBaselines?.count ?? 0)*MemoryLayout<ShapeBaseline>.stride*2
+            result+=(applicationInfo?.records.reduce(0){$0+$1.memoryCharge} ?? 0)+(applicationInfo?.unavailableReferences.count ?? 0)*16
             result+=(capturePreservation?.requests.count ?? 1)*(MemoryLayout<CaptureRequest>.stride+64)*2
             return max(65536,result)
         }
@@ -1211,6 +1308,8 @@ final class InputIncidentTrace {
     }()
     private let runID=UUID().uuidString
     private let gate:DiagnosticCollectionGate
+    private var applicationRegistry = DiagnosticApplicationRegistry()
+    private let secureInput: () -> Bool
     private var preparingQuit:Int32=0
     private var quitGeneration:Int32=0
     private var storageObserver:(()->Void)?
@@ -1285,7 +1384,9 @@ final class InputIncidentTrace {
     // aggregates. Input callers never wait for a metadata lock.
     private var skippedEvents:[Int:Int]=[:],skippedAuxiliary:[Int:Int]=[:]
     private let writer:((Capture)->Void)?
-    init(destination:URL?,initiallyEnabled:Bool=true,persistentOwnership:Bool=false,capacity:Int=65536,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},retention:DiagnosticLogRetentionPolicy = .incidentDefault,archiveDirectory:URL?=nil,legacyDirectories:[URL]=[],migration:(()->Bool)?=nil,decisionCapacity:Int=4096,observationCapacity:Int=4096,readCapacity:Int=128,decisionClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},observationClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},callbackCPU:@escaping ()->UInt64?=InputIncidentTrace.callbackThreadCPU,sharedWriter:OperationalIO.Write?=nil,writer:((Capture)->Void)?=nil){
+    init(secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() }, destination:URL?,initiallyEnabled:Bool=true,persistentOwnership:Bool=false,capacity:Int=65536,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},retention:DiagnosticLogRetentionPolicy = .incidentDefault,archiveDirectory:URL?=nil,legacyDirectories:[URL]=[],migration:(()->Bool)?=nil,decisionCapacity:Int=4096,observationCapacity:Int=4096,readCapacity:Int=128,decisionClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},observationClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},callbackCPU:@escaping ()->UInt64?=InputIncidentTrace.callbackThreadCPU,sharedWriter:OperationalIO.Write?=nil,applicationResolver:((pid_t)->DiagnosticApplicationRegistry.Resolved?)?=nil,writer:((Capture)->Void)?=nil){
+        if let applicationResolver { applicationRegistry = DiagnosticApplicationRegistry(resolve: applicationResolver) }
+        self.secureInput = secureInput
         self.observationCapacity=max(4,min(observationCapacity,16384));self.readCapacity=max(1,min(readCapacity,128))
         eventCredits=DispatchSemaphore(value:self.observationCapacity/2)
         shapeCredits=DispatchSemaphore(value:max(1,self.observationCapacity/8))
@@ -1382,6 +1483,7 @@ final class InputIncidentTrace {
                 }
                 windows.removeAll();drainScheduled=false
                 ring=DiagnosticFrameHistory(capacity:configured && active ? capacity:0);position=0;stored=0
+                applicationRegistry.reset()
                 reads.removeAll();shapes.removeAll();identities.removeAll();lastDecisions.removeAll();lastSourceEvidence.removeAll()
                 fields.removeAll();lastEdit = -Double.infinity;lastTrigger = -Double.infinity
                 if active,configured{captures=max(captures,last);_ = gate.activate(paused)}
@@ -1414,11 +1516,17 @@ final class InputIncidentTrace {
         }
     }
     private func updatePreservedLastFrame(){preservePreviousFrame()}
-    private func snapshot(_ reason:Trigger,timing:DecisionTiming,incident:Int,phase:Int=0,frames:[DiagnosticPackedFrame]?=nil,requestedFrom:Int?=nil,requestedThrough:Int?=nil)->Capture {
+    private func snapshot(_ reason:Trigger,timing:DecisionTiming,incident:Int,phase:Int=0,frames:[DiagnosticPackedFrame]?=nil,requestedFrom:Int?=nil,requestedThrough:Int?=nil,applications:DiagnosticApplicationReferences?=nil)->Capture {
         let now=Int(max(0,(clock()-origin)*1000))
         ring.trim(now:now)
         let selected=frames.map(DiagnosticFrameSelection.init) ?? ring.selection(from:max(0,now-(reason == .manual ? 60000:10000)),through:now)
         var value=Capture(runID:runID,skippedEvents:skippedEvents,skippedAuxiliary:skippedAuxiliary,decisionDelivery:DecisionDelivery(capacity:decisionCapacity,overflow:decisionOverflow,waits:decisionWaits,coalesced:decisionCoalesced),observationDelivery:observationSnapshot(),captureTiming:timing,trigger:reason,incident:incident,phase:phase,discardedOldFrames:ring.dropped,frames:selected,shapeBaselines:shapeSnapshot(),captureBacklog:backlogSnapshot())
+        var applicationIDs=DiagnosticApplicationReferences.ids(applications?.packed ?? 0)
+        for packet in selected.packets{applicationIDs.formUnion(DiagnosticApplicationReferences.ids(packet.applicationReferences))}
+        for baseline in value.shapeBaselines ?? [] {
+            for point in [baseline.current,baseline.previous].compactMap({$0}){applicationIDs.formUnion(DiagnosticApplicationReferences.ids(point.evidence.applications?.packed ?? 0))}
+        }
+        value.applicationInfo=applicationRegistry.snapshot(applicationIDs)
         let sequenceGaps=zip(selected.packets,selected.packets.dropFirst()).reduce(0){$0+max(0,$1.1.sequence-$1.0.sequence-1)}
         value.coverage=CaptureCoverage(requestedFromMilliseconds:requestedFrom ?? max(0,now-(reason == .manual ? 60000:10000)),requestedThroughMilliseconds:requestedThrough ?? now,
             firstAvailableMilliseconds:selected.packets.first?.milliseconds,lastAvailableMilliseconds:selected.packets.last?.milliseconds,frames:selected.count,sequenceGaps:sequenceGaps,historyEvictions:ring.dropped,historyByteEvictions:ring.byteEvictions,encodingFailures:ring.encodingFailures)
@@ -1527,11 +1635,11 @@ final class InputIncidentTrace {
             if op==1{skippedEvents[lane,default:0]+=count}else{skippedAuxiliary[lane,default:0]+=count}
         }
     }
-    private func requestCapture(_ reason:Trigger,lane:Lane = .main,detail:Int=0,event:CGEvent?=nil,episode:Int?=nil,duration:Double?=nil){
+    private func requestCapture(_ reason:Trigger,lane:Lane = .main,detail:Int=0,event:CGEvent?=nil,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil){
         guard enabled else{return}
-        requestCapture(reason,lane:lane,detail:detail,reference:event.map{EventReference($0,$0.type)},time:clock(),episode:episode,duration:duration)
+        requestCapture(reason,lane:lane,detail:detail,reference:event.map{EventReference($0,$0.type)},time:clock(),episode:episode,duration:duration,readSpan:readSpan)
     }
-    private func requestCapture(_ reason:Trigger,lane:Lane,detail:Int,reference:EventReference?,time:Double,episode:Int?=nil,duration:Double?=nil){
+    private func requestCapture(_ reason:Trigger,lane:Lane,detail:Int,reference:EventReference?,time:Double,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil){
         let generation=gate.generation;guard generation>0,OSAtomicAdd32Barrier(0,&preparingQuit)==0 else{return}
         let requestID=UUID().uuidString
         var requestContext=DiagnosticCriticalJournal.Context(trace:runID,incident:0,sequence:0,lane:lane.rawValue,kind:reason.rawValue,category:detail,count:0,episode:episode ?? 0)
@@ -1554,6 +1662,9 @@ final class InputIncidentTrace {
                 let (identifier,origin)=reference.map{eventIdentity($0)} ?? (0,0)
                 var request=CaptureRequest(trigger:reason.rawValue,milliseconds:Int(max(0,time-self.origin)*1000),afterSequence:sequence,lane:lane.rawValue,detail:detail,event:identifier,inputOrigin:origin)
                 request.requestID=requestID
+                if let readSpan, readSpan.generation == generation, !secureInput() {
+                    request.journalApplications = readSpan.applications
+                }
                 captureRequested[reason.rawValue,default:0]+=1
                 if sharedStore==nil,reason != .manual,reason != .recoveryStarted,let window=windows.values.filter({!$0.closed && $0.before.trigger != .manual && $0.requests.count<32 && $0.post.count<capacity && request.milliseconds-($0.requests.last?.milliseconds ?? 0)<1000}).max(by:{$0.before.incident<$1.before.incident}) {
                     window.requests.append(request);captureMerged[reason.rawValue,default:0]+=1
@@ -1563,6 +1674,10 @@ final class InputIncidentTrace {
                 }
                 captures+=1
                 var coreContext=criticalContext(incident:captures,episode:episode,observedTime:time);coreContext.requestID=requestID
+                if let refs = request.journalApplications {
+                    coreContext.applicationReferences = refs
+                    coreContext.applicationInfo = applicationRegistry.snapshot(DiagnosticApplicationReferences.ids(refs.packed))
+                }
                 // The request occurrence was recorded before detailed admission.
                 let pending=windows.values.filter{($0.before.trigger == .manual)==(reason == .manual)}.count
                 guard pending<(reason == .manual ? 4:(sharedStore==nil ? 16:128)) else{
@@ -1578,7 +1693,7 @@ final class InputIncidentTrace {
                     captureDeferred[reason.rawValue,default:0]+=1
                     observationOmitted[observationCode(.capture,.main,reason.rawValue%8+8),default:0]+=1
                 }else if reason != .manual{lastTrigger=clock()}
-                let before=snapshot(reason,timing:timing,incident:captures)
+                let before=snapshot(reason,timing:timing,incident:captures,applications:request.journalApplications)
                 let preLease=sharedStore==nil ? nil:captureMemory.lease(before.frames.packets.reduce(before.metadataMemoryCharge){$0+$1.accountedBytes},manual:reason == .manual)
                 let postLease=sharedStore==nil ? nil:captureMemory.lease(before.metadataMemoryCharge,manual:reason == .manual)
                 guard sharedStore==nil || (preLease != nil && postLease != nil) else {
@@ -1614,7 +1729,7 @@ final class InputIncidentTrace {
         withObservation(.capture,.main,window.before.trigger.rawValue+24,observedAt:time,enqueuedAt:enqueued){timing in
             guard gate.generation==window.generation,windows[window.before.incident] === window else{return}
             mergeObservationCounters(counters);preservePreviousFrame();window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000)
-            window.after=snapshot(window.before.trigger,timing:timing,incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000})
+            window.after=snapshot(window.before.trigger,timing:timing,incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             if window.deferred{drainDeferred()}else{submitWindow(window)}
         }
     }
@@ -1751,6 +1866,8 @@ final class InputIncidentTrace {
         }
     }
     final class ReadSpan {
+        // Only the serial decisions queue reads or writes the completed lookup.
+        fileprivate var applications: DiagnosticApplicationReferences?
         fileprivate let token=UUID(),began:Double
         fileprivate let generation:Int32
         private let credits:DispatchSemaphore
@@ -1786,12 +1903,13 @@ final class InputIncidentTrace {
         }
         return span
     }
-    func endRead(_ lane:Lane,_ span:ReadSpan?){
+    func endRead(_ lane:Lane,_ span:ReadSpan?,secureField:Bool=false,applications:DiagnosticApplicationPIDs?=nil){
         guard let span else{if enabled{observationOmittedSignals[observationCode(.readEnd,lane)].signal()};return}
         guard span.reserveEnd() else{if gate.generation==span.generation{observationOmittedSignals[observationCode(.readEnd,lane)].signal()};return}
         let ended=clock(),duration=ended-span.began
         let work=workEvidence(began:span.began,ended:ended)
         let enqueued=observationClock()
+        let applicationPIDs = secureInput() || secureField ? nil : applications
         decisionQueue.async{[self,span] in
             defer{span.finish()}
             guard gate.generation==span.generation else{reads.removeValue(forKey:span.token);return}
@@ -1799,12 +1917,15 @@ final class InputIncidentTrace {
             guard let read=reads.removeValue(forKey:span.token) else {
                 observationOmitted[observationCode(.readEnd,lane),default:0]+=1;return
             }
+            let applicationRefs = secureInput() ? nil : applicationRegistry.references(applicationPIDs)
+            span.applications = applicationRefs
             append(lane,.read,observedAt:ended,observationTiming:timing,event:read.id,category:2,duration:duration)
+            ring[(position-1+capacity)%capacity]?.applications=applicationRefs
             ring[(position-1+capacity)%capacity]?.workEvidence=work
             updatePreservedLastFrame()
             }
         }
-        if gate.generation==span.generation,duration>=0.05{requestCapture(.axDelay,lane:lane)}
+        if gate.generation==span.generation,duration>=0.05{requestCapture(.axDelay,lane:lane,readSpan:span)}
     }
     func start(){
         guard enabled,timer==nil else{return}
@@ -1840,7 +1961,7 @@ final class InputIncidentTrace {
         }
     }
     private func shapeEvidence(_ value:ShapeEvidence,phase:Int)->ShapeEvidence {
-        ShapeEvidence(phase:phase,comparisonKnown:value.comparisonKnown,contentChanged:value.contentChanged,selectionChanged:value.selectionChanged,editingChanged:value.editingChanged,gap:value.gap,editing:value.editing,firstMilliseconds:value.firstMilliseconds,lastMilliseconds:value.lastMilliseconds,observations:value.observations,coalesced:value.coalesced,baselineSequence:value.baselineSequence,ax:value.ax,caretPrecedingClass:value.caretPrecedingClass,selectionMotion:value.selectionMotion)
+        ShapeEvidence(phase:phase,comparisonKnown:value.comparisonKnown,contentChanged:value.contentChanged,selectionChanged:value.selectionChanged,editingChanged:value.editingChanged,gap:value.gap,editing:value.editing,firstMilliseconds:value.firstMilliseconds,lastMilliseconds:value.lastMilliseconds,observations:value.observations,coalesced:value.coalesced,baselineSequence:value.baselineSequence,ax:value.ax,caretPrecedingClass:value.caretPrecedingClass,selectionMotion:value.selectionMotion,applications:value.applications)
     }
     private func appendShape(_ lane:Lane,_ point:ShapePoint,phase:Int,time:Double,timing:DecisionTiming?=nil){
         append(lane,.shape,observedAt:time,observationTiming:timing,count:point.count,selected:point.selected,field:point.field)
@@ -1848,11 +1969,13 @@ final class InputIncidentTrace {
         ring[(position-1+capacity)%capacity]?.shapeEvidence=shapeEvidence(point.evidence,phase:phase)
         updatePreservedLastFrame()
     }
-    func shape(_ lane:Lane,identity:UInt,count:Int,selected:Bool,editing:Bool,change:ShapeChange?=nil){
+    func shape(_ lane:Lane,identity:UInt,count:Int,selected:Bool,editing:Bool,change:ShapeChange?=nil,applications:DiagnosticApplicationPIDs?=nil){
         guard enabled else{return};let time=clock()
+        let applicationPIDs=secureInput() ? nil:applications
         // Only fixed scalars are retained by submit. The probe's String stays
         // on the engine's snapshot path; input callbacks never take our lock.
         _ = submit(.shape,lane,observedAt:time){[self] timing in
+            let applicationRefs=secureInput() ? nil:applicationRegistry.references(applicationPIDs)
             if fields.count>=256{fields.removeAll();invalidateShapes()}
             if fields[identity]==nil{nextField+=1;fields[identity]=nextField}
             let previous=shapes[lane]
@@ -1862,14 +1985,14 @@ final class InputIncidentTrace {
                 return value.known && previous==nil
             } ?? false
             let known=sameField && change?.known==true && !gap
-            let changed = !sameField || previous?.count != count || previous?.selected != selected || previous?.editing != editing || change?.content==true || change?.selection==true || gap || previous?.point.evidence.ax != change?.ax
+            let changed = !sameField || previous?.count != count || previous?.selected != selected || previous?.editing != editing || change?.content==true || change?.selection==true || gap || previous?.point.evidence.ax != change?.ax || previous?.point.evidence.applications != applicationRefs
             let ms=Int(max(0,time-origin)*1000)
             if changed {
                 // Close suppressed intervals before starting the new baseline.
                 if let previous,previous.active,previous.point.evidence.observations>previous.reportedObservations {
                     appendShape(lane,previous.point,phase:3,time:origin+Double(previous.point.evidence.lastMilliseconds)/1000)
                 }
-                let evidence=ShapeEvidence(phase:1,comparisonKnown:known,contentChanged:known && change?.content==true,selectionChanged:known && change?.selection==true,editingChanged:sameField && previous?.editing != editing,gap:gap,editing:editing,firstMilliseconds:ms,lastMilliseconds:ms,observations:1,coalesced:0,baselineSequence:sequence+1,ax:change?.ax,caretPrecedingClass:change?.caretPrecedingClass,selectionMotion:change?.selectionMotion.map{known ? $0:0})
+                let evidence=ShapeEvidence(phase:1,comparisonKnown:known,contentChanged:known && change?.content==true,selectionChanged:known && change?.selection==true,editingChanged:sameField && previous?.editing != editing,gap:gap,editing:editing,firstMilliseconds:ms,lastMilliseconds:ms,observations:1,coalesced:0,baselineSequence:sequence+1,ax:change?.ax,caretPrecedingClass:change?.caretPrecedingClass,selectionMotion:change?.selectionMotion.map{known ? $0:0},applications:applicationRefs)
                 let point=ShapePoint(field:fields[identity]!,count:count,selected:selected,evidence:evidence)
                 appendShape(lane,point,phase:1,time:time,timing:timing)
                 shapes[lane]=Shape(field:identity,count:count,selected:selected,editing:editing,active:true,sample:change?.sample,point:point,previous:previous.map{value in var point=value.point;point.evidence=shapeEvidence(point.evidence,phase:3);return point},checkpointAt:time,reportedObservations:1)
@@ -2095,7 +2218,7 @@ final class InputIncidentTrace {
         for window in windows.values.sorted(by:{$0.before.incident<$1.before.incident}) where !window.submitted {
             if !window.closed {
                 window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown=true
-                window.after=snapshot(window.before.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000})
+                window.after=snapshot(window.before.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             }
             submitWindow(window)
         }

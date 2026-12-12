@@ -5,6 +5,7 @@ import collections
 import json
 import pathlib
 import re
+import unicodedata
 
 
 STORAGE_FIELDS=set(['maximumAutomaticFiles', 'maximumAutomaticBytes', 'automaticFiles', 'automaticBytes', 'attempts', 'saved', 'limited', 'retired', 'unavailable', 'encodingFailures', 'evictedGroups', 'evictedFiles', 'evictedBytes', 'lastIncident', 'lastPhase', 'lastAutomatic', 'lastResult', 'lastFailureStage', 'lastErrno', 'lastWriteMicros', 'maxWriteMicros', 'writeTimingClipped', 'statusWriteFailures'])
@@ -89,10 +90,30 @@ def work_timelines(rows,shapes):
         result.append(r)
     return result
 
+def application_references(value):
+    if not isinstance(value,dict) or set(value)!={'target','owner'} or any(type(n) is not int or not 0<=n<=2**31-1 for n in value.values()):raise ValueError('invalid application references')
+    return value
+
+def application_info(value):
+    if not isinstance(value,dict) or set(value)!={'schema','records','unavailableReferences'} or type(value['schema']) is not int or value['schema']!=1:raise ValueError('invalid application info')
+    records=value['records'];missing=value['unavailableReferences']
+    if not isinstance(records,list) or len(records)>128 or not isinstance(missing,list) or len(missing)>131104:raise ValueError('invalid application limits')
+    if any(type(n) is not int or not 0<n<=2**31-1 for n in missing) or len(set(missing))!=len(missing):raise ValueError('invalid unavailable application references')
+    seen=set()
+    for row in records:
+        if not isinstance(row,dict) or set(row)-{'name','bundleID','version','build','launchMilliseconds'}!={'id','pid','shortened'}:raise ValueError('invalid application fields')
+        if any(type(row[k]) is not int or not 0<row[k]<=2**31-1 for k in ['id','pid']) or type(row['shortened']) is not bool or row['id'] in seen or row['id'] in missing:raise ValueError('invalid application identity')
+        seen.add(row['id'])
+        for key,limit in [('name',1024),('bundleID',1024),('version',256),('build',256)]:
+            if key in row and (not isinstance(row[key],str) or len(row[key].encode('utf-8'))>limit or any(unicodedata.category(c) in ('Cc','Cf') for c in row[key])):raise ValueError('invalid application text')
+        if 'launchMilliseconds' in row and (type(row['launchMilliseconds']) is not int or not 0<=row['launchMilliseconds']<=9_000_000_000_000_000):raise ValueError('invalid application launch time')
+    return value
+
 def shape_evidence(value):
     flags={'comparisonKnown','contentChanged','selectionChanged','editingChanged','gap','editing'}
     numbers={'phase','firstMilliseconds','lastMilliseconds','observations','coalesced','baselineSequence'}
-    if not isinstance(value,dict) or set(value)-{'ax','caretPrecedingClass','selectionMotion'}!=flags|numbers:raise ValueError('invalid shape evidence fields')
+    if not isinstance(value,dict) or set(value)-{'ax','caretPrecedingClass','selectionMotion','applications'}!=flags|numbers:raise ValueError('invalid shape evidence fields')
+    if 'applications' in value:application_references(value['applications'])
     if 'selectionMotion' in value and (type(value['selectionMotion']) is not int or value['selectionMotion'] not in SELECTION_MOTIONS or (not value.get('comparisonKnown') and value['selectionMotion']!=0)):raise ValueError('invalid selection motion')
     if 'caretPrecedingClass' in value and (type(value['caretPrecedingClass']) is not int or not 0<=value['caretPrecedingClass']<=5):raise ValueError('invalid caret class')
     if any(type(value[k]) is not bool for k in flags) or any(type(value[k]) is not int for k in numbers):raise ValueError('invalid shape evidence types')
@@ -225,6 +246,16 @@ def summarize(data):
     if data.get('schema') != 1 or not isinstance(data.get('frames'), list):
         raise ValueError('unsupported incident schema')
     run_id=data.get('runID')
+    apps=application_info(data['applicationInfo']) if 'applicationInfo' in data else None
+    app_ids=set(row['id'] for row in apps['records'])|set(apps['unavailableReferences']) if apps else set()
+    app_rows=[]
+    def check_app_refs(value):
+        refs=application_references(value)
+        if set(refs.values())-{0}-app_ids:raise ValueError('application reference missing from metadata')
+        return refs
+    for baseline in (shape_baselines(data['shapeBaselines']) if 'shapeBaselines' in data else []):
+        for point in [baseline.get('current'),baseline.get('previous')]:
+            if isinstance(point,dict) and 'applications' in point.get('evidence',{}):check_app_refs(point['evidence']['applications'])
     clock_origin=data.get('clockOriginMicros')
     if 'clockOriginMicros' in data and (type(clock_origin) is not int or not 0<=clock_origin<=9_000_000_000_000_000):raise ValueError('invalid clock origin')
     if 'runID' in data and (not isinstance(run_id,str) or not re.fullmatch(r'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12}',run_id)):
@@ -352,6 +383,11 @@ def summarize(data):
     source_actions=dict(enumerate(["observed","requested","committed","deferred","resumed","rejected","roman_skipped"],start=1))
     for frame in data['frames']:
         lane=lanes.get(frame['lane'],'unknown')
+        if 'applications' in frame:
+            if frame['kind']!=2 or frame['category']!=2 or frame['lane'] not in (6,7):raise ValueError('application identity outside a completed snapshot')
+            app_rows.append(dict(sequence=frame['sequence'],milliseconds=frame['milliseconds'],lane=lane,kind='read',**check_app_refs(frame['applications'])))
+        if isinstance(frame.get('shapeEvidence'),dict) and 'applications' in frame['shapeEvidence']:
+            app_rows.append(dict(sequence=frame['sequence'],milliseconds=frame['milliseconds'],lane=lane,kind='shape',**check_app_refs(frame['shapeEvidence']['applications'])))
         if 'workEvidence' in frame:
             work=work_evidence(frame['workEvidence'])
             callback=frame['kind']==1 and frame['lane'] in [1,2,3,4] and frame['edge']==1 and work['cpuState']!=0
@@ -456,6 +492,7 @@ def summarize(data):
             'shape_observations':shape_rows,'shape_baselines':baselines,'control_decisions':control_rows,'source_evidence':source_evidence_rows,'manual_edit_boundary_counts':dict(manual_edit_stages),'source_boundary_stage_counts':dict(boundary_stages),'maximum_source_boundary_queue':maximum_boundary_queue,'maximum_unconfirmed_onset_receipts':maximum_unconfirmed_onsets,
             'decision_coalesced':decision_coalesced,'decision_queue_capacity':delivery['capacity'] if delivery is not None else None,'decision_queue_overflow':queue_overflow,
             'observation_delivery':observation_summary,'storage_before_write':storage,
+            'application_info':apps,'application_observations':app_rows,
             'capture_coverage':capture_coverage(data['coverage']) if 'coverage' in data else None,'capture_preservation':preservation,'capture_backlog':backlog,
             'observation_wait_totals':observation_totals,'observation_lock_waits':observation_lock_waits,'capture_timing':capture_timing,
             'decision_wait_totals':timing_totals,'decision_lock_waits':lock_waits,'decision_delays':decision_delays,'observation_delays':observation_delays,

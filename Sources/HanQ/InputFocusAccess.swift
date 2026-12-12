@@ -99,6 +99,7 @@ final class InputFocusAccess {
         return sameText(lhs,rhs)
     }
     let system = AXUIElementCreateSystemWide()
+    var observeForeignElement: ((AXUIElement, pid_t) -> Void)?
     private(set) var lastRoute=0
     private(set) var lastOwner:pid_t?
     var read: (AXUIElement) -> AXUIElement? = InputFocusAccess.readFocused
@@ -165,7 +166,10 @@ final class InputFocusAccess {
         lastRoute=0;lastOwner=nil
         if let element = read(system) {
             lastOwner=Self.owner(of:element)
-            guard lastOwner == pid else { return nil }
+            guard lastOwner == pid else {
+                if let lastOwner { observeForeignElement?(element, lastOwner) }
+                return nil
+            }
             AXUIElementSetMessagingTimeout(element, 0.05)
             lastRoute=1
             return element
@@ -173,8 +177,12 @@ final class InputFocusAccess {
         // Some editors expose focus only on the application AX root. This
         // fallback is valid only for the actual frontmost application.
         lastOwner=frontmostPID()
-        guard lastOwner == pid, let element = read(application),
-              Self.owner(of: element) == pid else { return nil }
+        guard lastOwner == pid, let element = read(application) else { return nil }
+        let owner = Self.owner(of: element)
+        guard owner == pid else {
+            if let owner { observeForeignElement?(element, owner) }
+            return nil
+        }
         AXUIElementSetMessagingTimeout(element, 0.05)
         lastRoute=2
         return element

@@ -2,7 +2,7 @@ import AppKit
 import Carbon
 
 let mismatchKoreanID="com.apple.inputmethod.Korean.2SetKorean"
-struct MismatchSnapshot { let element:AXUIElement;let text:String;let selection:NSRange;var selectedText:String?=nil;var observation:EditorTextWindow?=nil;var incidentAX:InputIncidentAXEvidence?=nil;var incidentWindow:AXUIElement?=nil;var incidentGeneration:Int32?=nil }
+struct MismatchSnapshot { let element:AXUIElement;let text:String;let selection:NSRange;var selectedText:String?=nil;var observation:EditorTextWindow?=nil;var incidentAX:InputIncidentAXEvidence?=nil;var incidentWindow:AXUIElement?=nil;var incidentGeneration:Int32?=nil;var diagnosticApplications:DiagnosticApplicationPIDs?=nil }
 final class MismatchRecoveryEngine:NSObject {
     var sourceEvidence:MismatchSourceEvidence?
     private var deferredCandidateEpoch:Int?
@@ -356,8 +356,9 @@ final class MismatchRecoveryEngine:NSObject {
         ["AXTextArea","AXTextField"].contains(role) || (allowComboBox && includeContent && role=="AXComboBox")
     }
     func snapshot(includeContent:Bool=true,allowComboBox:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil)->MismatchSnapshot?{
+        var applications: DiagnosticApplicationPIDs?
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
-        defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead)}
+        defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead,applications:applications)}
         let queryStart=ProcessInfo.processInfo.systemUptime,previousID=activeSnapshotID
         traceSequence+=1;let id=traceSequence;activeSnapshotID=id
         if traceLatency{log("snapshot_started",["id":id,"stage":snapshotStage,"includeContent":includeContent,"uptime":queryStart])}
@@ -386,11 +387,12 @@ final class MismatchRecoveryEngine:NSObject {
         guard let role=list[0] as? String else{unavailableReason="role_unreadable";return nil}
         guard Self.supportsSnapshotRole(role,includeContent:includeContent,allowComboBox:allowComboBox) else{unavailableReason="not_supported_text_field";return nil}
         guard list[1] as? String != "AXSecureTextField" else{unavailableReason="secure_text_field";return nil}
+        if incidentRead != nil { applications = .observed(target: target.processIdentifier, owner: focusAccess.lastOwner, role: role, subrole: list[1]) }
         if !includeContent{return MismatchSnapshot(element:element,text:"",selection:NSRange(location:0,length:0))}
         if local {
             guard let view=EditorTextWindow.read(element,count:list[2],selected:list[3],preferred:preferred) else{return snapshot(includeContent:includeContent,allowComboBox:allowComboBox)}
             guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
-            return MismatchSnapshot(element:element,text:view.text,selection:view.selection,observation:view.window)
+            return MismatchSnapshot(element:element,text:view.text,selection:view.selection,observation:view.window,diagnosticApplications:applications)
         }
         guard let text=MismatchTextReader.value(element,batchValue:list[2]) else{unavailableReason="text_unreadable";return nil}
         let raw=list[3]
@@ -399,7 +401,7 @@ final class MismatchRecoveryEngine:NSObject {
         let selection=NSRange(location:range.location,length:range.length)
         guard let content=MismatchTextReader.read(element,value:text,selection:selection) else{unavailableReason="editor_coordinates_unverified";return nil}
         guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
-        return MismatchSnapshot(element:element,text:content.text,selection:selection,selectedText:content.selectedText)
+        return MismatchSnapshot(element:element,text:content.text,selection:selection,selectedText:content.selectedText,diagnosticApplications:applications)
     }
     func observeAvailability(_ snap:MismatchSnapshot?){
         let availability=snap == nil ? unavailableReason : "tracking"
@@ -676,7 +678,7 @@ final class MismatchRecoveryEngine:NSObject {
             var evidence=snap.incidentGeneration==incidentTrace.collectionGeneration ? (snap.incidentAX ?? InputIncidentAXEvidence()):InputIncidentAXEvidence()
             evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch
             let change=incidentShapeProbe.observe(identity:identity,text:snap.text,selection:snap.selection,generation:incidentTrace.collectionGeneration,ax:evidence)
-            incidentTrace.shape(.mismatchAX,identity:identity,count:snap.text.utf16.count,selected:snap.selection.length>0,editing:recovering,change:change)
+            incidentTrace.shape(.mismatchAX,identity:identity,count:snap.text.utf16.count,selected:snap.selection.length>0,editing:recovering,change:change,applications:snap.diagnosticApplications)
         } else {incidentShapeProbe.reset()}
         if let known=verifiedDeliveryHistory?(snap,allowPrior),known.plan.sourceID==currentSource(),
            known.plan.codes.count>(plan?.codes.count ?? 0),

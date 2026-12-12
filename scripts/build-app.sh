@@ -97,6 +97,7 @@ bash scripts/test-onset-recovery.sh
 bash scripts/test-mismatch-recovery.sh
 bash scripts/test-diagnostics.sh
 bash scripts/test-shared-diagnostics.sh
+bash scripts/test-diagnostic-applications.sh
 bash scripts/test-diagnostic-review.sh
 bash scripts/test-lifecycle.sh
 bash scripts/test-status-item.sh

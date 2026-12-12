@@ -479,8 +479,9 @@ final class OnsetRecoveryEngine:NSObject {
         sample();gate?.beat()
     }
     func snapshot(local:Bool=false)->OnsetSnapshot?{
+        var applications: DiagnosticApplicationPIDs?
         let incidentRead=InputIncidentTrace.shared.beginRead(.onsetAX)
-        defer{InputIncidentTrace.shared.endRead(.onsetAX,incidentRead)}
+        defer{InputIncidentTrace.shared.endRead(.onsetAX,incidentRead,applications:applications)}
         if let testSnapshot{return testSnapshot()}
         unavailableReason=""
         guard AXIsProcessTrusted() else{unavailableReason="accessibility_permission";return nil}
@@ -495,6 +496,7 @@ final class OnsetRecoveryEngine:NSObject {
         guard context[0] as? String != "AXSecureTextField" else{unavailableReason="secure_field";return nil}
         guard let role=context[1] as? String else{unavailableReason="role_unreadable";return nil}
         guard OnsetEditableRole.supports(role) else{unavailableReason="not_supported_text_field";return nil}
+        if incidentRead != nil { applications = .observed(target: target.processIdentifier, owner: focusAccess.lastOwner, role: role, subrole: context[0]) }
         // Respect an editor's explicit active composition; unsupported attributes
         // remain unknown, as in the original compatibility probe.
         if !recovering,let markedValue=context[2],CFGetTypeID(markedValue)==AXValueGetTypeID() {
@@ -519,7 +521,7 @@ final class OnsetRecoveryEngine:NSObject {
             let (identity,owner,window,epoch)=trace.fieldRegistry.identify(element,owner:target.processIdentifier,window:nil,generation:trace.collectionGeneration)
             var evidence=InputIncidentAXEvidence();evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch;evidence.route=focusAccess.lastRoute
             let change=incidentShapeProbe.observe(identity:identity,text:text,selection:NSRange(location:range.location,length:range.length),generation:trace.collectionGeneration,ax:evidence)
-            trace.shape(.onsetAX,identity:identity,count:text.utf16.count,selected:range.length>0,editing:recovering,change:change)
+            trace.shape(.onsetAX,identity:identity,count:text.utf16.count,selected:range.length>0,editing:recovering,change:change,applications:applications)
         } else {incidentShapeProbe.reset()}
         return OnsetSnapshot(element:element,text:text,selection:NSRange(location:range.location,length:range.length),observation:observation)
     }

@@ -140,6 +140,66 @@ fileprivate final class DiagnosticReviewDirectory {
     init(_ url:URL){self.url=url}
     deinit{if owned{try? FileManager.default.removeItem(at:url)}}
 }
+
+// Inventory exactly the original files included in this ZIP, including app
+// metadata in shared dependencies and standalone compact journal records.
+final class DiagnosticReviewApplications {
+    struct Entry:Codable {let run:String,application:DiagnosticApplicationRecord}
+    private var entries:[String:Entry]=[:]
+    private(set) var incomplete=false
+    func markIncomplete(){incomplete=true}
+    var sorted:[Entry]{entries.keys.sorted().compactMap{entries[$0]}}
+    var isEmpty:Bool{entries.isEmpty && !incomplete}
+    func include(_ run:String,_ snapshot:DiagnosticApplicationSnapshot) {
+        guard snapshot.valid else{incomplete=true;return}
+        for record in snapshot.records {
+            let key=run+":"+String(record.id)
+            if let prior=entries[key],prior.application != record{incomplete=true;continue}
+            guard entries[key] != nil || entries.count<4096 else{incomplete=true;continue}
+            entries[key]=Entry(run:run,application:record)
+        }
+    }
+    func merge(_ other:DiagnosticReviewApplications){
+        for entry in other.sorted{include(entry.run,.init(records:[entry.application],unavailableReferences:[]))}
+        incomplete = incomplete || other.incomplete
+    }
+    func root(_ run:String,_ value:Any?) {
+        guard let value else{return}
+        guard let snapshot=DiagnosticApplicationSnapshot.parse(value) else{incomplete=true;return}
+        include(run,snapshot)
+    }
+    func payload(_ header:DiagnosticArchiveReader.Header,_ payload:DiagnosticArchiveReader.Payload) {
+        for change in payload.changes {
+            guard change.path.isEmpty || change.path.first=="applicationInfo" else{continue}
+            guard let value=change.value else{continue}
+            let object=try? JSONSerialization.jsonObject(with:JSONEncoder().encode(value),options:[.fragmentsAllowed])
+            if change.path.isEmpty{root(header.runID,(object as? [String:Any])?["applicationInfo"])}
+            else if change.path==["applicationInfo"]{root(header.runID,object)}
+            else if change.path==["applicationInfo","records"] {
+                guard let data=try? JSONEncoder().encode(value),let records=try? JSONDecoder().decode([DiagnosticApplicationRecord].self,from:data) else{incomplete=true;continue}
+                include(header.runID,.init(records:records,unavailableReferences:[]))
+            }
+        }
+    }
+    var document:DiagnosticReviewDocument {
+        var sections=[DiagnosticReviewSection(title:"포함 범위",fields:[.init(label:"내용",value:"선택한 기록, 함께 첨부되는 공유 자료와 사건 기록에 아래 앱 정보가 포함됩니다. 입력 원문·창 제목·문서 경로·URL은 수집하지 않습니다.")])]
+        if incomplete{sections.append(.init(title:"확인하지 못한 정보",fields:[.init(label:"안내",value:"일부 원본의 앱 정보를 모두 해석하지 못했습니다. 해당 원본도 ZIP에 포함됩니다.")]))}
+        for entry in sorted {
+            let app=entry.application
+            let launched=app.launchMilliseconds.map{DateFormatter.localizedString(from:Date(timeIntervalSince1970:Double($0)/1000),dateStyle:.short,timeStyle:.medium)} ?? "미확인"
+            sections.append(.init(title:app.name ?? "앱 이름 미확인",fields:[
+                .init(label:"앱 ID",value:app.bundleID ?? "미확인"),.init(label:"버전",value:app.version ?? "미확인"),
+                .init(label:"빌드",value:app.build ?? "미확인"),.init(label:"PID",value:String(app.pid)),
+                .init(label:"앱 실행 시각",value:launched),
+                .init(label:"진단 실행 · 앱 참조",value:entry.run+" · "+String(app.id))]+(app.shortened ? [.init(label:"표시 제한",value:"일부 앱 정보가 길거나 제어 문자를 포함해 짧게 기록됐습니다.")]:[])))
+        }
+        return DiagnosticReviewDocument("포함되는 앱 정보",sections)
+    }
+    func file()throws->DiagnosticReviewFile {
+        let data=try JSONEncoder().encode(sorted)
+        return DiagnosticReviewFile("applications.json","포함되는 앱 정보",original:data,preview:document)
+    }
+}
 fileprivate struct DiagnosticReviewSource {
     // Keep the owned snapshot alive through preview and export.
     let owner:DiagnosticReviewDirectory,url:URL,bytes:Int,digest:String
@@ -168,10 +228,10 @@ struct DiagnosticReviewOriginal {
     func load() throws -> (Data, DiagnosticReviewDocument) {
         let result=try review();return (try source.read(),result.document)
     }
-    func review(request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest())throws->(document:DiagnosticReviewDocument,dependencies:[String:DiagnosticArchiveReader.FileEvidence]) {
+    func review(request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest(),applications:DiagnosticReviewApplications?=nil)throws->(document:DiagnosticReviewDocument,dependencies:[String:DiagnosticArchiveReader.FileEvidence]) {
         try source.verify(request)
         if shared {
-            let selection=try DiagnosticArchiveReader.selection(filename,in:owner.url)
+            let selection=try DiagnosticArchiveReader.selection(filename,in:owner.url,observePayload:{applications?.payload($0,$1)})
             guard selection.header.runID==header.runID,selection.header.incident==header.incident,selection.header.phase==header.phase,selection.header.trigger==header.trigger else{throw DiagnosticReviewError.invalidCapture}
             let value=try DiagnosticReviewSnapshot.object(JSONEncoder().encode(selection.metadata))
             var dependencies:[String:DiagnosticArchiveReader.FileEvidence]=[:]
@@ -179,7 +239,7 @@ struct DiagnosticReviewOriginal {
                 _ = try selection.visit(check:request.check,observe:{name,evidence in
                     guard dependencies[name].map({$0==evidence}) ?? true else{throw DiagnosticReviewError.invalidCapture}
                     dependencies[name]=evidence
-                }){frame in
+                },observePayload:{applications?.payload($0,$1)}){frame in
                     // Retain typed-field validation for one frame at a time.
                     _ = try JSONDecoder().decode(InputIncidentTrace.Frame.self,from:JSONSerialization.data(withJSONObject:frame))
                     try visit(frame)
@@ -192,6 +252,7 @@ struct DiagnosticReviewOriginal {
         let data=try source.read()
         guard DiagnosticReviewCaptureHeader.read(data)==header else{throw DiagnosticReviewError.invalidCapture}
         let object=try DiagnosticReviewSnapshot.object(data)
+        applications?.root(header.runID ?? "legacy",object["applicationInfo"])
         guard object["frames"] is [[String:Any]] else{throw DiagnosticReviewError.invalidCapture}
         var document=try DiagnosticReviewSnapshot.capture(object,phase:header.phase)
         document.exportWarnings=DiagnosticReviewSnapshot.coverageWarnings(object,phase:header.phase)
@@ -232,6 +293,7 @@ final class DiagnosticReviewSnapshot {
     let storage: DiagnosticReviewDocument
     private let storageData: Data
     private let sharedStatus:DiagnosticReviewFile?
+    private let journalApplicationsByFile: [String: DiagnosticReviewApplications]
     private let criticalFiles:[DiagnosticReviewFile]
     private let storageIssueSnapshot:DiagnosticStorageIssueSnapshot?
     let pendingExport:DiagnosticPendingExport?
@@ -392,6 +454,7 @@ final class DiagnosticReviewSnapshot {
                 .init(label:"누적 파일 쓰기 바이트",value:"\(stats.writtenBytes)")])])
             sharedStatus=DiagnosticReviewFile("shared-storage-status.json","공유 상세 저장 상태",original:data,preview:document)
         }else{sharedStatus=nil}
+        var journalFiles: [String: DiagnosticReviewApplications] = [:]
         let snapshotOwner=owner
         for name in try FileManager.default.contentsOfDirectory(atPath:directory.path).filter(DiagnosticCriticalJournal.exportedName).sorted() {
             let url=directory.appendingPathComponent(name)
@@ -403,13 +466,17 @@ final class DiagnosticReviewSnapshot {
             var count=0,omitted=0,dropped=[1:0,2:0]
             var first:DiagnosticCriticalJournal.Event?,last:DiagnosticCriticalJournal.Event?
             var recent:[DiagnosticCriticalJournal.Event]=[]
+            let journalApplications = DiagnosticReviewApplications()
+            journalFiles[name] = journalApplications
             let scanned=DiagnosticCriticalLane.scan(data){event in
+                if let info=event.context?.applicationInfo{journalApplications.include(event.context?.trace ?? event.run,info)}
                 count+=1;if first==nil{first=event};last=event
                 if event.failure.stage == .captureDisposition && event.failure.code != 1{omitted+=1}
                 if event.failure.stage == .journalOverflow,[1,2].contains(event.failure.code){dropped[event.failure.code,default:0]+=event.context?.count ?? 0}
                 if recent.count==20{recent.removeFirst()};recent.append(event)
             }
             guard let decoded=scanned else{
+                journalApplications.markIncomplete()
                 notices.append("해석할 수 없는 사건 기록이 있습니다. 해당 원본은 그대로 포함합니다.")
                 let document=DiagnosticReviewDocument("불완전한 최소 사건 기록",[.init(title:"부분 저장",fields:[.init(label:"상태",value:"파일 머리말을 읽을 수 없습니다. 원본 바이트를 보존합니다.")])])
                 criticalFiles.append(DiagnosticReviewFile(name,"불완전한 최소 사건 기록",source:source,preview:document));sections+=document.sections;return
@@ -418,7 +485,7 @@ final class DiagnosticReviewSnapshot {
                 .init(label:"상세 저장 대기·실패 기록",value:"\(omitted)"),
                 .init(label:"해석하지 못한 부분 기록",value:"\(decoded.incomplete)"),
                 .init(label:"보관 구간 번호",value:"\(decoded.generation)")]
-            if decoded.incomplete>0{notices.append("일부 사건 기록이 불완전합니다. 해석하지 못한 부분도 원본에 그대로 포함합니다.")}
+            if decoded.incomplete>0{journalApplications.markIncomplete();notices.append("일부 사건 기록이 불완전합니다. 해석하지 못한 부분도 원본에 그대로 포함합니다.")}
             if let first,let last {
                 fields.append(.init(label:"최초 · 최종 기록 시각 (UTC 밀리초)",value:"\(first.milliseconds) · \(last.milliseconds)"))
             }
@@ -430,7 +497,11 @@ final class DiagnosticReviewSnapshot {
             let summary=DiagnosticReviewSection(title:"최소 사건 기록",fields:fields)
             sections.append(summary)
             let recentSections=recent.map{event in
-                DiagnosticReviewSection(title:"사건 \(event.sequence) · 단계 \(event.failure.stage.rawValue)",fields:[
+                var apps: [DiagnosticReviewField] = []
+                if let context = event.context, let refs = context.applicationReferences, refs.valid, let info = context.applicationInfo, info.valid {
+                    apps = Self.applicationFields(info, targets: [refs.target], owners: [refs.owner])
+                }
+                return DiagnosticReviewSection(title:"사건 \(event.sequence) · 단계 \(event.failure.stage.rawValue)",fields:apps+[
                     .init(label:"실행 · 시각",value:"\(event.run) · \(event.milliseconds)"),
                     .init(label:"영역 · 코드 · errno",value:"\(event.failure.domain.rawValue) · \(event.failure.code) · \(event.failure.underlyingPOSIX)"),
                     .init(label:"상세 사건 · 첫 입력 관측 구간",value:"\(event.context?.incident ?? 0) · \(event.context?.episode ?? 0)")])
@@ -440,6 +511,7 @@ final class DiagnosticReviewSnapshot {
             }
         }
         self.criticalFiles=criticalFiles
+        self.journalApplicationsByFile = journalFiles
         critical=sections.isEmpty ? nil:DiagnosticReviewDocument("최소 사건 기록",sections)
         self.exportWarnings=notices
         owner.owned=true
@@ -478,11 +550,41 @@ final class DiagnosticReviewSnapshot {
         [1: "방금 발생한 문제 기록", 2: "입력 처리 지연 관측", 3: "접근성 조회 지연 관측",
          4: "본문 길이 감소 관측", 5: "전환 대기 중단", 6: "자동 보정 시작", 7: "공백 처리 관측", 8: "첫 입력 상세 관측"][trigger] ?? "알 수 없는 기록"
     }
+    private static func applicationFields(_ info:DiagnosticApplicationSnapshot,targets:Set<Int>,owners:Set<Int>)->[DiagnosticReviewField] {
+        func describe(_ ids:Set<Int>)->String {
+            ids.sorted().map{id in
+                guard id>0,let app=info.records.first(where:{$0.id==id}) else{return "미확인"}
+                return "\(app.name ?? app.bundleID ?? "앱 이름 미확인") · PID \(app.pid) · 참조 \(app.id)"
+            }.joined(separator:"\n")
+        }
+        var fields:[DiagnosticReviewField]=[]
+        if !targets.isEmpty{fields.append(.init(label:"조회 대상 앱",value:describe(targets)))}
+        if !owners.isEmpty{fields.append(.init(label:"관측한 요소의 소유 앱",value:describe(owners)))}
+        if !info.unavailableReferences.isEmpty{fields.append(.init(label:"식별 정보 부족",value:"일부 앱 정보가 메모리 보관 범위를 벗어나 확인되지 않습니다. 원래 관측은 유지했습니다."))}
+        return fields
+    }
     fileprivate static func capture(_ object: [String: Any], phase: Int,
         enumerate: ((([String:Any])throws->Void)throws->Void)? = nil) throws -> DiagnosticReviewDocument {
         let enumerate = enumerate ?? {visit in
             guard let frames=object["frames"] as? [[String:Any]],frames.count<=65536 else{throw DiagnosticReviewError.invalidCapture}
             for frame in frames{try visit(frame)}
+        }
+        let applicationInfo:DiagnosticApplicationSnapshot?
+        if let value=object["applicationInfo"] {
+            guard let decoded=DiagnosticApplicationSnapshot.parse(value) else{throw DiagnosticReviewError.invalidCapture};applicationInfo=decoded
+        }else{applicationInfo=nil}
+        var applicationTargets=Set<Int>(),applicationOwners=Set<Int>()
+        func references(_ raw:Any?)throws {
+            guard let raw else{return}
+            guard let fields=raw as? [String:Any],Set(fields.keys)==["target","owner"],
+                  let target=integer(fields["target"]),let owner=integer(fields["owner"]),
+                  DiagnosticApplicationReferences(target:target,owner:owner).valid else{throw DiagnosticReviewError.invalidCapture}
+            applicationTargets.insert(target);applicationOwners.insert(owner)
+        }
+        for baseline in object["shapeBaselines"] as? [[String:Any]] ?? [] {
+            for key in ["current","previous"] {
+                try references(((baseline[key] as? [String:Any])?["evidence"] as? [String:Any])?["applications"])
+            }
         }
         var counts: [String: Int] = [:]
         var maxCallback: Int?, maxRead: Int?
@@ -512,6 +614,8 @@ final class DiagnosticReviewSnapshot {
                          30: "초기 관측 미완료", 31: "입력 관측 허용"]
         var frameCount=0
         try enumerate { frame in
+            try references(frame["applications"])
+            try references((frame["shapeEvidence"] as? [String:Any])?["applications"])
             frameCount+=1
             guard frameCount<=65536 else{throw DiagnosticReviewError.invalidCapture}
             let kind = integer(frame["kind"]) ?? 0, code = integer(frame["category"]) ?? 0
@@ -591,6 +695,10 @@ final class DiagnosticReviewSnapshot {
             }
             if !fields.isEmpty { sections.append(.init(title: title, fields: fields)) }
         }
+        if let applicationInfo {
+            let fields=applicationFields(applicationInfo,targets:applicationTargets,owners:applicationOwners)
+            if !fields.isEmpty{sections.insert(.init(title:"전후 구간에서 관측한 앱",fields:fields),at:1)}
+        }
         return DiagnosticReviewDocument(phase == 0 ? "발생 전 상태" : "발생 후 상태", sections)
     }
     private static func storageDocument(_ status: [String: Any]) -> DiagnosticReviewDocument {
@@ -640,12 +748,13 @@ final class DiagnosticReviewSnapshot {
                 .init(label: "전후 기록", value: phases)])
         })
         var files = [DiagnosticReviewFile(summary: preview), try DiagnosticReviewFile(environment: environment)]
+        let applications = DiagnosticReviewApplications()
         var dependencies:[String:DiagnosticArchiveReader.FileEvidence]=[:]
         for (index, incident) in chosen.enumerated() {
             for phase in [0, 1] {
                 if let original = incident.originals[phase] {
                     try request.check()
-                    let reviewed=try original.review(request:request)
+                    let reviewed=try original.review(request:request,applications:applications)
                     warnings+=reviewed.document.exportWarnings
                     for (name,evidence) in reviewed.dependencies {
                         guard dependencies[name].map({$0==evidence}) ?? true else{throw DiagnosticReviewError.invalidCapture}
@@ -706,6 +815,11 @@ final class DiagnosticReviewSnapshot {
         } else {
             files.append(contentsOf: criticalFiles)
         }
+        for file in files {
+            if let included = journalApplicationsByFile[file.path] { applications.merge(included) }
+        }
+        if !applications.isEmpty { files.insert(try applications.file(), at: 2) }
+        if applications.incomplete { warnings.append("포함된 원본의 일부 앱 정보를 확인할 수 없습니다.") }
         files.append(DiagnosticReviewFile("storage-status.json", "저장 상태", original: storageData, preview: storage))
         var seen=Set<String>();warnings=warnings.filter{seen.insert($0).inserted}
         let notes=warnings.isEmpty ? []:[DiagnosticReviewSection(title:"포함 범위 안내",fields:warnings.map{.init(label:"확인된 제한",value:$0)})]

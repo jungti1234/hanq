@@ -5,7 +5,11 @@ import Compression
 
 struct DiagnosticPackedFrame:Codable {
     let sequence:Int,milliseconds:Int,data:Data
-    init(_ frame:InputIncidentTrace.Frame)throws{sequence=frame.sequence;milliseconds=frame.milliseconds;data=try DiagnosticPackedCodec.shared.encode(frame)}
+    // RAM-only index avoids decoding every retained frame to collect the small
+    // app metadata table. The existing packet's on-disk fields stay unchanged.
+    var applicationReferences:UInt64=0
+    private enum CodingKeys:String,CodingKey{case sequence,milliseconds,data}
+    init(_ frame:InputIncidentTrace.Frame)throws{sequence=frame.sequence;milliseconds=frame.milliseconds;data=try DiagnosticPackedCodec.shared.encode(frame);applicationReferences=(frame.applications ?? frame.shapeEvidence?.applications)?.packed ?? 0}
     func unpack()throws->InputIncidentTrace.Frame{try DiagnosticPackedCodec.shared.decode(InputIncidentTrace.Frame.self,from:data)}
     var accountedBytes:Int{data.count+MemoryLayout<Self?>.stride+32}
 }
@@ -173,7 +177,7 @@ final class DiagnosticSharedStore {
     typealias FrameRange=DiagnosticArchiveReader.FrameRange
     typealias Header=DiagnosticArchiveReader.Header
     struct Payload:Codable {let fields:[String],frames:[DiagnosticPackedFrame],changes:[DiagnosticJSON.Change]}
-    struct Input {let metadata:DiagnosticJSON,frames:[DiagnosticPackedFrame],run:String,incident:Int,phase:Int,trigger:Int,milliseconds:Int64;var lease:DiagnosticCaptureLease?=nil;var completion:((Bool)->Void)?=nil}
+    struct Input {let metadata:DiagnosticJSON,frames:[DiagnosticPackedFrame],run:String,incident:Int,phase:Int,trigger:Int,milliseconds:Int64;var lease:DiagnosticCaptureLease?=nil;var completion:((Bool)->Void)?=nil;var journalApplications:DiagnosticApplicationReferences?=nil;var journalInfo:DiagnosticApplicationSnapshot?=nil}
     struct Stats:Codable {
         var submitted=0,saved=0,failures=0,rejected=0,writtenBytes=0,writeCalls=0,fsyncCalls=0
         var suppliedFrames=0,storedFrames=0,reusedFrames=0,retiredFiles=0,pendingBytes=0,incompleteFiles=0,cachedFrameBytes=0
@@ -333,7 +337,15 @@ final class DiagnosticSharedStore {
         do {
             var header=capture;header.frames=DiagnosticFrameSelection([])
             let value=try JSONDecoder().decode(DiagnosticJSON.self,from:JSONEncoder().encode(header))
-            return submit(Input(metadata:value,frames:capture.frames.packets,run:capture.runID,incident:capture.incident,phase:capture.phase,trigger:capture.trigger.rawValue,milliseconds:Int64(clock()*1000),lease:lease,completion:completion))
+            var input = Input(metadata:value,frames:capture.frames.packets,run:capture.runID,incident:capture.incident,phase:capture.phase,trigger:capture.trigger.rawValue,milliseconds:Int64(clock()*1000),lease:lease,completion:completion)
+            if capture.phase == 0, let refs = capture.capturePreservation?.requests.first?.journalApplications {
+                let ids = DiagnosticApplicationReferences.ids(refs.packed)
+                let records = capture.applicationInfo?.records.filter { ids.contains($0.id) } ?? []
+                let unavailable = ids.subtracting(records.map(\.id)).sorted()
+                input.journalApplications = refs
+                input.journalInfo = DiagnosticApplicationSnapshot(records: records, unavailableReferences: unavailable)
+            }
+            return submit(input)
         }catch{lock.lock();fail(error);lock.unlock();completion?(false);return false}
     }
     @discardableResult func submit(_ input:Input)->Bool {
@@ -389,6 +401,8 @@ final class DiagnosticSharedStore {
     private func disposition(_ input:Input,_ code:Int){
         var context=DiagnosticCriticalJournal.Context(trace:input.run,incident:input.incident,sequence:input.frames.last?.sequence ?? 0,lane:0,kind:input.trigger,category:input.phase,count:input.frames.count,episode:0)
         if case .object(let root)=input.metadata,case .object(let preservation)?=root["capturePreservation"],case .array(let requests)?=preservation["requests"],case .object(let first)?=requests.first,case .string(let id)?=first["requestID"]{context.requestID=id}
+        context.applicationReferences=input.journalApplications
+        context.applicationInfo=input.journalInfo
         OperationalDiagnostics.shared.record(.policy(.captureDisposition,code),context:context,observation:true)
     }
     private func plan(_ input:Input)throws->Pending {
