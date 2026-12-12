@@ -332,15 +332,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private(set) var inputInterruption: InputMonitoringInterruption?
     lazy var inputMonitoringNotice: InputMonitoringNotice = {
         let notice = InputMonitoringNotice()
-        notice.onReport = { [weak self] in self?.reportInputInterruption() }
+        notice.onFeedback = { [weak self] in self?.feedbackForInputInterruption() }
+        notice.onReview = { [weak self] in self?.exportInputInterruption() }
         notice.onClose = { [weak self] in
-            self?.interruptionFeedbackRequest = nil
-            self?.interruptionFeedbackLoading = false
+            self?.interruptionExportRequest = nil
+            self?.interruptionExportLoading = false
         }
         return notice
     }()
-    private var interruptionFeedbackRequest: UUID?
-    private var interruptionFeedbackLoading = false
+    private var interruptionExportRequest: UUID?
+    private var interruptionExportLoading = false
     var interruptionSnapshotLoader: (@escaping (Result<DiagnosticReviewSnapshot, Error>) -> Void) -> Void = {
         DiagnosticReviewController.loadSnapshot(from: .shared, completion: $0)
     }
@@ -1033,7 +1034,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         InputIncidentTrace.shared.setCollectionEnabled(active){[weak self] in
             self?.changingInputDiagnostics=false;self?.refreshStatus()
             self?.refreshDiagnosticLogAvailability()
-            self?.continueInterruptionFeedback()
+            self?.continueInterruptionExport()
         }
         refreshStatus()
     }
@@ -1093,29 +1094,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         review.onFeedback={ [weak self] in self?.openFeedback() }
         return review
     }
-    func reportInputInterruption() {
-        guard interruptionFeedbackRequest == nil, inputMonitoringNotice.alert?.window.isVisible == true else { return }
-        interruptionFeedbackRequest=UUID()
-        inputMonitoringNotice.setReporting(true)
-        continueInterruptionFeedback()
+    func feedbackForInputInterruption() {
+        guard inputMonitoringNotice.isVisible else { return }
+        inputMonitoringNotice.closeNotice()
+        openFeedback()
     }
-    private func continueInterruptionFeedback() {
-        guard let request=interruptionFeedbackRequest, !changingInputDiagnostics, !interruptionFeedbackLoading else { return }
-        interruptionFeedbackLoading=true
+    func exportInputInterruption() {
+        guard interruptionExportRequest == nil, inputMonitoringNotice.isVisible else { return }
+        interruptionExportRequest=UUID()
+        inputMonitoringNotice.setPreparingExport(true)
+        continueInterruptionExport()
+    }
+    private func continueInterruptionExport() {
+        guard let request=interruptionExportRequest, !changingInputDiagnostics, !interruptionExportLoading else { return }
+        interruptionExportLoading=true
         interruptionSnapshotLoader { [weak self] result in
-            guard let self, self.interruptionFeedbackRequest == request else { return }
+            guard let self, self.interruptionExportRequest == request else { return }
             self.inputMonitoringNotice.closeNotice()
-            switch result {
-            case .success(let snapshot) where snapshot.incidents.isEmpty:
-                self.openFeedback()
-            case .failure(let error) where (error as? DiagnosticLogExport.Failure) == .noLogs:
-                self.openFeedback()
-            default:
-                let review=self.diagnosticReview ?? self.makeDiagnosticReview()
-                if !review.hasRecords { review.installLoadResult(result) }
-                if review.window?.isMiniaturized == true { review.window?.deminiaturize(nil) }
-                review.showWindow(nil);NSApp.activate(ignoringOtherApps:true)
-            }
+            let review=self.diagnosticReview ?? self.makeDiagnosticReview()
+            if !review.hasRecords { review.installLoadResult(result) }
+            if review.window?.isMiniaturized == true { review.window?.deminiaturize(nil) }
+            review.showWindow(nil);NSApp.activate(ignoringOtherApps:true)
         }
     }
     func exportPendingDiagnostics(){
@@ -1266,7 +1265,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if !enabled { hud.hide() }
     }
     private func makeFeedbackItem() -> NSMenuItem {
-        let item = NSMenuItem(title: "피드백 남기기…", action: #selector(openFeedback), keyEquivalent: "")
+        let item = NSMenuItem(title: UserFacingText.feedbackAction, action: #selector(openFeedback), keyEquivalent: "")
         item.target = self
         item.toolTip = "한Q에 관한 의견을 남길 수 있는 피드백 폼을 브라우저에서 엽니다."
         return item

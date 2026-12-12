@@ -187,6 +187,14 @@ check(selectionLabel?.stringValue == "선택한 기록 0/5건" && fileTable.numb
 check(previewTitle.stringValue == "미리보기" && preview.string.isEmpty, "empty selection clears the previous file title and preview")
 let saveButton = views.compactMap { $0 as? NSButton }.first { $0.title == "내보내기…" }!
 check(!saveButton.isEnabled, "empty selection disables saving")
+let feedbackButton = views.compactMap { $0 as? NSButton }.first { $0.title == UserFacingText.feedbackAction }!
+let finder = views.compactMap { $0 as? NSButton }.first { $0.title == "Finder에서 보기" }!
+var feedbackCount = 0
+controller.onFeedback = { feedbackCount += 1 }
+check(saveButton.keyEquivalent == "\r" && feedbackButton.keyEquivalent.isEmpty, "Return belongs to ZIP export")
+check(finder.isHidden && !feedbackButton.isHidden && feedbackButton.isEnabled, "feedback is available without a ZIP")
+feedbackButton.performClick(nil)
+check(feedbackCount == 1 && !saveButton.isEnabled, "feedback needs no selection")
 checkbox(0).performClick(nil)
 awaitFiles(5)
 check(fileTable.numberOfRows == 5 && saveButton.isEnabled && selectionLabel?.stringValue == "선택한 기록 1/5건", "new selection replaces stale async results and enables saving without capacity gate")
@@ -268,6 +276,26 @@ check(disclosure.isHidden, "ordinary documents keep their own preview")
 hiddenFiles.selectRowIndexes(IndexSet(integer: group), byExtendingSelection: false)
 check(disclosure.state == .off && !hiddenPreview.string.contains(".hqdiag"), "returning to the group collapses it")
 hidden.close()
+do {
+    let failed = DiagnosticReviewController(environment: environment)
+    let button = descendants(failed.window!.contentView!).compactMap { $0 as? NSButton }.first { $0.title == UserFacingText.feedbackAction }!
+    var calls = 0
+    failed.onFeedback = { calls += 1 }
+    check(!button.isHiddenOrHasHiddenAncestor && button.isEnabled, "feedback before the first review result")
+    button.performClick(nil)
+    check(calls == 1 && !failed.hasRecords, "feedback needs no initial snapshot")
+    for reason in [DiagnosticLogExport.Failure.noLogs, .unavailable] {
+        failed.installLoadResult(.failure(reason))
+        check(!button.isHidden && button.isEnabled, "feedback survives an empty or unreadable store")
+        button.performClick(nil)
+    }
+    failed.install(snapshot)
+    check(!button.isHidden && button.isEnabled, "feedback is available while preparing a ZIP")
+    button.performClick(nil)
+    failed.close()
+    button.performClick(nil)
+    check(calls == 4, "closing ignores a stale feedback action")
+}
 let cancelled = DiagnosticReviewController(environment: environment)
 let cancelledTable = descendants(cancelled.window!.contentView!).compactMap { $0 as? NSTableView }.first { $0.numberOfColumns == 1 }!
 var closes = 0

@@ -11,7 +11,7 @@ swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache So
 cp scripts/summarize-input-incident.py scripts/shared_diagnostic.py "$stage/"
 hanq_test_run "$stage/integration-tests"
 if [[ "${1:-}" == --ui ]]; then
-    swiftc Tests/Support/LegacyDiagnosticFixture.swift -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Sources/HanQ/DiagnosticReviewController.swift Tests/DiagnosticReviewUI/main.swift -o "$stage/ui-tests"
+    swiftc Tests/Support/LegacyDiagnosticFixture.swift -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Sources/HanQ/UserFacingText.swift Sources/HanQ/DiagnosticReviewController.swift Tests/DiagnosticReviewUI/main.swift -o "$stage/ui-tests"
     cp Resources/HanQ-Logo.png "$stage/HanQ-Logo.png"
     hanq_test_run "$stage/ui-tests" "$stage/review.png"
     mkdir -p .build/hanq/diagnostic-review
