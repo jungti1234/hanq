@@ -163,7 +163,20 @@ do {
         failureLock.unlock()
     }
     var now = 100.0
-    let recorder = InputIncidentTrace(destination: folder, clock: { now }, sharedWriter: { fd, data, size in
+    // Replaying a numbered frame must not overwrite a wait observation.
+    // Use a deterministic 60 ms wait at request six and continue after it.
+    var ticks: UInt64 = 0
+    var injectWait = false
+    func observedTime() -> UInt64 {
+        let sample = ticks
+        if injectWait {
+            ticks += 60_000_000
+            injectWait = false
+        }
+        return sample
+    }
+    let recorder = InputIncidentTrace(destination: folder, clock: { now }, observationClock: observedTime,
+                                      sharedWriter: { fd, data, size in
         failureLock.lock()
         let blocked = deny
         failureLock.unlock()
@@ -174,9 +187,13 @@ do {
     for i in 1...1384 { recorder.replayFrameForTest(frame(i, i * 9800 / 1384)) }
     now = 110
     blockWrites(true)
-    for _ in 1...25 { recorder.captureForTest(.axDelay); recorder.flush() }
+    for request in 1...25 {
+        injectWait = request == 6
+        recorder.captureForTest(.axDelay)
+        recorder.flush()
+    }
     check(recorder.sharedStatsForTest()?.submitted == 25, "each automatic pre reached storage")
-    for i in 1...211 { recorder.replayFrameForTest(frame(1384 + i, 10000 + i * 2900 / 211)) }
+    for i in 1...211 { recorder.replayFrameForTest(frame(1385 + i, 10000 + i * 2900 / 211)) }
     now = 113
     recorder.finishCaptureWindowsForTest()
     recorder.flush()
@@ -196,7 +213,14 @@ do {
     for name in names(shared) {
         let item = try DiagnosticSharedStore.expand(name, in: shared)
         let phase = item.header.phase
-        let expected = phase == 0 ? Array(1...1384) : Array(1385...1595)
+        let beforeWait = item.header.incident < 6
+        let boundary = beforeWait ? 1384 : 1385
+        let expected = phase == 0 ? Array(1...boundary) : Array((boundary + 1)...1596)
+        if (phase == 1) == beforeWait {
+            let waits = item.frames.filter { $0.kind == .observationWait }
+            check(waits.map(\.sequence) == [1385] && waits.first?.observationTiming?.queueMicros == 60_000,
+                  "the same wait survives in the correct phase of each window")
+        }
         check(item.frames.map(\.sequence) == expected, "restored exact observation order")
         guard case .object(let root) = item.metadata,
               case .object(let context)? = root["capturePreservation"],
