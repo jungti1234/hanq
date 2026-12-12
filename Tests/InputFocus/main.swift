@@ -60,6 +60,12 @@ check(roleRows?.count == 2 && roleRows?[0] as? String == "AXTextField" && roleRo
       "valid role and subrole values preserve order and identity")
 check(InputFocusAccess.attributeRows([] as CFArray)?.isEmpty == true, "empty batches remain subject to caller length checks")
 
+let malformed = InputFocusAccess.resolveAttributes(names, batch: {
+    InputFocusAccess.attributeRows("AXTextArea" as CFString)
+}, single: { name in singles.append(name); return name as CFString })
+check(singles == names && malformed.count == 3 && malformed[2] as? String == "value",
+      "a malformed focus batch follows the same fallback as an unavailable batch")
+singles.removeAll()
 let batch=InputFocusAccess.resolveAttributes(names,batch:{["AXTextArea" as NSString,unsupported,"synthetic" as NSString]},single:{singles.append($0);return nil})
 check(batch[0] as? String == "AXTextArea" && batch[1]==nil && batch[2] as? String == "synthetic" && singles.isEmpty,"one batch preserves unsupported attributes without individual retries")
 let fallback=InputFocusAccess.resolveAttributes(names,batch:{nil},single:{singles.append($0);return $0 as CFString})

@@ -148,7 +148,7 @@ final class InputFocusAccess {
         resolveAttributes(names,batch:{
             var values:CFArray?
             guard AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values) == .success else{return nil}
-            return values as? [AnyObject]
+            return Self.attributeRows(values)
         },single:{ name in
             var value:CFTypeRef?
             guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else{return nil}

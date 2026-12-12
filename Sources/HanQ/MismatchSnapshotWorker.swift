@@ -71,7 +71,7 @@ final class MismatchSnapshotWorker {
             error=AXUIElementCopyMultipleAttributeValues(element,baseNames as CFArray,[],&values)
         }
         attributesMs=(ProcessInfo.processInfo.systemUptime-start)*1000
-        guard error == .success,let list=values as? [AnyObject],list.count>=4 else{return result(nil,"attribute_batch_unreadable")}
+        guard error == .success,let list=InputFocusAccess.attributeRows(values),list.count>=4 else{return result(nil,"attribute_batch_unreadable")}
         guard let role=list[0] as? String,["AXTextArea","AXTextField"].contains(role) else{return result(nil,"not_supported_text_field")}
         guard list[1] as? String != "AXSecureTextField" else{applications=nil;return result(nil,"secure_text_field")}
         if incidentRead != nil { applications = .observed(target: pid, owner: focusAccess.lastOwner, role: role, subrole: list[1]) }

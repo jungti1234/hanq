@@ -383,7 +383,7 @@ final class MismatchRecoveryEngine:NSObject {
         let duration=(ProcessInfo.processInfo.systemUptime-began)*1000
         if traceLatency{log("attributes_query_finished",["snapshotID":id,"durationMs":duration,"result":result.rawValue])}
         if duration>5{log("snapshot_batch_latency",["ms":duration,"result":result.rawValue])}
-        guard result == .success,let list=values as? [AnyObject],list.count==(includeContent ? 4:2) else{unavailableReason="attribute_batch_unreadable";return nil}
+        guard result == .success,let list=InputFocusAccess.attributeRows(values),list.count==(includeContent ? 4:2) else{unavailableReason="attribute_batch_unreadable";return nil}
         guard let role=list[0] as? String else{unavailableReason="role_unreadable";return nil}
         guard Self.supportsSnapshotRole(role,includeContent:includeContent,allowComboBox:allowComboBox) else{unavailableReason="not_supported_text_field";return nil}
         guard list[1] as? String != "AXSecureTextField" else{unavailableReason="secure_text_field";return nil}
