@@ -139,12 +139,14 @@ final class DiagnosticCaptureMemory {
     struct Status {let automatic:Int,manual:Int,peakAutomatic:Int,peakManual:Int}
     private let lock=NSLock()
     private var automatic=0,manual=0,peakAutomatic=0,peakManual=0
-    static let laneBudget = 8 * 1024 * 1024
+    static let automaticBudget = 16 * 1024 * 1024
+    static let manualBudget = 8 * 1024 * 1024
+    static func budget(manual: Bool) -> Int { manual ? manualBudget : automaticBudget }
     static let minimumMetadata = 64 * 1024
-    let limit = DiagnosticCaptureMemory.laneBudget
     func reserve(_ bytes:Int,manual isManual:Bool)->Bool {
         lock.lock();defer{lock.unlock()}
-        guard bytes>=0,bytes<=limit-(isManual ? manual:automatic) else{return false}
+        let remaining = Self.budget(manual: isManual) - (isManual ? manual : automatic)
+        guard bytes >= 0, bytes <= remaining else { return false }
         if isManual{manual+=bytes;peakManual=max(peakManual,manual)}else{automatic+=bytes;peakAutomatic=max(peakAutomatic,automatic)}
         return true
     }
@@ -235,7 +237,7 @@ final class DiagnosticSharedStore {
         if counters.lastFailure==nil,pending==nil,waiting.isEmpty{return true}
         let manual=waiting.filter{$0.trigger==1}
         let bytes=manual.reduce(0){$0+$1.frames.reduce(0){$0+$1.accountedBytes}+32768}
-        return manual.count+awaitingPosts+2<=4 && bytes+awaitingPostBytes+frameBytes+2*32768<=8*1024*1024
+        return manual.count+awaitingPosts+2<=4 && bytes+awaitingPostBytes+frameBytes+2*32768<=DiagnosticCaptureMemory.manualBudget
     }
     init(directory:URL,preserve:Bool=false,clock:@escaping ()->Double={Date().timeIntervalSince1970},
          retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}){
@@ -379,11 +381,11 @@ final class DiagnosticSharedStore {
         if manual {
             phaseLimit = 4
         } else if input.lease?.coversAutomaticPhase(frameBytes: frameBytes) == true {
-            phaseLimit = DiagnosticCaptureMemory.laneBudget / DiagnosticCaptureMemory.minimumMetadata
+            phaseLimit = DiagnosticCaptureMemory.automaticBudget / DiagnosticCaptureMemory.minimumMetadata
         } else {
             phaseLimit = 64
         }
-        guard kind.count < phaseLimit, sameKind + cost <= DiagnosticCaptureMemory.laneBudget else {
+        guard kind.count < phaseLimit, sameKind + cost <= DiagnosticCaptureMemory.budget(manual: manual) else {
             counters.rejected += 1
             disposition(input, 6)
             input.completion?(false)

@@ -200,7 +200,7 @@ check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[5]==1,"deferred wi
 do {
     let memory = DiagnosticCaptureMemory()
     let reservation = post.metadataMemoryCharge
-    let held = memory.lease(memory.limit, manual: false)!
+    let held = memory.lease(DiagnosticCaptureMemory.automaticBudget, manual: false)!
     let unchanged = post.fittingPostMetadata(reserved: reservation, lease: held)
     check(unchanged.capturePreservation?.postMetadataLimited == nil, "reserved envelope is sufficient")
     var expanded = post

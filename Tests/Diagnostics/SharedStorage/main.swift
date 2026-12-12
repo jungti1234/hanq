@@ -234,10 +234,10 @@ do {
 }
 // The old 64-phase queue discarded the post of incident 33 after
 // admission. Cover both sides of that boundary and the full byte budget.
-for count in [32, 33, 64] {
+for count in [32, 33, 64, 80, 128] {
     let folder = directory("automatic-queue-\(count)")
     let gate = NSLock()
-    var denied = count == 64
+    var denied = count == 128
     var time = 110.0
     let trace = InputIncidentTrace(destination: folder, clock: { time }, observationClock: { 0 },
                                    sharedWriter: { fd, data, size in
@@ -251,13 +251,13 @@ for count in [32, 33, 64] {
     gate.lock()
     denied = true
     gate.unlock()
-    // No packets in the last case: 128 metadata reservations fill 8 MiB.
-    if count < 64 { trace.replayFrameForTest(frame(1, 0)) }
+    // No packets in the last case: 256 metadata reservations fill 16 MiB.
+    if count < 128 { trace.replayFrameForTest(frame(1, 0)) }
     for _ in 0..<count {
         trace.captureForTest(.axDelay)
         trace.flush()
     }
-    if count < 64 { trace.replayFrameForTest(frame(2, 1000)) }
+    if count < 128 { trace.replayFrameForTest(frame(2, 1000)) }
     time += 3
     trace.finishCaptureWindowsForTest()
     trace.flush()
@@ -265,8 +265,11 @@ for count in [32, 33, 64] {
     check(held.submitted == count * 2 && held.saved == 0 && held.rejected == 0,
           "each reserved automatic phase survives the outage")
     let memory = trace.captureMemoryForTest()
-    check(memory.automatic <= 8 * 1024 * 1024 && memory.manual == 0 &&
-          (count < 64 || memory.automatic == 8 * 1024 * 1024), "automatic queue stays inside its budget")
+    check(memory.automatic <= 16 * 1024 * 1024 && memory.manual == 0 &&
+          (count < 128 || memory.automatic == 16 * 1024 * 1024), "automatic queue stays inside its budget")
+    if count >= 64 {
+        check(memory.automatic > 8 * 1024 * 1024, "reserved phases cross the old automatic limit")
+    }
     gate.lock()
     denied = false
     gate.unlock()
@@ -279,7 +282,7 @@ for count in [32, 33, 64] {
     for file in names(shared) {
         let item = try DiagnosticSharedStore.expand(file, in: shared)
         let header = item.header
-        let expected = count < 64 ? [header.phase + 1] : []
+        let expected = count < 128 ? [header.phase + 1] : []
         check(item.frames.map(\.sequence) == expected, "preserve packets for each queued phase")
         check(phases[header.incident, default: []].insert(header.phase).inserted, "no duplicate retries")
     }
@@ -326,9 +329,12 @@ let preserveTrace=InputIncidentTrace(destination:nil,retention:.investigation)
 check(preserveTrace.preservesDiagnostics,"investigation bootstrap retains critical journal policy");preserveTrace.stopAndFlush()
 // Ordinary and manual pending memory are independent and follow retry queues.
 let memory=DiagnosticCaptureMemory()
-var a=memory.lease(8*1024*1024,manual:false),m=memory.lease(8*1024*1024,manual:true)
-check(a != nil && m != nil && memory.lease(1,manual:false)==nil,"separate pending memory reservations")
+var a=memory.lease(16*1024*1024,manual:false),m=memory.lease(8*1024*1024,manual:true)
+check(a != nil && m != nil && memory.lease(1,manual:false)==nil && memory.lease(1,manual:true)==nil,
+      "automatic 16 MiB and manual 8 MiB limits are independent")
+check(a?.grow(1) == false && m?.grow(1) == false, "a held phase cannot grow past either limit")
 a=nil;check(memory.status.automatic==0 && memory.status.manual==8*1024*1024,"one lane cannot consume or release the other")
+check(memory.lease(1,manual:true)==nil, "unused automatic bytes cannot increase manual capacity")
 m=nil;check(memory.status.manual==0,"lease releases accounted memory")
 // Stress the encoded row length before adding optional application metadata.
 do {

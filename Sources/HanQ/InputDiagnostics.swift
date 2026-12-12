@@ -2445,7 +2445,7 @@ final class InputIncidentTrace {
             let currentFailure=issues.first?.failure
             let readiness=issues.isEmpty ? baseReady:.unavailable
             let missing=(storage.map{$0.status.unavailable+$0.status.encodingFailures+$0.status.limited+$0.status.statusWriteFailures} ?? 0)+(sharedStore.map{$0.stats.failures+$0.stats.rejected+$0.stats.incompleteFiles} ?? 0)
-            let memorySpace=sharedStore==nil || frameBytes+2*metadata<=captureMemory.limit-captureMemory.status.manual
+            let memorySpace = sharedStore == nil || frameBytes + 2 * metadata <= DiagnosticCaptureMemory.manualBudget - captureMemory.status.manual
             let writerSpace=sharedStore?.canAcceptManualCapture(frameBytes:frameBytes,awaitingPosts:postCount,awaitingPostBytes:postBytes) ?? (writer != nil || storage?.readiness.ready==true)
             let available=enabled && OSAtomicAdd32Barrier(0,&preparingQuit)==0 && gate.generation==generation && windowSpace && memorySpace && writerSpace
             // Reuse the existing retry tick to recheck capacity while disabled.
