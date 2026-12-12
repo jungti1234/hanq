@@ -468,24 +468,23 @@ final class JamoRepair {
             return
         }
         let expectedRevision=revision
+        guard let payload = TemporaryPasteboard(string: replacement) else {
+            _ = setSelection(element, originalSelection)
+            busy = false; endTextEdit(editToken, element, nil, nil); return
+        }
         let clipboard = NSPasteboard.general
+        let originalGeneration = clipboard.changeCount
         let saved = (clipboard.pasteboardItems ?? []).map { item in
             item.types.compactMap { type in item.data(forType: type).map { (type, $0) } }
         }
-        func restoreClipboard(){
-            clipboard.clearContents()
-            let items=saved.map{entries -> NSPasteboardItem in
-                let item=NSPasteboardItem();for (type,data) in entries{item.setData(data,forType:type)};return item
-            }
-            if !items.isEmpty{clipboard.writeObjects(items)}
+        func restoreClipboard(ifCurrent ownedGeneration: Int) {
+            TemporaryPasteboard.restore(saved, to: clipboard, ifCurrent: ownedGeneration)
         }
-        clipboard.clearContents()
-        let clearedChange=clipboard.changeCount
-        guard clipboard.setString(replacement, forType: .string) else {
-            if clipboard.changeCount==clearedChange{restoreClipboard()}
-            _ = setSelection(element, originalSelection); busy = false;endTextEdit(editToken,element,nil,nil);return
+        guard clipboard.changeCount == originalGeneration,
+              let ownedChange = payload.publish(to: clipboard, restore: restoreClipboard) else {
+            _ = setSelection(element, originalSelection)
+            busy = false; endTextEdit(editToken, element, nil, nil); return
         }
-        let ownedChange = clipboard.changeCount
         busy = true
         postKey(pasteKey, flags: .maskCommand, pid: pid)
         let expected = (text as NSString).replacingCharacters(in: range, with: replacement)
@@ -502,7 +501,7 @@ final class JamoRepair {
                 let contextUnchanged=self.revision==expectedRevision && AXIsProcessTrusted()
                     && !IsSecureEventInputEnabled() && NSWorkspace.shared.frontmostApplication?.processIdentifier==pid
                 if contextUnchanged,(unchanged || (matched && !validCaret)),attempt<30 {finish(attempt+1);return}
-                if clipboard.changeCount == ownedChange {restoreClipboard()}
+                restoreClipboard(ifCurrent: ownedChange)
                 if unchanged, self.selection(element) == range,
                    NSWorkspace.shared.frontmostApplication?.processIdentifier == pid {
                     _ = self.setSelection(element, originalSelection)
