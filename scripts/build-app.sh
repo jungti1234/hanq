@@ -99,6 +99,7 @@ bash scripts/test-diagnostics.sh
 bash scripts/test-shared-diagnostics.sh
 bash scripts/test-diagnostic-applications.sh
 bash scripts/test-diagnostic-review.sh
+bash scripts/test-diagnostic-status.sh
 bash scripts/test-lifecycle.sh
 bash scripts/test-status-item.sh
 bash scripts/test-watchdog.sh

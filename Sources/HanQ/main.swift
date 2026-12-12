@@ -3,6 +3,136 @@ import ApplicationServices
 import Carbon
 import ServiceManagement
 
+final class DiagnosticStorageNoticeView:NSView {
+    let titleLabel=NSTextField(labelWithString:"")
+    let detailLabel=NSTextField(labelWithString:"")
+    private var notice:DiagnosticStorageNotice?
+    override init(frame:NSRect){
+        super.init(frame:frame)
+        for label in [titleLabel,detailLabel] {
+            label.font=NSFont.menuFont(ofSize:13);label.textColor = .secondaryLabelColor
+            label.isSelectable=false;label.lineBreakMode = .byClipping
+            addSubview(label)
+        }
+        titleLabel.setAccessibilityIdentifier("diagnosticStorageCause")
+        detailLabel.setAccessibilityIdentifier("diagnosticStorageRetry")
+        setAccessibilityElement(false)
+    }
+    required init?(coder:NSCoder){fatalError("init(coder:) has not been implemented")}
+    override func hitTest(_ point:NSPoint)->NSView?{nil}
+    override var acceptsFirstResponder:Bool{false}
+    func update(_ value:DiagnosticStorageNotice){
+        guard notice != value else{return};notice=value
+        titleLabel.stringValue=value.title;detailLabel.stringValue=value.detail
+        titleLabel.sizeToFit();detailLabel.sizeToFit()
+        let width=max(280,max(titleLabel.frame.width,detailLabel.frame.width)+36)
+        frame.size=NSSize(width:ceil(width),height:48)
+        titleLabel.frame=NSRect(x:18,y:26,width:width-36,height:17)
+        detailLabel.frame=NSRect(x:18,y:7,width:width-36,height:17)
+    }
+}
+final class DiagnosticStorageProblemController:NSObject,NSWindowDelegate {
+    let window=NSPanel(contentRect:NSRect(x:0,y:0,width:480,height:300),styleMask:[.titled,.closable],backing:.buffered,defer:false)
+    private let logo=NSImageView()
+    private let titleLabel=NSTextField(labelWithString:UserFacingText.storageProblemTitle)
+    private let causeLabel=NSTextField(wrappingLabelWithString:"")
+    private let actionLabel=NSTextField(wrappingLabelWithString:"")
+    private let retryLabel=NSTextField(wrappingLabelWithString:"")
+    let detailsButton=NSButton(title:"기술 정보",target:nil,action:nil)
+    let feedbackButton=NSButton(title:UserFacingText.feedbackAction,target:nil,action:nil)
+    private let exportButton=NSButton(title:"진단 기록 내보내기…",target:nil,action:nil)
+    private let closeButton=NSButton(title:"닫기",target:nil,action:nil)
+    private let separator=NSBox()
+    private let scroll=NSScrollView()
+    private let textView=NSTextView()
+    var onReview:(()->Void)?
+    var onFeedback:(()->Void)?
+    private(set) var message=""
+    private(set) var summary:DiagnosticStorageProblemSummary?
+    private(set) var detailsExpanded=false
+    override init(){
+        super.init()
+        window.title=UserFacingText.storageProblemWindowTitle;window.isReleasedWhenClosed=false;window.hidesOnDeactivate=false;window.delegate=self
+        let root=NSView();window.contentView=root
+        logo.imageScaling = .scaleProportionallyUpOrDown
+        if let url=Bundle.main.url(forResource:"HanQ-Logo",withExtension:"png"){logo.image=NSImage(contentsOf:url)}
+        logo.setAccessibilityLabel("한Q 로고")
+        titleLabel.font = .systemFont(ofSize:19,weight:.semibold)
+        causeLabel.font = .systemFont(ofSize:12);causeLabel.textColor = .secondaryLabelColor
+        actionLabel.font = .systemFont(ofSize:13)
+        retryLabel.font = .systemFont(ofSize:13,weight:.medium)
+        for label in [causeLabel,actionLabel,retryLabel]{label.lineBreakMode = .byWordWrapping}
+        causeLabel.setAccessibilityIdentifier("diagnosticProblemCause")
+        actionLabel.setAccessibilityIdentifier("diagnosticProblemAction")
+        retryLabel.setAccessibilityIdentifier("diagnosticProblemRetry")
+        detailsButton.isBordered=false;detailsButton.font = .systemFont(ofSize:12)
+        detailsButton.imagePosition = .imageLeading;detailsButton.target=self;detailsButton.action=#selector(toggleDetails)
+        detailsButton.setAccessibilityIdentifier("diagnosticProblemDisclosure")
+        for button in [closeButton,exportButton,feedbackButton]{button.bezelStyle = .rounded;button.target=self;button.sizeToFit()}
+        feedbackButton.action=#selector(sendFeedback);feedbackButton.keyEquivalent="\r"
+        closeButton.action=#selector(dismiss);closeButton.keyEquivalent="\u{1b}"
+        exportButton.action=#selector(showReview);exportButton.setAccessibilityIdentifier("diagnosticProblemExport")
+        textView.isEditable=false;textView.isSelectable=true;textView.drawsBackground=false
+        textView.font = .systemFont(ofSize:11);textView.textColor = .secondaryLabelColor
+        textView.textContainerInset=NSSize(width:8,height:8)
+        textView.isVerticallyResizable=true;textView.isHorizontallyResizable=false
+        textView.autoresizingMask = [.width];textView.textContainer?.widthTracksTextView=true
+        textView.setAccessibilityIdentifier("diagnosticStorageProblemDetails")
+        scroll.documentView=textView;scroll.hasVerticalScroller=true;scroll.borderType = .bezelBorder
+        separator.boxType = .separator
+        for view in [logo,titleLabel,causeLabel,actionLabel,retryLabel,detailsButton,scroll,separator,closeButton,exportButton,feedbackButton]{root.addSubview(view)}
+        layoutContent()
+    }
+    var isVisible:Bool{window.isVisible}
+    private func height(_ text:String,font:NSFont,width:CGFloat)->CGFloat {
+        ceil((text as NSString).boundingRect(with:NSSize(width:width-4,height:2000),options:[.usesLineFragmentOrigin,.usesFontLeading],attributes:[.font:font]).height)+4
+    }
+    private func layoutContent(){
+        // The same 56x48 logo, 19pt heading, 28pt content inset and separated
+        // footer used by external-keyboard setup and menu-bar recovery help.
+        let width:CGFloat=480,body:CGFloat=424
+        let causeHeight=height(causeLabel.stringValue,font:causeLabel.font!,width:354)
+        let introHeight=max(48,24+8+causeHeight)
+        let actionHeight=height(actionLabel.stringValue,font:actionLabel.font!,width:body)
+        let retryHeight=height(retryLabel.stringValue,font:retryLabel.font!,width:body)
+        let detailsHeight=min(160,max(60,height(message,font:textView.font!,width:body-24)+16))
+        let extra:CGFloat=detailsExpanded ? detailsHeight+10:0
+        let total=28+introHeight+20+actionHeight+20+retryHeight+16+24+extra+22+1+14+32+16
+        let top=window.frame.maxY
+        window.setContentSize(NSSize(width:width,height:total))
+        if isVisible{window.setFrameOrigin(NSPoint(x:window.frame.minX,y:top-window.frame.height))}
+        var y=total-28
+        logo.frame=NSRect(x:28,y:y-(introHeight+48)/2,width:56,height:48)
+        titleLabel.frame=NSRect(x:98,y:y-24,width:354,height:24)
+        causeLabel.frame=NSRect(x:98,y:y-24-8-causeHeight,width:354,height:causeHeight)
+        y-=introHeight+20
+        actionLabel.frame=NSRect(x:28,y:y-actionHeight,width:body,height:actionHeight);y-=actionHeight+20
+        retryLabel.frame=NSRect(x:28,y:y-retryHeight,width:body,height:retryHeight);y-=retryHeight+16
+        detailsButton.frame=NSRect(x:28,y:y-24,width:100,height:24);y-=24
+        detailsButton.image=NSImage(systemSymbolName:detailsExpanded ? "chevron.down":"chevron.right",accessibilityDescription:nil)
+        detailsButton.setAccessibilityLabel(detailsExpanded ? "기술 정보 접기":"기술 정보 펼치기")
+        scroll.isHidden = !detailsExpanded
+        if detailsExpanded{y-=10+detailsHeight;scroll.frame=NSRect(x:28,y:y,width:body,height:detailsHeight);textView.frame.size.width=scroll.contentSize.width}
+        y-=22;separator.frame=NSRect(x:0,y:y,width:width,height:1);y-=1+14+32
+        closeButton.frame=NSRect(x:24,y:y,width:64,height:32)
+        feedbackButton.frame=NSRect(x:width-24-132,y:y,width:132,height:32)
+        exportButton.frame=NSRect(x:width-24-132-10-158,y:y,width:158,height:32)
+    }
+    func update(_ health:DiagnosticStorageHealth,show:Bool=false){
+        guard let value=health.problemSummary else{dismiss();return}
+        if show && !isVisible{detailsExpanded=false}
+        summary=value;causeLabel.stringValue=value.cause;actionLabel.stringValue=value.action;retryLabel.stringValue=value.retry
+        message=health.detailMessage;textView.string=message
+        layoutContent()
+        if show{if !isVisible{window.center()};window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+    }
+    @objc func toggleDetails(){detailsExpanded.toggle();layoutContent()}
+    @objc func dismiss(){window.orderOut(nil)}
+    func windowShouldClose(_ sender:NSWindow)->Bool{dismiss();return false}
+    @objc private func showReview(){dismiss();onReview?()}
+    @objc private func sendFeedback(){dismiss();onFeedback?()}
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let updater = AppUpdater()
     var updateRestricted = false
@@ -233,6 +363,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let hudItem = NSMenuItem(title: "입력 소스 변경 시 화면에 표시", action: #selector(toggleHUD), keyEquivalent: "")
     let loginItem = NSMenuItem(title: "로그인 시 자동 실행", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
     let inputDiagnosticsItem = NSMenuItem(title:"진단 기록 활성화",action:#selector(toggleInputDiagnostics),keyEquivalent:"")
+    let diagnosticStorageItem = NSMenuItem(title:"",action:nil,keyEquivalent:"")
+    let diagnosticStorageNoticeView=DiagnosticStorageNoticeView(frame:.zero)
+    let diagnosticStorageProblemItem=NSMenuItem(title:"저장 문제 확인…",action:#selector(showDiagnosticStorageProblem),keyEquivalent:"")
+    let diagnosticStorageSeparator = NSMenuItem.separator()
+    private var diagnosticStorageNotice:DiagnosticStorageNotice?
+    private var showStorageProblemRequested=false
+    private(set) var diagnosticStorageProblem:DiagnosticStorageProblemController?
+    var diagnosticStorageProblemPresenter:((DiagnosticStorageHealth)->Void)?
+    private var diagnosticManualCaptureAvailable=true
+    private var diagnosticAvailabilityGeneration:UInt64=0
+    var diagnosticStorageHealthLoader: (@escaping (DiagnosticStorageHealth)->Void)->Void = {
+        InputIncidentTrace.shared.storageHealth($0)
+    }
+    var diagnosticManualMarker: (@escaping (DiagnosticManualCapture.Status)->Void)->Void = {
+        InputIncidentTrace.shared.mark(completion:$0)
+    }
+    var diagnosticManualNoticePresenter:((DiagnosticManualCapture.Status)->Void)?
+    private var diagnosticManualAlert:NSAlert?
+    private var diagnosticManualAlertID:UUID?
     let inputIncidentItem = NSMenuItem(title:"방금 발생한 문제 기록",action:#selector(markInputIncident),keyEquivalent:"")
     let inputDiagnosticExportItem = NSMenuItem(title:"진단 기록 내보내기…",action:#selector(exportInputDiagnostics),keyEquivalent:"")
     private var changingInputDiagnostics=false
@@ -260,6 +409,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         InputDiagnostics.shared.start()
         InputIncidentTrace.shared.start()
+        InputIncidentTrace.shared.observeStorage { [weak self] in
+            DispatchQueue.main.async { self?.refreshDiagnosticLogAvailability() }
+        }
         KeyboardStateMirror.shared.diagnosticBoundary={type,event,consumed in
             InputIncidentTrace.shared.event(.boundary,type,event,consumed:consumed)
         }
@@ -311,21 +463,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         statusMenu.addItem(updater.checkItem)
         statusMenu.addItem(makeFeedbackItem())
         statusMenu.addItem(.separator())
-        let diagnostics=NSMenu(title:"진단 및 로그")
-        diagnostics.autoenablesItems=false
         let diagnosticsItem=NSMenuItem(title:"진단 및 로그",action:nil,keyEquivalent:"")
-        diagnosticsItem.submenu=diagnostics
-        inputDiagnosticsItem.target=self
-        inputDiagnosticsItem.toolTip="재실행·재부팅 후에도 설정을 유지합니다. 끄면 수집을 중단하고 기존 기록은 보존합니다."
-        inputIncidentItem.target=self
-        inputIncidentItem.attributedTitle=NSAttributedString(string:inputIncidentItem.title,attributes:[.font:NSFont.boldSystemFont(ofSize:NSFont.systemFontSize)])
-        inputIncidentItem.toolTip="최근 입력 처리 상태를 로컬에 저장합니다. 입력 본문·키 값·클립보드는 저장하지 않습니다."
-        inputDiagnosticExportItem.target=self
-        inputDiagnosticExportItem.toolTip="보관 중인 최근 기록을 선택하고 파일 미리보기를 확인한 뒤 ZIP 파일로 저장합니다."
-        diagnostics.addItem(inputDiagnosticsItem)
-        diagnostics.addItem(.separator())
-        diagnostics.addItem(inputIncidentItem)
-        diagnostics.addItem(inputDiagnosticExportItem)
+        diagnosticsItem.submenu=makeDiagnosticsMenu()
         statusMenu.addItem(diagnosticsItem)
         statusMenu.addItem(.separator())
         statusMenu.addItem(withTitle: "한Q 종료", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "")
@@ -823,8 +962,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshLaunchAtLogin()
         externalKeyboards.updateMenu()
     }
-    func menuWillOpen(_ menu: NSMenu) { statusIcon.setMenuOpen(true);refreshDiagnosticLogAvailability() }
-    func menuDidClose(_ menu: NSMenu) { statusIcon.setMenuOpen(false) }
+    func menuWillOpen(_ menu: NSMenu) { if menu.supermenu == nil{statusIcon.setMenuOpen(true)};refreshDiagnosticLogAvailability() }
+    func menuDidClose(_ menu: NSMenu) { if menu.supermenu == nil{statusIcon.setMenuOpen(false)} }
     private func refreshLaunchAtLogin() {
         switch SMAppService.mainApp.status {
         case .enabled:
@@ -859,29 +998,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         refreshLaunchAtLogin()
     }
+    func makeDiagnosticsMenu()->NSMenu {
+        let diagnostics=NSMenu(title:"진단 및 로그")
+        diagnostics.autoenablesItems=false
+        diagnostics.delegate=self
+        inputDiagnosticsItem.target=self
+        inputDiagnosticsItem.toolTip="재실행·재부팅 후에도 설정을 유지합니다. 끄면 수집을 중단하고 기존 기록은 보존합니다."
+        inputIncidentItem.target=self
+        inputIncidentItem.attributedTitle=NSAttributedString(string:inputIncidentItem.title,attributes:[.font:NSFont.boldSystemFont(ofSize:NSFont.systemFontSize)])
+        inputDiagnosticExportItem.target=self
+        inputDiagnosticExportItem.toolTip="보관 중인 최근 기록을 선택하고 파일 미리보기를 확인한 뒤 ZIP 파일로 저장합니다."
+        diagnostics.addItem(inputDiagnosticsItem)
+        diagnostics.addItem(.separator())
+        diagnosticStorageItem.view=diagnosticStorageNoticeView
+        diagnosticStorageItem.isEnabled=false;diagnosticStorageItem.isHidden=true
+        diagnostics.addItem(diagnosticStorageItem)
+        diagnosticStorageProblemItem.target=self;diagnosticStorageProblemItem.isHidden=true
+        diagnostics.addItem(diagnosticStorageProblemItem)
+        diagnosticStorageSeparator.isHidden=true
+        diagnostics.addItem(diagnosticStorageSeparator)
+        diagnostics.addItem(inputIncidentItem)
+        diagnostics.addItem(inputDiagnosticExportItem)
+        return diagnostics
+    }
     @objc func toggleInputDiagnostics(){
         guard !changingInputDiagnostics else{return}
         let active = !InputIncidentTrace.shared.enabled
         UserDefaults.standard.set(active,forKey:InputIncidentPreferences.key)
         changingInputDiagnostics=true
+        diagnosticAvailabilityGeneration &+= 1
+        diagnosticStorageNotice=nil
+        showStorageProblemRequested=false
+        diagnosticStorageProblem?.dismiss()
         InputIncidentTrace.shared.setCollectionEnabled(active){[weak self] in
             self?.changingInputDiagnostics=false;self?.refreshStatus()
+            self?.refreshDiagnosticLogAvailability()
             self?.continueInterruptionFeedback()
         }
         refreshStatus()
     }
-    private func refreshDiagnosticLogAvailability(){
-        guard let directory=InputIncidentTrace.shared.destinationDirectory else{return}
-        DispatchQueue.global(qos:.utility).async{[weak self] in
-            let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
-            let found = names.contains { name in
-                (name.hasPrefix("incident-") && name.hasSuffix(".json"))
-                    || name == DiagnosticSharedStore.directoryName
-                    || DiagnosticCriticalJournal.laneDirectories.contains(name)
-                    || DiagnosticCriticalJournal.filenames.contains(name)
+    func refreshDiagnosticLogAvailability(){
+        diagnosticAvailabilityGeneration &+= 1
+        let generation=diagnosticAvailabilityGeneration
+        guard !changingInputDiagnostics else{return}
+        diagnosticStorageHealthLoader{[weak self] health in
+            DispatchQueue.main.async{
+                guard let self,self.diagnosticAvailabilityGeneration==generation,
+                      !self.changingInputDiagnostics else{return}
+                self.diagnosticStorageNotice=health.notice
+                self.diagnosticManualCaptureAvailable=health.manualCaptureAvailable
+                if self.showStorageProblemRequested,let presenter=self.diagnosticStorageProblemPresenter {
+                    presenter(health)
+                }else if self.showStorageProblemRequested,self.diagnosticStorageProblem==nil {
+                    let controller=DiagnosticStorageProblemController()
+                    controller.onReview={ [weak self] in self?.exportInputDiagnostics() }
+                    controller.onFeedback={ [weak self] in self?.openFeedback() }
+                    self.diagnosticStorageProblem=controller
+                }
+                self.diagnosticStorageProblem?.update(health,show:self.showStorageProblemRequested)
+                self.showStorageProblemRequested=false
+                self.refreshStatus()
             }
-            DispatchQueue.main.async{self?.hasDiagnosticLogs=found;self?.refreshStatus()}
         }
+        guard let directory=InputIncidentTrace.shared.destinationDirectory else{
+            hasDiagnosticLogs=false;refreshStatus();return
+        }
+        DispatchQueue.global(qos:.utility).async{[weak self] in
+            let found=((try? FileManager.default.contentsOfDirectory(atPath:directory.path)) ?? []).contains{($0.hasPrefix("incident-") && $0.hasSuffix(".json")) || DiagnosticCriticalJournal.filenames.contains($0) || DiagnosticCriticalJournal.laneDirectories.contains($0) || $0==DiagnosticSharedStore.directoryName}
+            DispatchQueue.main.async{
+                guard let self,self.diagnosticAvailabilityGeneration==generation,
+                      !self.changingInputDiagnostics else{return}
+                self.hasDiagnosticLogs=found;self.refreshStatus()
+            }
+        }
+    }
+    @objc func showDiagnosticStorageProblem(){
+        showStorageProblemRequested=true
+        refreshDiagnosticLogAvailability()
     }
     @objc func exportInputDiagnostics(){
         if let diagnosticReview {
@@ -968,13 +1161,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             diagnosticsEnabled:InputIncidentTrace.shared.enabled,inputMonitoringEnabled:enabled,
             cachedAccessibilityPermission:permissionGranted,updateRestricted:updateRestricted)
     }
-    @objc func markInputIncident(){InputIncidentTrace.shared.mark();refreshDiagnosticLogAvailability()}
+    @objc func markInputIncident(){
+        let request=UUID()
+        diagnosticManualMarker{[weak self] status in
+            guard let self else{return}
+            self.refreshDiagnosticLogAvailability()
+            if let presenter=self.diagnosticManualNoticePresenter{presenter(status);return}
+            if status == .saved {
+                if self.diagnosticManualAlertID==request{self.dismissDiagnosticManualNotice()}
+                return
+            }
+            if self.diagnosticManualAlert==nil {
+                let alert=NSAlert();alert.messageText=UserFacingText.manualStorageTitle
+                let close=alert.addButton(withTitle:"닫기");close.target=self;close.action=#selector(self.dismissDiagnosticManualNotice)
+                alert.window.isReleasedWhenClosed=false
+                self.diagnosticManualAlert=alert
+            }
+            self.diagnosticManualAlertID=request
+            self.diagnosticManualAlert?.informativeText=status.message
+            self.diagnosticManualAlert?.layout()
+            self.diagnosticManualAlert?.window.center()
+            self.diagnosticManualAlert?.window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps:true)
+        }
+        refreshDiagnosticLogAvailability()
+    }
+    @objc private func dismissDiagnosticManualNotice(){diagnosticManualAlert?.window.orderOut(nil);diagnosticManualAlertID=nil}
     @objc func copyMismatchInput(){mismatchRecovery.copyRetained();refreshStatus()}
     func refreshStatus() {
         inputDiagnosticsItem.state=changingInputDiagnostics ? .mixed:(InputIncidentTrace.shared.enabled ? .on:.off)
         inputDiagnosticsItem.isEnabled = !changingInputDiagnostics
-        inputIncidentItem.isEnabled=InputIncidentTrace.shared.enabled
+        inputIncidentItem.isEnabled=InputIncidentTrace.shared.enabled && !changingInputDiagnostics && diagnosticManualCaptureAvailable
+        inputIncidentItem.toolTip=diagnosticManualCaptureAvailable ? "최근 입력 처리 상태를 로컬에 저장합니다. 입력 본문·키 값·클립보드는 저장하지 않습니다.":"현재 새 문제 기록을 받아둘 수 없습니다."
         inputDiagnosticExportItem.isEnabled=hasDiagnosticLogs && !changingInputDiagnostics
+        diagnosticStorageItem.isHidden=diagnosticStorageNotice==nil
+        diagnosticStorageItem.title=diagnosticStorageNotice?.message ?? ""
+        if let notice=diagnosticStorageNotice{diagnosticStorageNoticeView.update(notice)}
+        diagnosticStorageProblemItem.isHidden=diagnosticStorageNotice?.needsDetails != true
+        diagnosticStorageProblemItem.isEnabled=diagnosticStorageNotice != nil
+        diagnosticStorageSeparator.isHidden=diagnosticStorageNotice==nil
+        inputDiagnosticExportItem.toolTip=diagnosticStorageNotice?.message
         retainedMismatchItem.isHidden=mismatchRecovery.engine.retained.isEmpty
         retainedMismatchItem.isEnabled = !mismatchRecovery.busy
 

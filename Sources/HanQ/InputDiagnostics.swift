@@ -1312,6 +1312,8 @@ final class InputIncidentTrace {
     private let secureInput: () -> Bool
     private var preparingQuit:Int32=0
     private var quitGeneration:Int32=0
+    private var manualCapacityLimited = false
+    private var lastJournalIssues: [DiagnosticStorageIssue] = []
     private var storageObserver:(()->Void)?
     private let configured:Bool
     let destinationDirectory:URL?
@@ -1330,6 +1332,7 @@ final class InputIncidentTrace {
     // All window mutation is on decisionQueue under the metadata lock. Writer
     // closures receive value snapshots; a window slot is held through both writes.
     private final class CaptureWindow {
+        var manualResult: DiagnosticManualCapture?
         var before:Capture;var after:Capture?
         var requests:[CaptureRequest];let deferred:Bool;let generation:Int32
         var post:[DiagnosticPackedFrame]=[];var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
@@ -1426,12 +1429,22 @@ final class InputIncidentTrace {
             let retry = DispatchSource.makeTimerSource(queue:queue)
             retry.schedule(deadline:.now()+1,repeating:1)
             retry.setEventHandler { [weak self] in
-                guard let self, self.enabled || (self.sharedStore?.stats.pendingBytes ?? 0)>0 else{return}
+                guard let self else { return }
+                let issues = self.destinationDirectory.map { OperationalDiagnostics.shared.storageIssues(for: $0) } ?? []
+                let journalChanged = self.lastJournalIssues != issues
+                self.lastJournalIssues = issues
+                guard self.enabled || (self.sharedStore?.stats.pendingBytes ?? 0) > 0 || journalChanged else { return }
+                let previous = self.sharedStore?.stats.lastFailure
+                let wasReady = self.storage?.readiness.ready
                 _ = self.sharedStore?.drain()
                 let generation = self.gate.generation
                 if generation > 0, self.preparingStorage,
                    ProcessInfo.processInfo.systemUptime >= self.nextStorageCheck {
                     _ = self.prepareStorage(generation: generation)
+                }
+                if journalChanged || previous != self.sharedStore?.stats.lastFailure ||
+                    wasReady != self.storage?.readiness.ready || (self.enabled && self.manualCapacityLimited) {
+                    self.storageObserver?()
                 }
             }
             storageRetryTimer=retry
@@ -1443,15 +1456,16 @@ final class InputIncidentTrace {
         guard gate.generation == generation, let storage else { return 0 }
         let sharedReady = sharedStore?.prepare() ?? true
         var ready = false
-        if sharedReady {
-            if let token = DiagnosticReadinessReceipt.requestToken {
-                let receipt = DiagnosticReadinessReceipt.make(token: token, runID: runID)
-                if let data = try? JSONEncoder().encode(receipt) {
-                    ready = storage.verifyReadiness(receipt: data, name: DiagnosticReadinessReceipt.name(token)).ready
-                }
-            } else {
-                ready = storage.verifyReadiness().ready
+        if sharedReady, let token = DiagnosticReadinessReceipt.requestToken {
+            let receipt = DiagnosticReadinessReceipt.make(token: token, runID: runID)
+            if let data = try? JSONEncoder().encode(receipt) {
+                ready = storage.verifyReadiness(receipt: data, name: DiagnosticReadinessReceipt.name(token)).ready
             }
+        } else {
+            // Check the independent preparation path during a shared-store outage.
+            // Publish a requested readiness receipt only after both paths are usable.
+            let verified = storage.readiness.ready || storage.verifyReadiness().ready
+            ready = sharedReady && verified
         }
         guard gate.generation == generation else {
             storage.withdrawReadiness()
@@ -1479,6 +1493,7 @@ final class InputIncidentTrace {
                 guard gate.generation==paused else{DispatchQueue.main.async{completion?()};return}
                 lock.lock()
                 for window in windows.values {
+                    window.manualResult?.finish(.incomplete)
                     for request in window.requests{captureDiscarded[request.trigger,default:0]+=1}
                 }
                 windows.removeAll();drainScheduled=false
@@ -1635,12 +1650,12 @@ final class InputIncidentTrace {
             if op==1{skippedEvents[lane,default:0]+=count}else{skippedAuxiliary[lane,default:0]+=count}
         }
     }
-    private func requestCapture(_ reason:Trigger,lane:Lane = .main,detail:Int=0,event:CGEvent?=nil,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil){
-        guard enabled else{return}
-        requestCapture(reason,lane:lane,detail:detail,reference:event.map{EventReference($0,$0.type)},time:clock(),episode:episode,duration:duration,readSpan:readSpan)
+    private func requestCapture(_ reason:Trigger,lane:Lane = .main,detail:Int=0,event:CGEvent?=nil,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil,manual:DiagnosticManualCapture?=nil){
+        guard enabled else{manual?.finish(.unavailable);return}
+        requestCapture(reason,lane:lane,detail:detail,reference:event.map{EventReference($0,$0.type)},time:clock(),episode:episode,duration:duration,readSpan:readSpan,manual:manual)
     }
-    private func requestCapture(_ reason:Trigger,lane:Lane,detail:Int,reference:EventReference?,time:Double,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil){
-        let generation=gate.generation;guard generation>0,OSAtomicAdd32Barrier(0,&preparingQuit)==0 else{return}
+    private func requestCapture(_ reason:Trigger,lane:Lane,detail:Int,reference:EventReference?,time:Double,episode:Int?=nil,duration:Double?=nil,readSpan:ReadSpan?=nil,manual:DiagnosticManualCapture?=nil){
+        let generation=gate.generation;guard generation>0,OSAtomicAdd32Barrier(0,&preparingQuit)==0 else{manual?.finish(.unavailable);return}
         let requestID=UUID().uuidString
         var requestContext=DiagnosticCriticalJournal.Context(trace:runID,incident:0,sequence:0,lane:lane.rawValue,kind:reason.rawValue,category:detail,count:0,episode:episode ?? 0)
         requestContext.observedMilliseconds=Int(max(0,(time-origin)*1000));requestContext.requestID=requestID
@@ -1649,15 +1664,15 @@ final class InputIncidentTrace {
         // Bounded admission only. The input caller never copies
         // a ring, encodes JSON, or performs file I/O.
         guard captureCredits[reason.rawValue-1].wait(timeout:.now()) == .success else{
-            captureOverflowSignals[reason.rawValue-1].signal();OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:requestContext,observation:true);return
+            captureOverflowSignals[reason.rawValue-1].signal();OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:requestContext,observation:true);manual?.finish(.incomplete);return
         }
         let enqueued=observationClock()
         decisionQueue.async{[self] in
             defer{captureCredits[reason.rawValue-1].signal()}
-            guard gate.generation==generation else{return}
+            guard gate.generation==generation else{manual?.finish(.incomplete);return}
             collectDecisionOverflow();collectCaptureOverflow();let counters=collectObservationCounters()
             withObservation(.capture,.main,reason.rawValue%8,observedAt:time,enqueuedAt:enqueued){timing in
-                guard gate.generation==generation else{return}
+                guard gate.generation==generation else{manual?.finish(.incomplete);return}
                 mergeObservationCounters(counters)
                 let (identifier,origin)=reference.map{eventIdentity($0)} ?? (0,0)
                 var request=CaptureRequest(trigger:reason.rawValue,milliseconds:Int(max(0,time-self.origin)*1000),afterSequence:sequence,lane:lane.rawValue,detail:detail,event:identifier,inputOrigin:origin)
@@ -1682,7 +1697,7 @@ final class InputIncidentTrace {
                 let pending=windows.values.filter{($0.before.trigger == .manual)==(reason == .manual)}.count
                 guard pending<(reason == .manual ? 4:(sharedStore==nil ? 16:128)) else{
                     captureWindowOverflow[reason.rawValue,default:0]+=1
-                    OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);return
+                    OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);manual?.finish(.incomplete);return
                 }
                 // An older frozen pre must reach the ordered store first. A newer
                 // immediate pre would retire that older automatic incident.
@@ -1698,14 +1713,15 @@ final class InputIncidentTrace {
                 let postLease=sharedStore==nil ? nil:captureMemory.lease(before.metadataMemoryCharge,manual:reason == .manual)
                 guard sharedStore==nil || (preLease != nil && postLease != nil) else {
                     captureWindowOverflow[reason.rawValue,default:0]+=1
-                    OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);return
+                    OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);manual?.finish(.incomplete);return
                 }
                 let window=CaptureWindow(before,request,deferred:deferred,generation:generation)
+                window.manualResult=manual
                 window.postLease=postLease
                 windows[captures]=window
                 if !deferred {
                     var value=before;value.capturePreservation=preservation(window);value.captureBacklog=backlogSnapshot()
-                    queue.async{[self] in if gate.generation==generation{write(value,lease:preLease)}}
+                    queue.async{[self] in if gate.generation==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
                     if sharedStore != nil{window.before.frames=DiagnosticFrameSelection([])}
                 }
                 scheduleClose(window)
@@ -1753,6 +1769,8 @@ final class InputIncidentTrace {
     private func submitWindow(_ window:CaptureWindow){
         guard !window.submitted,var after=window.after else{return}
         window.submitted=true;submittedWindows+=1
+        let manual=window.manualResult
+        if window.postOmitted>0{manual?.finish(.incomplete)}
         var before=window.before
         let value=preservation(window),backlog=backlogSnapshot()
         before.capturePreservation=value;before.captureBacklog=backlog
@@ -1761,13 +1779,15 @@ final class InputIncidentTrace {
             capturePostOverflow[before.trigger.rawValue,default:0]+=max(1,after.frames.count)
             var context=DiagnosticCriticalJournal.Context(trace:runID,incident:before.incident,sequence:sequence,lane:0,kind:before.trigger.rawValue,category:1,count:after.frames.count,episode:0);context.requestID=window.requests.first?.requestID
             OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:context,observation:true)
+            manual?.finish(.incomplete)
             windows.removeValue(forKey:before.incident);return
         }
         let writeBefore=window.deferred,generation=window.generation,incident=before.incident,postLease=window.postLease
         queue.async{[self] in
-            if writeBefore,gate.generation==generation{write(before)}
             let attemptedPost=gate.generation==generation
-            if attemptedPost{write(after,lease:postLease)}
+            if !attemptedPost{manual?.finish(.incomplete)}
+            if writeBefore, attemptedPost { write(before, manual: manual) }
+            if attemptedPost { write(after, lease: postLease, manual: manual) }
             decisionQueue.async{[self] in
                 lock.lock();defer{lock.unlock()}
                 guard let current=windows[incident],current.generation==generation else{return}
@@ -1778,9 +1798,18 @@ final class InputIncidentTrace {
             }
         }
     }
-    private func write(_ capture:Capture,lease:DiagnosticCaptureLease?=nil){
-        if let writer { writer(capture);return }
-        _ = sharedStore?.save(capture,lease:lease)
+    private func write(_ capture:Capture,lease:DiagnosticCaptureLease?=nil,manual:DiagnosticManualCapture?=nil){
+        if let writer{writer(capture);manual?.saved(phase:capture.phase);return}
+        if let sharedStore {
+            let phase=capture.phase
+            _ = sharedStore.save(capture,lease:lease,completion:manual.map{receipt in {saved in
+                if saved{receipt.saved(phase:phase)}else{receipt.finish(.incomplete)}
+            }})
+            if sharedStore.stats.lastFailure != nil{manual?.waiting(retry:sharedStore.canRetry)}
+            storageObserver?()
+            return
+        }
+        manual?.finish(.unavailable)
     }
     // No extra event tag, AX call, event copy, key post or source selection.
     func event(_ lane:Lane,_ type:CGEventType,_ event:CGEvent,consumed:Bool=false,duration:Double=0,started:CallbackStart?=nil){
@@ -2075,10 +2104,11 @@ final class InputIncidentTrace {
               (lane == .onset && (7...9).contains(reason.rawValue)) else{return}
         requestCapture(.recoveryStarted,lane:lane,detail:reason.rawValue)
     }
-    func mark(){
-        guard enabled else{return};let time=clock()
+    func mark(completion:((DiagnosticManualCapture.Status)->Void)?=nil){
+        let manual=completion.map{DiagnosticManualCapture(completion:$0)}
+        guard enabled else{manual?.finish(.unavailable);return};let time=clock()
         _ = submit(.marker,.main,observedAt:time){[self] timing in append(.main,.marker,observedAt:time,observationTiming:timing)}
-        requestCapture(.manual)
+        requestCapture(.manual,manual:manual)
     }
     // Freeze the export's event boundary on the decision queue. New incidents
     // do not extend this wait; already requested post-captures finish first.
@@ -2092,12 +2122,45 @@ final class InputIncidentTrace {
             }catch{completion(.failure(error))}
         }
     }
+    func storageHealth(_ completion:@escaping(DiagnosticStorageHealth)->Void){
+        decisionQueue.async{[self] in
+            let generation=gate.generation
+            lock.lock()
+            let manualWindows=windows.values.filter{$0.before.trigger == .manual}
+            let posts=manualWindows.filter{!$0.submitted}
+            let now=Int(max(0,(clock()-origin)*1000))
+            let metadata=snapshot(.manual,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:0,frames:[]).metadataMemoryCharge
+            let frameBytes=ring.selectionMemoryCharge(from:max(0,now-60000),through:now)
+            let windowSpace=manualWindows.count<4
+            let postCount=posts.count,postBytes=posts.reduce(0){$0+$1.post.reduce(0){$0+$1.accountedBytes}+32768}
+            lock.unlock()
+            queue.async{[self] in
+            let sharedPending=(sharedStore?.stats.pendingBytes ?? 0)>0
+            let issues=currentStorageIssues()
+            let baseReady = storage?.readiness ?? .unavailable
+            let currentFailure=issues.first?.failure
+            let readiness=issues.isEmpty ? baseReady:.unavailable
+            let missing=(storage.map{$0.status.unavailable+$0.status.encodingFailures+$0.status.limited+$0.status.statusWriteFailures} ?? 0)+(sharedStore.map{$0.stats.failures+$0.stats.rejected+$0.stats.incompleteFiles} ?? 0)
+            let memorySpace=sharedStore==nil || frameBytes+2*metadata<=captureMemory.limit-captureMemory.status.manual
+            let writerSpace=sharedStore?.canAcceptManualCapture(frameBytes:frameBytes,awaitingPosts:postCount,awaitingPostBytes:postBytes) ?? (writer != nil || storage?.readiness.ready==true)
+            let available=enabled && OSAtomicAdd32Barrier(0,&preparingQuit)==0 && gate.generation==generation && windowSpace && memorySpace && writerSpace
+            // Reuse the existing retry tick to recheck capacity while disabled.
+            // Healthy menus add no polling, disk probes or capture copies.
+            manualCapacityLimited=enabled && (!windowSpace || !memorySpace || (!writerSpace && sharedStore?.canRetry==true))
+            completion(DiagnosticStorageHealth(readiness:readiness,missingWrites:missing,
+                suppressedWrites:0,
+                collectionEnabled:enabled,pendingWrites:sharedPending || issues.contains{$0.component != .detail && $0.component != .readiness},
+                currentFailure:currentFailure,manualCaptureAvailable:available,issues:issues))
+        }}
+    }
     private func currentStorageIssues()->[DiagnosticStorageIssue]{
         var issues=destinationDirectory.map{OperationalDiagnostics.shared.storageIssues(for:$0)} ?? []
         let pending=(sharedStore?.stats.pendingBytes ?? 0)>0
         if let issue=sharedStore?.storageIssue(retryScheduled:enabled || pending){issues.insert(issue,at:0)}
-        let ready=sharedStore?.hasVerifiedWrite == true ? .ready:(storage?.readiness ?? DiagnosticStorageReadiness.unavailable)
-        if !ready.ready,ready.reason != "not_checked",let issue=storage?.readinessIssue(retryScheduled:storageRetryTimer != nil && enabled){issues.append(issue)}
+        if preparingStorage, enabled, let storage, !storage.readiness.ready,
+           storage.readiness != .notChecked {
+            issues.append(storage.readinessIssue(retryScheduled: storageRetryTimer != nil))
+        }
         return issues
     }
     func observeStorage(_ callback:@escaping()->Void){queue.async{[self] in storageObserver=callback}}
@@ -2176,6 +2239,7 @@ final class InputIncidentTrace {
     func sharedStatsForTest()->DiagnosticSharedStore.Stats?{queue.sync{sharedStore?.stats}}
     func historyBytesForTest()->Int{decisionQueue.sync{ring.accountedBytes}}
     func captureMemoryForTest()->DiagnosticCaptureMemory.Status{captureMemory.status}
+    func reserveManualMemoryForTest(_ bytes: Int) -> DiagnosticCaptureLease? { captureMemory.lease(bytes, manual: true) }
     func captureForTest(_ reason:Trigger){requestCapture(reason)}
     func flushCaptureWorkerForTest(){decisionQueue.sync{}}
     func finishCaptureWindowsForTest(){decisionQueue.sync{for window in windows.values where !window.closed{closeWindow(window)}}}
@@ -3087,3 +3151,27 @@ struct DiagnosticStorageHealth {
 
 // One bounded receipt per user request, independent of the window/writer queue.
 // Success requires both phases; a failed attempt is not permanent data loss.
+final class DiagnosticManualCapture {
+    enum Status:Equatable {
+        case saved,waiting,incomplete,unavailable
+        var message:String {
+            switch self {
+            case .saved:return "문제 기록을 저장했습니다."
+            case .waiting:return "저장 상태가 회복되면\n자동으로 다시 시도합니다."
+            case .incomplete:return "문제 기록의 일부 또는\n전부를 저장하지 못했습니다.\n이미 저장된 기록은 유지됩니다.\n‘진단 기록 내보내기’에서 보관된 내용을 확인할 수 있습니다."
+            case .unavailable:return "진단 기록이 비활성화되어 있거나\n저장소를 사용할 수 없습니다."
+            }
+        }
+    }
+    private let lock=NSLock(),completion:(Status)->Void
+    private var phases=Set<Int>(),last:Status?,terminal=false
+    init(completion:@escaping(Status)->Void){self.completion=completion}
+    func saved(phase:Int){
+        lock.lock();defer{lock.unlock()}
+        guard !terminal else{return};phases.insert(phase)
+        if phases.contains(0),phases.contains(1){terminal=true;emit(.saved)}
+    }
+    func waiting(retry:Bool){if retry{lock.lock();defer{lock.unlock()};if !terminal{emit(.waiting)}}else{finish(.incomplete)}}
+    func finish(_ status:Status){lock.lock();defer{lock.unlock()};guard !terminal else{return};terminal=true;emit(status)}
+    private func emit(_ status:Status){guard last != status else{return};last=status;DispatchQueue.main.async{[completion] in completion(status)}}
+}
