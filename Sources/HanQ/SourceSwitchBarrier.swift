@@ -43,6 +43,10 @@ final class SourceSwitchBarrier {
     var source:()->String = InputSourceAccess.currentID
     var ready:()->Bool = {true}
     var select:(String)->OSStatus = InputSourceAccess.select
+    var webActivation: ((String, AXUIElement) -> OSStatus?)?
+    var webActivationLimit: () -> Double? = { nil }
+    var cancelWebActivation: (String) -> Void = { _ in }
+    private var rightCommandRequest = false
     var selectionPending:()->Bool = {false}
     var cancelSelection:()->Void = {}
     private var switchSnapshot:Snapshot?
@@ -554,7 +558,13 @@ final class SourceSwitchBarrier {
         guard queued.count<256,let copy=event.copy() else{fail("buffer_limit");return false}
         queued.append(copy);trace("key_queued");schedule();return !releaseDelivered
     }
-    @discardableResult func request(_ id:String,at timestamp:CGEventTimestamp=0)->Bool {
+    func matchesWebActivationContext(_ field: AXUIElement) -> Bool {
+        guard rightCommandRequest, let original = switchSnapshot, let current = read() else { return false }
+        return CFEqual(original.field, field) && CFEqual(original.field, current.field) &&
+            original.selection == current.selection && original.text.utf16.elementsEqual(current.text.utf16)
+    }
+    @discardableResult func request(_ id:String,at timestamp:CGEventTimestamp=0,rightCommand:Bool=false)->Bool {
+        rightCommandRequest = rightCommand
         discardInvalidDeferredHistory()
         refreshIdleField()
         if let edit=manualEdit {
@@ -677,7 +687,13 @@ final class SourceSwitchBarrier {
                 guard matches(snap) else{waitForMatch(snap);return}
                 switchSnapshot=snap
             }
-            let result=select(target)
+            if rightCommandRequest, webActivationLimit() != nil, let original = switchSnapshot,
+               original.selection != snap.selection || !original.text.utf16.elementsEqual(snap.text.utf16) {
+                fail("pre_edit_context_changed");return
+            }
+            let activation = rightCommandRequest ? webActivation?(target, snap.field) : nil
+            let result = activation ?? select(target)
+            if activation != nil, let limit = webActivationLimit() { deadline = max(deadline, limit) }
             if selectionPending(){wait("waiting_for_source_commit");return}
             guard result==noErr,source()==target else{fail("switch_failed");return}
             let snap=switchSnapshot!;switchSnapshot=nil
@@ -726,7 +742,7 @@ final class SourceSwitchBarrier {
     func fail(_ reason:String){
         manualEdit=nil;manualEditSequence+=1
 
-        cancelSelection();switchSnapshot=nil;selectionCommitSnapshot=nil
+        cancelWebActivation(reason);cancelSelection();switchSnapshot=nil;selectionCommitSnapshot=nil
         repairInFlight.removeAll()
         onsetInFlight.removeAll();onsetPendingCount=0
         repairWaitStarted=nil;waitReason=nil

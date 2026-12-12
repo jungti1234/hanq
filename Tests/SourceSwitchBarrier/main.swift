@@ -801,3 +801,5 @@ do {
 }
 
 print("Source switch barrier:",checks,"checks passed")
+
+runSafariActivationTests()

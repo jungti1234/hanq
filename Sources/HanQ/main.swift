@@ -93,6 +93,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         controller.onBeginCapture = { [weak self] in self?.jamoRepair.inputDidChange() }
         return controller
     }()
+    lazy var safariActivation: SafariInputActivation = {
+        let activation = SafariInputActivation()
+        activation.focus = { [weak self] in self?.selectionSourceSwitch.focus() }
+        activation.contextUnchanged = { [weak self] field in self?.sourceSwitchBarrier.matchesWebActivationContext(field) == true }
+        activation.usedDirectSwitch = { reason in InputDiagnostics.shared.record("switch.safari.direct reason=" + reason) }
+        activation.failed = { stage, reason in InputDiagnostics.shared.record("switch.safari." + stage + " reason=" + reason) }
+        return activation
+    }()
     let inputSourceEvidence=MismatchSourceEvidence()
     let hud = HUDController()
     let inputSource = InputSourceObserver()
@@ -106,6 +114,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         barrier.sourceEvidence=self.inputSourceEvidence
         barrier.didConfirmSource = { [weak self] id,timestamp in
             guard let self else{return}
+            self.safariActivation.committed(id)
             self.inputSourceEvidence.didCommit(id,at:timestamp)
             InputIncidentTrace.shared.sourceEvidence(.committed,self.inputSourceEvidence.diagnostic(selected:id))
         }
@@ -131,7 +140,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return access.read(access.system)
         }
         barrier.select = { [weak self] target in self?.selectionSourceSwitch.select(target,asynchronous:true) ?? -50 }
-        barrier.selectionPending = { [weak self] in self?.selectionSourceSwitch.isPending ?? false }
+        barrier.webActivation = { [weak self] target, field in self?.safariActivation.select(target, field: field) }
+        barrier.webActivationLimit = { [weak self] in self?.safariActivation.pendingLimit }
+        barrier.cancelWebActivation = { [weak self] reason in self?.safariActivation.cancel(reason) }
+        barrier.selectionPending = { [weak self] in
+            guard let self else { return false }
+            return self.selectionSourceSwitch.isPending || self.safariActivation.pending
+        }
         barrier.cancelSelection = { [weak self] in self?.selectionSourceSwitch.cancelPending() }
         barrier.didSelect = { [weak self] timestamp in
             self?.mismatchRecovery.engine.noteUserSourceSwitch(at:timestamp)
@@ -339,6 +354,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputSource.onObservation = { [weak self] snapshot in
             guard let self,!self.mismatchRecovery.engine.recovering else{return}
             let id=snapshot?.id ?? "unknown"
+            self.safariActivation.observed(id)
             if self.inputSourceEvidence.observe(id) {
                 InputIncidentTrace.shared.sourceEvidence(.observed,self.inputSourceEvidence.diagnostic(selected:id))
             }
@@ -507,7 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshStatus()
     }
 
-    func switchInputSource(to target: String, at timestamp: CGEventTimestamp = 0) -> OSStatus {
+    func switchInputSource(to target: String, at timestamp: CGEventTimestamp = 0, rightCommand: Bool = false) -> OSStatus {
         // The HID gate normally owns these presses. If another event source
         // bypasses that gate, the primary tap must still use the user's intended
         // boundary, not toggle from recovery's temporary English source.
@@ -521,7 +537,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // preceding candidate alive until the barrier verifies its repair.
         inputSourceEvidence.request(target,at:timestamp)
         InputIncidentTrace.shared.sourceEvidence(.requested,inputSourceEvidence.diagnostic(selected:InputSourceAccess.currentID()))
-        if sourceSwitchBarrier.request(target,at:timestamp) { return noErr }
+        if sourceSwitchBarrier.request(target,at:timestamp,rightCommand:rightCommand) { return noErr }
         mismatchRecovery.engine.noteUserSourceSwitch(at: timestamp)
         let result=selectionSourceSwitch.select(target)
         if result==noErr,!selectionSourceSwitch.isPending,InputSourceAccess.currentID()==target {
@@ -676,7 +692,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     if let edge = result.edge {
                         if edge == "right-down" {
                             if let target {
-                                let result = owner.switchInputSource(to: target, at: owner.mismatchRecovery.engine.takeSourceSwitchTimestamp(type,event))
+                                let result = owner.switchInputSource(to: target, at: owner.mismatchRecovery.engine.takeSourceSwitchTimestamp(type,event), rightCommand:true)
                                 DispatchQueue.main.async {
                                     owner.inputSource.refresh()
                                     if result != 0 { NSLog("입력 소스 전환 실패: %d", result) }
