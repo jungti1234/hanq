@@ -333,6 +333,7 @@ final class DiagnosticReviewSnapshot {
         let dates = try JSONDecoder().decode([String: Double].self, from: Self.read(datesURL))
         let files = try FileManager.default.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { file in
+                try request.check()
                 if DiagnosticSharedStore.validName(file.lastPathComponent){return try DiagnosticSharedStore.readHeader(file).0.role != 1}
                 return file.lastPathComponent.hasPrefix("incident-") && file.pathExtension == "json"
             }
@@ -514,6 +515,7 @@ final class DiagnosticReviewSnapshot {
         self.journalApplicationsByFile = journalFiles
         critical=sections.isEmpty ? nil:DiagnosticReviewDocument("최소 사건 기록",sections)
         self.exportWarnings=notices
+        try request.check()
         owner.owned=true
     }
 

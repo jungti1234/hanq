@@ -514,17 +514,24 @@ final class DiagnosticSharedStore {
         let frames=try result.frames.map{try JSONDecoder().decode(InputIncidentTrace.Frame.self,from:JSONSerialization.data(withJSONObject:$0))}
         return Expanded(header:result.header,metadata:result.metadata,frames:frames,dependencies:result.dependencies)
     }
-    func copySnapshot(into destination:URL)throws {
+    func copySnapshot(into destination:URL, request:DiagnosticSnapshotRequest = DiagnosticSnapshotRequest())throws {
         lock.lock();defer{lock.unlock()}
+        try request.check()
         _ = drain();let dir=try openDirectory();defer{close(dir)}
-        for (name,record) in records {
+        let total=records.count
+        request.report(.copying,0,total)
+        for (index,entry) in records.enumerated() {
+            try request.check()
+            let (name,record)=entry
             var actual=stat();guard fstatat(dir,name,&actual,AT_SYMLINK_NOFOLLOW)==0,DiagnosticOwnedIO.same(actual,record.identity) else{throw OperationalFailure.policy(.storageOwnership,9)}
             let source=directory.appendingPathComponent(name),target=destination.appendingPathComponent(name)
             try FileManager.default.copyItem(at:source,to:target)
-            let sourceHash=try DiagnosticArchiveIO.scan(source,maximum:Self.maximumFileBytes)
-            let targetHash=try DiagnosticArchiveIO.scan(target,maximum:Self.maximumFileBytes)
+            let sourceHash=try DiagnosticArchiveIO.scan(source,maximum:Self.maximumFileBytes,check:request.check)
+            let targetHash=try DiagnosticArchiveIO.scan(target,maximum:Self.maximumFileBytes,check:request.check)
             guard sourceHash.bytes==targetHash.bytes,sourceHash.digest==targetHash.digest,fstatat(dir,name,&actual,AT_SYMLINK_NOFOLLOW)==0,DiagnosticOwnedIO.same(actual,record.identity) else{throw DiagnosticPackedError.invalid}
+            request.report(.copying,index+1,total)
         }
+        try request.check()
         let data=try JSONEncoder().encode(stats);let path=destination.appendingPathComponent("shared-storage-status.json")
         try data.write(to:path,options:.withoutOverwriting);try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
     }
@@ -539,7 +546,7 @@ final class DiagnosticSharedStore {
         try FileManager.default.createDirectory(at:staging,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
         defer{try? FileManager.default.removeItem(at:staging)}
         var copied=false
-        do{try request.check();try copySnapshot(into:staging);copied=true}
+        do{try request.check();try copySnapshot(into:staging,request:request);copied=true}
         catch{try request.check();fail(error);result.unavailableSources.append("shared")}
         if copied {
             for file in try FileManager.default.contentsOfDirectory(at:staging,includingPropertiesForKeys:nil){

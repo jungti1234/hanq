@@ -79,6 +79,51 @@ let first = try DiagnosticReviewSnapshot(directory: firstURL)
 check(first.incidents.count == 1 && first.incidents[0].complete, "review waits for the pending real pre/post pair")
 check(trace.enabled, "review does not disable collection")
 let original = try manifest(directory)
+do {
+    // Stop after the first shared-file progress callback. A finished
+    // snapshot and the writer's originals must survive the next cancellation.
+    let cancelledURL = root.appendingPathComponent("cancelled-copy")
+    let done = DispatchSemaphore(value: 0)
+    var stopped = false
+    var boundarySeen = false
+    var active: DiagnosticSnapshotRequest!
+    active = DiagnosticSnapshotRequest { phase, copied, total in
+        if phase == .copying && total > 0 && copied == 0 {
+            boundarySeen = true
+            active.cancel()
+        }
+    }
+    trace.prepareExport(to: cancelledURL, reviewMetadata: true, request: active) { result in
+        if case .failure(DiagnosticLogExport.Failure.cancelled) = result { stopped = true }
+        done.signal()
+    }
+    check(done.wait(timeout: .now()+10) == .success && boundarySeen && stopped, "shared copy reports progress and honors cancellation")
+    active = nil
+    check(!fm.fileExists(atPath: cancelledURL.path), "only a failed temporary copy is removed")
+    check(try manifest(directory) == original && fm.fileExists(atPath: firstURL.path), "cancel leaves original data and other snapshots intact")
+    let listing = root.appendingPathComponent("cancelled-list")
+    try snapshot(trace, to: listing)
+    var listOperation: DiagnosticSnapshotRequest!
+    listOperation = DiagnosticSnapshotRequest { phase, _, _ in
+        if phase == .listing { listOperation.cancel() }
+    }
+    do {
+        _ = try DiagnosticReviewSnapshot(directory: listing, request: listOperation)
+        check(false, "a cancelled listing should not produce a snapshot")
+    } catch DiagnosticLogExport.Failure.cancelled {
+        check(fm.fileExists(atPath: listing.path), "failed listing leaves cleanup to its caller")
+    }
+    listOperation = nil
+    let timedOut = DiagnosticSnapshotRequest(timeout: 0)
+    do {
+        _ = try DiagnosticReviewSnapshot(directory: listing, request: timedOut)
+        check(false, "an expired request must not produce a snapshot")
+    } catch DiagnosticLogExport.Failure.timedOut {
+        check(try manifest(directory) == original, "timeout leaves original data intact")
+    }
+    try fm.removeItem(at: listing)
+}
+
 let copyURL = root.appendingPathComponent("copy")
 try snapshot(trace, to: copyURL)
 check(try manifest(directory) == original, "review snapshot does not change captures, ownership index or storage status")

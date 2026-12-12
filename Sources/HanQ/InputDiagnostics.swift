@@ -2180,7 +2180,9 @@ final class InputIncidentTrace {
             return
         }
         queue.async{[self] in
+            var ownsCopy=false
             do {
+                try request.check()
                 guard let storage else{throw DiagnosticLogExport.Failure.noLogs}
                 let sharedPresent=sharedStore.map{FileManager.default.fileExists(atPath:$0.directory.path)} ?? false
                 if sharedPresent{
@@ -2205,10 +2207,12 @@ final class InputIncidentTrace {
                     // still held by this process to a new review directory.
                     guard !FileManager.default.fileExists(atPath:directory.path) else{throw error}
                     try FileManager.default.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+                    ownsCopy=true
                     try DiagnosticSharedStore.writeExport(Data("{\"schema\":1,\"status\":{}}".utf8),to:directory.appendingPathComponent("storage-status.json"))
                     if reviewMetadata{try DiagnosticSharedStore.writeExport(Data("{}".utf8),to:directory.appendingPathComponent("review-dates.json"))}
                     pendingExport.unavailableSources.append("legacy-and-journal")
                 }
+                ownsCopy=true
                 if let sharedStore,sharedPresent || sharedStore.stats.pendingBytes>0 {
                     let shared=try sharedStore.copyReviewSnapshot(into:directory,request:request)
                     pendingExport.captures=shared.captures;pendingExport.unavailableSources+=shared.unavailableSources
@@ -2227,8 +2231,12 @@ final class InputIncidentTrace {
                 let path=directory.appendingPathComponent("storage-issues.json")
                 try JSONEncoder().encode(issues).write(to:path,options:.withoutOverwriting)
                 try FileManager.default.setAttributes([.posixPermissions:0o600],ofItemAtPath:path.path)
+                try request.check()
                 completion(.success(()))
-            }catch{completion(.failure(error))}
+            } catch {
+                if ownsCopy { try? FileManager.default.removeItem(at:directory) }
+                completion(.failure(error))
+            }
         }
     }
     #if HANQ_DIAGNOSTIC_TESTING
