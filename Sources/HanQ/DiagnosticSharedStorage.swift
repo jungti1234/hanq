@@ -199,6 +199,7 @@ final class DiagnosticSharedStore {
         deinit{if fd>=0{close(fd)}}
     }
     let directory:URL
+    private let space:DiagnosticSpaceGuard?
     private let preserve:Bool,clock:()->Double,retryClock:()->Double,writer:OperationalIO.Write
     private let lock=NSRecursiveLock()
     private var directoryIdentity:stat?,owner:String?,ownerIdentity:stat?,lockFD:Int32 = -1,lockIdentity:stat?
@@ -210,14 +211,14 @@ final class DiagnosticSharedStore {
     private var failureMilliseconds:Int64?
     private var counters=Stats()
     private(set) var hasVerifiedWrite=false
-    var canRetry:Bool{lock.lock();defer{lock.unlock()};return !blocked}
+    var canRetry:Bool{lock.lock();defer{lock.unlock()};return !blocked && space?.blocksWrites != true}
     var pendingCount:Int{lock.lock();defer{lock.unlock()};return waiting.count+(pending==nil ? 0:1)}
     @discardableResult func retryForQuit()->Bool{lock.lock();defer{lock.unlock()};retryAt=0;return drain()}
     func storageIssue(retryScheduled:Bool)->DiagnosticStorageIssue? {
         lock.lock();defer{lock.unlock()}
         guard let failure=counters.lastFailure else{return nil}
         return DiagnosticStorageIssue(component:.detail,failure:failure,
-            retry:blocked ? .stopped:(retryScheduled ? .automatic:.notScheduled),
+            retry:(blocked || space?.blocksWrites == true) ? .stopped:(retryScheduled ? .automatic:.notScheduled),
             milliseconds:failureMilliseconds,pendingCount:waiting.count+(pending==nil ? 0:1))
     }
     func canAcceptManualCapture(frameBytes:Int,awaitingPosts:Int,awaitingPostBytes:Int)->Bool {
@@ -231,7 +232,8 @@ final class DiagnosticSharedStore {
         return manual.count+awaitingPosts+2<=4 && bytes+awaitingPostBytes+frameBytes+2*32768<=8*1024*1024
     }
     init(directory:URL,preserve:Bool=false,clock:@escaping ()->Double={Date().timeIntervalSince1970},
-         retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}){
+         retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}){
+        self.space=space
         self.directory=directory.appendingPathComponent(Self.directoryName,isDirectory:true);self.preserve=preserve
         self.clock=clock;self.retryClock=retryClock;self.writer=writer
     }
@@ -241,6 +243,7 @@ final class DiagnosticSharedStore {
     static func validName(_ name:String)->Bool {name.hasPrefix("shared-") && name.hasSuffix(".hqdiag") && UUID(uuidString:String(name.dropFirst(7).dropLast(7))) != nil}
     private func fail(_ error:Error){
         let failure=(error as? OperationalFailure) ?? OperationalFailure.capture(error,stage:.storageWrite)
+        space?.report(failure)
         counters.failures+=1;counters.lastFailure=failure
         failureMilliseconds=Int64(clock()*1000)
         if !DiagnosticStorageRecovery.transient(failure),failure.domain != .cocoa{blocked=true}
@@ -254,13 +257,14 @@ final class DiagnosticSharedStore {
         OperationalDiagnostics.shared.record(failure)
     }
     private func openDirectory()throws->Int32 {
-        let fd=try DiagnosticOwnedIO.directory(directory)
+        let readOnly = space?.blocksWrites == true
+        let fd=try DiagnosticOwnedIO.directory(directory,create: !readOnly)
         do {
             var s=stat();guard fstat(fd,&s)==0 else{throw OperationalFailure.posix(.storagePrepare,errno)}
             if let prior=directoryIdentity,prior.st_dev != s.st_dev || prior.st_ino != s.st_ino{throw OperationalFailure.policy(.storageOwnership,4)}
             directoryIdentity=s
             if lockFD<0 {
-                let file=openat(fd,"writer.lock",O_RDWR|O_CREAT|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
+                let file=openat(fd,"writer.lock",(readOnly ? O_RDONLY : O_RDWR|O_CREAT)|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC,0o600)
                 guard file>=0 else{throw OperationalFailure.posix(.storageOwnership,errno)}
                 do {let state=try DiagnosticOwnedIO.regular(file,maximum:4096);guard flock(file,LOCK_EX|LOCK_NB)==0 else{throw OperationalFailure.posix(.storageOwnership,errno)};lockFD=file;lockIdentity=state}
                 catch{close(file);throw error}
@@ -272,7 +276,7 @@ final class DiagnosticSharedStore {
                 let url=directory.appendingPathComponent(ownerName)
                 var existing=stat()
                 if fstatat(fd,ownerName,&existing,AT_SYMLINK_NOFOLLOW)<0 {
-                    guard errno==ENOENT else{throw OperationalFailure.posix(.storageOwnership,errno)}
+                    guard !readOnly,errno==ENOENT else{throw OperationalFailure.posix(.storageOwnership,errno)}
                     let temporary=".owner-partial-"+UUID().uuidString
                     let file=openat(fd,temporary,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)
                     guard file>=0 else{throw OperationalFailure.posix(.storageOwnership,errno)};defer{close(file)}
@@ -322,6 +326,12 @@ final class DiagnosticSharedStore {
     }
     @discardableResult func prepare()->Bool {
         lock.lock();defer{lock.unlock()}
+        if space?.blocksWrites == true {
+            // A review may need to load the on-disk index after a cold launch.
+            // Never prune or issue a recovery write while suspended.
+            do { let dir = try openDirectory(); close(dir); return true }
+            catch { return false }
+        }
         guard !blocked,retryClock()>=retryAt else{return false}
         do {
             let dir=try openDirectory();defer{close(dir)};try prune(dir)
@@ -362,11 +372,13 @@ final class DiagnosticSharedStore {
     }
     @discardableResult func drain()->Bool {
         lock.lock();defer{lock.unlock()}
+        guard space?.blocksWrites != true else { return false }
         guard !blocked,retryClock()>=retryAt else{return false}
         do {
             let dir=try openDirectory();defer{close(dir)}
             if counters.lastFailure != nil,pending==nil,waiting.isEmpty{try verifyRecoveryWrite(dir)}
             while pending != nil || !waiting.isEmpty {
+                guard space?.blocksWrites != true else { return false }
                 if pending==nil {pending=try plan(waiting[0]);waiting.removeFirst();waitingBytes=waiting.reduce(0){$0+$1.frames.reduce(0){$0+$1.accountedBytes}+32768}}
                 guard let p=pending else{break}
                 try publish(p,dir:dir)
@@ -736,11 +748,11 @@ final class DiagnosticCriticalJournal {
     let directory:URL
     init(directory:URL,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},
          segmentBytes:Int=maximumSegmentBytes,preserve:Bool=false,wallClock:@escaping ()->Double={Date().timeIntervalSince1970},
-         writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}) {
+         space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}) {
         self.wallClock=wallClock;self.directory=directory.standardizedFileURL
-        errors=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[0]),clock:clock,segmentBytes:segmentBytes,lane:"errors",preserve:preserve,wallClock:wallClock,writer:writer)
-        observations=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[1]),clock:clock,segmentBytes:segmentBytes,lane:"observations",preserve:preserve,wallClock:wallClock,writer:writer)
-        terminal=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[2]),clock:clock,segmentBytes:segmentBytes,lane:"terminal",preserve:preserve,wallClock:wallClock,writer:writer)
+        errors=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[0]),clock:clock,segmentBytes:segmentBytes,lane:"errors",preserve:preserve,wallClock:wallClock,space:space,writer:writer)
+        observations=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[1]),clock:clock,segmentBytes:segmentBytes,lane:"observations",preserve:preserve,wallClock:wallClock,space:space,writer:writer)
+        terminal=DiagnosticCriticalLane(directory:directory.appendingPathComponent(Self.laneDirectories[2]),clock:clock,segmentBytes:segmentBytes,lane:"terminal",preserve:preserve,wallClock:wallClock,space:space,writer:writer)
     }
     func record(_ failure:OperationalFailure,context:Context?=nil,observation:Bool=false) {
         lock.lock();sequence+=1;let id=sequence;lock.unlock()

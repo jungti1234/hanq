@@ -338,4 +338,113 @@ try JSONEncoder().encode(duplicate).write(to:legacyURL.appendingPathComponent("s
 try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:legacyURL.appendingPathComponent("storage-issues.json").path)
 do{_ = try DiagnosticReviewSnapshot(directory:legacyURL);check(false,"invalid retry status must be rejected")}catch{check(true,"invalid retry status is rejected")}
 
+// Application policy above the retry-capable writers. No global preferences,
+// system disk filling, or changes to the user's installed application.
+func verifyLowSpace() throws {
+    let suite = "HanQ.SpaceTest." + UUID().uuidString
+    let preferences = UserDefaults(suiteName: suite)!
+    defer { preferences.removePersistentDomain(forName: suite) }
+    let storage = root.appendingPathComponent("low-space")
+    try fm.createDirectory(at: storage, withIntermediateDirectories: false, attributes: [.posixPermissions:0o700])
+    check(DiagnosticSpaceGuard.freeBytes(storage.appendingPathComponent("not-created")) != nil, "probe existing volume without creating folders")
+    let boundary: UInt64 = 2_000_000_000
+    let measurement = NSLock()
+    var available: UInt64? = boundary
+    func setBytes(_ value: UInt64?) { measurement.lock(); available = value; measurement.unlock() }
+    func makeGuard() -> DiagnosticSpaceGuard {
+        DiagnosticSpaceGuard(defaults: preferences) {
+            measurement.lock(); defer { measurement.unlock() }; return available
+        }
+    }
+    let space = makeGuard()
+    let disk = Writer()
+    let trace = InputIncidentTrace(destination: storage, diskSpace: space, sharedWriter: disk.write)
+    let journal = DiagnosticCriticalJournal(directory: storage, space: space)
+    OperationalDiagnostics.shared.installJournal(journal)
+    trace.flush()
+    check(trace.enabled && health(trace).manualCaptureAvailable, "exactly 2 GB permits recording")
+    trace.mark(); trace.flush()
+    check(trace.sharedStatsForTest()?.saved == 1, "pre saved before stop")
+    setBytes(boundary - 1)
+    trace.checkDiskSpaceForTest(); trace.flush()
+    let stopped = health(trace)
+    check(!trace.enabled && !stopped.manualCaptureAvailable && stopped.space?.canEnable == false, "one byte below limit blocks both controls")
+    check(stopped.space?.stopID == 1 && stopped.notice?.needsDetails == true, "one notice")
+    check(trace.sharedStatsForTest()?.saved == 2, "accepted shortened post saved immediately")
+    let saved = disk.calls, rows = journal.status().writtenBytes
+    for _ in 0..<3 {
+        trace.checkDiskSpaceForTest()
+        trace.mark()
+        journal.record(.policy(.incidentTrigger, 7), observation: true)
+        journal.record(.policy(.permissionDenied, 8))
+        journal.record(.policy(.termination, 1))
+    }
+    trace.flush()
+    check(disk.calls == saved && journal.status().writtenBytes == rows && journal.status().pendingErrors == 0 && journal.status().pendingObservations == 0, "no new queue or journal activity")
+    check(health(trace).space?.stopID == 1, "no repeated notification")
+    func review(_ name: String) throws -> DiagnosticReviewSnapshot {
+        let target = root.appendingPathComponent(name)
+        var outcome: Result<Void, Error>?
+        trace.prepareExport(to: target, reviewMetadata: true) { outcome = $0 }
+        wait { outcome != nil }
+        try outcome!.get()
+        return try DiagnosticReviewSnapshot(directory: target)
+    }
+    let snapshot = try review("low-export")
+    check(snapshot.incidents.count == 1 && snapshot.incidents[0].complete, "published pair remains readable")
+    let files = try snapshot.files(selected:Set(snapshot.incidents.map(\.id)),environment:environment)
+    let archive = try DiagnosticReviewArchive(files:files)
+    check(archive.warningMessage?.contains("저장 공간 부족") == true || files[0].readableText.contains("저장 공간 부족"), "explicit short-window explanation")
+    func enable() {
+        var done = false
+        trace.setCollectionEnabled(true) { done = true }
+        wait { done }
+        trace.flush()
+    }
+    enable()
+    check(!trace.enabled && disk.calls == saved, "programmatic menu action cannot bypass low space")
+    setBytes(nil); trace.checkDiskSpaceForTest()
+    check(health(trace).space?.canEnable == false, "unknown capacity cannot clear known shortage")
+    setBytes(boundary); trace.checkDiskSpaceForTest()
+    check(!trace.enabled && health(trace).space?.canEnable == true, "space return only unlocks")
+    let restart = makeGuard()
+    check(!restart.launch(true) && !preferences.bool(forKey: InputIncidentPreferences.key), "relaunch stays off")
+    enable()
+    check(trace.enabled && preferences.bool(forKey: InputIncidentPreferences.key), "only manual restart enables")
+    disk.fail(true)
+    trace.mark(); trace.flush()
+    wait { !trace.enabled }
+    trace.flush()
+    let blockedCalls = disk.calls
+    let failed = health(trace)
+    check(failed.space?.stopID == 2 && failed.pendingWrites && failed.activeIssues.contains { $0.cause == .space && $0.retry == .stopped }, "ENOSPC immediately freezes writes and keeps pending evidence")
+    disk.fail(false)
+    RunLoop.current.run(until:Date().addingTimeInterval(2.2))
+    let rescued = try review("low-pending-export")
+    check(rescued.pendingExport?.captures.count == 2, "unsaved pair exportable while stopped")
+    check(!trace.enabled && disk.calls == blockedCalls, "timer and review never retry after stop")
+    enable()
+    wait { trace.sharedStatsForTest()?.saved == 4 }
+    check(trace.enabled && trace.sharedStatsForTest()?.pendingBytes == 0, "explicit restart drains preserved phases exactly once")
+    disk.fail(true, code:EACCES)
+    trace.mark(); trace.flush()
+    check(trace.enabled && health(trace).activeIssues.first?.cause == .permission, "access denial retains its independent recovery policy")
+    disk.fail(false)
+    trace.finishCaptureWindowsForTest(); trace.flush()
+    wait { trace.sharedStatsForTest()?.saved == 6 }
+    trace.stopAndFlush()
+    setBytes(boundary - 1)
+    let cold = makeGuard()
+    check(!cold.launch(true) && cold.state.stopID == 1 && cold.blocksWrites, "startup shortage never starts collection")
+    setBytes(boundary + 1)
+    check(!makeGuard().launch(true), "recovered after restart still requires manual action")
+    for errno in [ENOSPC, EDQUOT] {
+        let policy = makeGuard()
+        check(policy.beginManually(), "manual enable above limit")
+        policy.report(.posix(.storageWrite,errno))
+        check(policy.blocksWrites, "quota and disk exhaustion stop writer immediately")
+    }
+}
+try verifyLowSpace()
+
 print("PASS \(checks) current warning, manual completion/retry/cancel, export omissions and exact error/ZIP preservation; synthetic I/O failures, no input hooks")

@@ -134,6 +134,137 @@ struct OperationalFailure:Error,Codable,Hashable {
         return Self(stage:stage,domain:domain,code:value.code,underlyingPOSIX:underlying)
     }
 }
+// One guard per production destination, shared by the capture writer and all
+// three journal lanes. Only the storage queue samples disk capacity. Writers
+// can close admission immediately on ENOSPC without waiting for the next tick.
+final class DiagnosticSpaceGuard {
+    static let minimumBytes: UInt64 = 2_000_000_000
+    static let stoppedKey = "inputIncidentStoppedForLowSpace"
+    struct State: Equatable {
+        var suspended = false
+        var low = false
+        var finishing = false
+        var stopID = 0
+        var incomplete = false
+        var shortened = false
+        var canEnable: Bool { !low && !finishing }
+    }
+
+    private let capacity: () -> UInt64?
+    private let defaults: UserDefaults
+    private let lock = NSLock()
+    private var frozen = false
+    private var failed = false
+    private var closing = false
+    private var wake: (() -> Void)?
+    // The following state is owned by the storage queue after initialization.
+    private(set) var state = State()
+
+    init(defaults: UserDefaults, capacity: @escaping () -> UInt64?) {
+        self.defaults = defaults
+        self.capacity = capacity
+        state.suspended = defaults.bool(forKey: Self.stoppedKey)
+        frozen = state.suspended
+    }
+
+    convenience init(directory: URL) {
+        let home = FileManager.default.homeDirectoryForCurrentUser
+        self.init(defaults: .standard) {
+            let volumes = [home, directory].map(Self.freeBytes)
+            if let minimum = volumes.compactMap({ $0 }).min(), minimum < Self.minimumBytes { return minimum }
+            return volumes.allSatisfy { $0 != nil } ? volumes.compactMap { $0 }.min() : nil
+        }
+    }
+
+    // New diagnostic directories may not exist yet. Never create a file to
+    // measure capacity, and don't mistake a permission error for a full disk.
+    static func freeBytes(_ directory: URL) -> UInt64? {
+        var url = directory
+        var info = stat()
+        while lstat(url.path, &info) != 0 {
+            guard errno == ENOENT, url.path != "/" else { return nil }
+            url.deleteLastPathComponent()
+        }
+        guard info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        let attributes = try? FileManager.default.attributesOfFileSystem(forPath: url.path)
+        return (attributes?[.systemFreeSize] as? NSNumber)?.uint64Value
+    }
+
+    var blocksWrites: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return frozen || failed
+    }
+
+    var blocksAdmission: Bool {
+        lock.lock(); defer { lock.unlock() }
+        return closing || frozen || failed
+    }
+
+    func observeFailure(_ body: @escaping () -> Void) {
+        lock.lock(); wake = body; lock.unlock()
+    }
+
+    func report(_ failure: OperationalFailure) {
+        guard DiagnosticStorageIssue(component: .detail, failure: failure, retry: .stopped).cause == .space else { return }
+        lock.lock()
+        let notify = failed ? nil : wake
+        failed = true
+        lock.unlock()
+        notify?()
+    }
+
+    // A capacity recovery unlocks the button only. A failed write wins over
+    // a concurrent optimistic capacity sample (e.g. a filesystem quota).
+    func sample() {
+        let bytes = capacity()
+        lock.lock()
+        let full = failed
+        if frozen { failed = false }
+        lock.unlock()
+        state.low = full || (bytes.map { $0 < Self.minimumBytes } ?? state.low)
+    }
+
+    func launch(_ requested: Bool) -> Bool {
+        sample()
+        if state.low && !state.suspended {
+            stop(notify: requested)
+            finish(incomplete: false)
+        }
+        return requested && !state.suspended
+    }
+
+    func stop(notify: Bool) {
+        lock.lock(); closing = true; lock.unlock()
+        state.suspended = true
+        state.finishing = true
+        if notify { state.stopID += 1 }
+        defaults.set(true, forKey: Self.stoppedKey)
+        defaults.set(false, forKey: InputIncidentPreferences.key)
+    }
+
+    func finish(incomplete: Bool, shortened: Bool = false) {
+        lock.lock(); frozen = true; closing = false; lock.unlock()
+        state.finishing = false
+        state.incomplete = incomplete
+        state.shortened = shortened
+    }
+
+    func beginManually() -> Bool {
+        sample()
+        guard state.canEnable else { return false }
+        lock.lock()
+        guard !failed else { lock.unlock(); return false }
+        frozen = false
+        lock.unlock()
+        state.suspended = false
+        state.incomplete = false
+        state.shortened = false
+        defaults.set(true, forKey: InputIncidentPreferences.key)
+        defaults.removeObject(forKey: Self.stoppedKey)
+        return true
+    }
+}
+
 final class OperationalDiagnostics {
     struct Entry:Codable {
         let failure:OperationalFailure
@@ -298,9 +429,11 @@ final class DiagnosticCriticalLane {
     private var currentName="",created=0.0,lastPruned = -Double.infinity
     private let lane:String,wallClock:()->Double,preserve:Bool
     private var timer:DispatchSourceTimer?
+    private let space: DiagnosticSpaceGuard?
     init(directory:URL,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},
          segmentBytes:Int=DiagnosticCriticalLane.maximumSegmentBytes,lane:String="errors",preserve:Bool=false,wallClock:@escaping ()->Double={Date().timeIntervalSince1970},
-         writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}) {
+         space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}) {
+        self.space=space
         self.directory=directory;self.clock=clock;self.writer=writer;self.lane=lane;self.preserve=preserve;self.wallClock=wallClock
         self.segmentBytes=max(4096,min(segmentBytes,Self.maximumSegmentBytes))
         let timer=DispatchSource.makeTimerSource(queue:queue)
@@ -314,6 +447,7 @@ final class DiagnosticCriticalLane {
         record(Event(run:run,sequence:sequence,milliseconds:Int64(wallClock()*1000),failure:failure,context:context),observation:observation)
     }
     func record(_ event:Event,observation:Bool=false) {
+        guard space?.blocksAdmission != true else { return }
         lock.lock()
         let count=pending.reduce(0){$0+($1.1==observation ? 1:0)}
         if count >= (observation ? 256:2048) {
@@ -343,6 +477,7 @@ final class DiagnosticCriticalLane {
     func storageIssue(component:DiagnosticStorageIssue.Component)->DiagnosticStorageIssue? {
         lock.lock();defer{lock.unlock()}
         guard var issue=currentStorageIssue else{return nil}
+        if space?.blocksWrites == true { issue.retry = .stopped }
         issue.component=component;issue.pendingCount=pending.count
         return issue
     }
@@ -414,6 +549,7 @@ final class DiagnosticCriticalLane {
         Logger(subsystem:"taek.in.hanq",category:"critical-storage").error("criticalStorage policy=\(code,privacy:.public)")
     }
     private func failed(_ code:Int32) {
+        space?.report(.posix(.storageWrite,code))
         if !DiagnosticStorageRecovery.transient(.posix(.storageWrite,code)){blocked=true}
         lock.lock();writeFailures+=1;lastErrno=Int(code)
         currentStorageIssue=DiagnosticStorageIssue(component:.criticalErrors,failure:.posix(.storageWrite,code),retry:blocked ? .stopped:.automatic,milliseconds:Int64(wallClock()*1000))
@@ -499,18 +635,19 @@ final class DiagnosticCriticalLane {
     }
     private func drain(all:Bool) {
         defer{
-            lock.lock();let more = !pending.isEmpty && !blocked && clock()>=retryAt
+            lock.lock();let more = !pending.isEmpty && !blocked && clock()>=retryAt && space?.blocksWrites != true
             scheduled=more;lock.unlock()
             if more{queue.async{[weak self] in self?.drain(all:false)}}
         }
         lock.lock();let needed = !pending.isEmpty;lock.unlock()
-        guard !blocked,clock()>=retryAt else{return}
+        guard !blocked,clock()>=retryAt,space?.blocksWrites != true else{return}
         if !needed && wallClock()-lastPruned<60{return}
         guard let dir=openDirectory() else{return};defer{close(dir)}
         if inFlight==nil,descriptor>=0,wallClock()-created>=60{close(descriptor);descriptor = -1;currentName=""}
         prune(dir)
         guard needed,prepare(dir) else{return}
         repeat {
+            guard space?.blocksWrites != true else { return }
             if inFlight == nil {
                 lock.lock();let events=Array(pending.prefix(8));lock.unlock()
                 guard !events.isEmpty else{return}
@@ -1239,6 +1376,7 @@ final class InputIncidentTrace {
     struct CapturePreservation:Codable {
         let deferred:Bool;let requests:[CaptureRequest]
         let postCapacity:Int;let postOmittedFrames:Int;let closed:Bool;let closedMilliseconds:Int?;let endedOnShutdown:Bool
+        var endedForLowSpace: Bool? = nil
     }
     struct CaptureBacklog:Codable {
         let automaticCapacity:Int;let manualCapacity:Int;let requestCapacityPerTrigger:Int;let requestsPerWindow:Int
@@ -1304,10 +1442,12 @@ final class InputIncidentTrace {
         guard option.valid else{fputs("HanQ: retired --bounded-input-incidents option or invalid legacy diagnostic location; no logs were opened. Use --preserve-input-incidents only for explicitly preserved investigations.\n",stderr);_exit(64)}
         let archive = !option.bounded && UserDefaults.standard.bool(forKey:InputIncidentPreferences.archiveBeforePruningKey)
             ? InputIncidentPreferences.defaultDirectory.deletingLastPathComponent().appendingPathComponent("InvestigationArchives"):nil
-        return InputIncidentTrace(destination:option.directory,initiallyEnabled:option.enabled,persistentOwnership:option.persistent,retention:option.preserve ? .investigation:.incidentDefault,archiveDirectory:archive,legacyDirectories:option.legacy,migration:option.legacy.isEmpty ? nil:{InputIncidentPreferences.commitLegacyMigration(defaults:.standard,expected:option.legacy)})
+        return InputIncidentTrace(destination:option.directory,initiallyEnabled:option.enabled,diskSpace:DiagnosticSpaceGuard(directory: option.directory),persistentOwnership:option.persistent,retention:option.preserve ? .investigation:.incidentDefault,archiveDirectory:archive,legacyDirectories:option.legacy,migration:option.legacy.isEmpty ? nil:{InputIncidentPreferences.commitLegacyMigration(defaults:.standard,expected:option.legacy)})
     }()
     private let runID=UUID().uuidString
     private let gate:DiagnosticCollectionGate
+    let diskSpace: DiagnosticSpaceGuard?
+    private var finishingGeneration: Int32?
     private var applicationRegistry = DiagnosticApplicationRegistry()
     private let secureInput: () -> Bool
     private var preparingQuit:Int32=0
@@ -1337,6 +1477,7 @@ final class InputIncidentTrace {
         var requests:[CaptureRequest];let deferred:Bool;let generation:Int32
         var post:[DiagnosticPackedFrame]=[];var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
         var closedMilliseconds:Int?;var endedOnShutdown=false
+        var endedForLowSpace: Bool?
         init(_ before:Capture,_ request:CaptureRequest,deferred:Bool,generation:Int32){
             self.before=before;self.requests=[request];self.deferred=deferred;self.generation=generation
         }
@@ -1387,7 +1528,9 @@ final class InputIncidentTrace {
     // aggregates. Input callers never wait for a metadata lock.
     private var skippedEvents:[Int:Int]=[:],skippedAuxiliary:[Int:Int]=[:]
     private let writer:((Capture)->Void)?
-    init(secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() }, destination:URL?,initiallyEnabled:Bool=true,persistentOwnership:Bool=false,capacity:Int=65536,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},retention:DiagnosticLogRetentionPolicy = .incidentDefault,archiveDirectory:URL?=nil,legacyDirectories:[URL]=[],migration:(()->Bool)?=nil,decisionCapacity:Int=4096,observationCapacity:Int=4096,readCapacity:Int=128,decisionClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},observationClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},callbackCPU:@escaping ()->UInt64?=InputIncidentTrace.callbackThreadCPU,sharedWriter:OperationalIO.Write?=nil,applicationResolver:((pid_t)->DiagnosticApplicationRegistry.Resolved?)?=nil,writer:((Capture)->Void)?=nil){
+    init(secureInput: @escaping () -> Bool = { IsSecureEventInputEnabled() }, destination:URL?,initiallyEnabled:Bool=true,diskSpace:DiagnosticSpaceGuard?=nil,persistentOwnership:Bool=false,capacity:Int=65536,clock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},retention:DiagnosticLogRetentionPolicy = .incidentDefault,archiveDirectory:URL?=nil,legacyDirectories:[URL]=[],migration:(()->Bool)?=nil,decisionCapacity:Int=4096,observationCapacity:Int=4096,readCapacity:Int=128,decisionClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},observationClock:@escaping ()->UInt64={DispatchTime.now().uptimeNanoseconds},callbackCPU:@escaping ()->UInt64?=InputIncidentTrace.callbackThreadCPU,sharedWriter:OperationalIO.Write?=nil,applicationResolver:((pid_t)->DiagnosticApplicationRegistry.Resolved?)?=nil,writer:((Capture)->Void)?=nil){
+        self.diskSpace = diskSpace
+        let initiallyEnabled = diskSpace?.launch(initiallyEnabled) ?? initiallyEnabled
         if let applicationResolver { applicationRegistry = DiagnosticApplicationRegistry(resolve: applicationResolver) }
         self.secureInput = secureInput
         self.observationCapacity=max(4,min(observationCapacity,16384));self.readCapacity=max(1,min(readCapacity,128))
@@ -1411,7 +1554,7 @@ final class InputIncidentTrace {
         self.migration=migration
         self.sharedStore=writer==nil ? destination.map {
             DiagnosticSharedStore(directory:$0,preserve:archiveDirectory != nil || retention.maximumAutomaticBytes==Int.max,
-                                  writer:sharedWriter ?? {Darwin.write($0,$1,$2)})
+                                  space:diskSpace,writer:sharedWriter ?? {Darwin.write($0,$1,$2)})
         } : nil
         self.storage=destination.map{DiagnosticLogStore(directory:$0,policy:retention,persistentOwnership:persistentOwnership,archiveDirectory:archiveDirectory)}
         self.configured=destination != nil || writer != nil;self.gate=DiagnosticCollectionGate(self.configured && initiallyEnabled)
@@ -1425,11 +1568,16 @@ final class InputIncidentTrace {
                 }
             }
         }
+        diskSpace?.observeFailure { [weak self] in
+            self?.queue.async { [weak self] in self?.checkDiskSpace() }
+        }
         if sharedStore != nil {
             let retry = DispatchSource.makeTimerSource(queue:queue)
             retry.schedule(deadline:.now()+1,repeating:1)
             retry.setEventHandler { [weak self] in
                 guard let self else { return }
+                self.checkDiskSpace()
+                guard self.diskSpace?.state.suspended != true else { return }
                 let issues = self.destinationDirectory.map { OperationalDiagnostics.shared.storageIssues(for: $0) } ?? []
                 let journalChanged = self.lastJournalIssues != issues
                 self.lastJournalIssues = issues
@@ -1455,6 +1603,7 @@ final class InputIncidentTrace {
     private func prepareStorage(generation: Int32) -> Int {
         guard gate.generation == generation, let storage else { return 0 }
         let sharedReady = sharedStore?.prepare() ?? true
+        guard diskSpace?.blocksWrites != true else { return 0 }
         var ready = false
         if sharedReady, let token = DiagnosticReadinessReceipt.requestToken {
             let receipt = DiagnosticReadinessReceipt.make(token: token, runID: runID)
@@ -1471,12 +1620,72 @@ final class InputIncidentTrace {
             storage.withdrawReadiness()
             return 0
         }
+        if !ready, let failure = storage.readinessIssue(retryScheduled: false).failure {
+            diskSpace?.report(failure)
+        }
         if ready, migration?() == true { migration = nil }
         preparingStorage = !ready
         nextStorageCheck = ProcessInfo.processInfo.systemUptime + storageCheckDelay
         storageCheckDelay = ready ? 1 : min(60, storageCheckDelay * 2)
         return max(storage.lastCaptureIncident, sharedStore?.lastCaptureIncident ?? 0)
     }
+    // Called on the serial storage queue, never in a key callback. Freeze the
+    // generation first. Only writes for its already accepted windows may still
+    // run, up to the barrier below. No new three-second recording is started.
+    private func checkDiskSpace() {
+        guard let space = diskSpace, !space.state.finishing else { return }
+        let previous = space.state
+        space.sample()
+        guard space.state.low, !space.state.suspended else {
+            if previous != space.state { storageObserver?() }
+            return
+        }
+        let generation = gate.generation
+        space.stop(notify: generation > 0)
+        finishingGeneration = generation > 0 ? generation : nil
+        _ = gate.pause()
+        preparingStorage = false
+        storage?.withdrawReadiness()
+        let rejected = sharedStore?.stats.rejected
+        decisionQueue.async { [self] in
+            let shortened = windows.values.contains { !$0.closed }
+            let overflow = capturePostOverflow
+            finishCaptureWindowsForQuit(lowSpace: true)
+            // Frozen payloads have their own leases. Release the live history.
+            lock.lock()
+            clearObservationHistory(active: false)
+            lock.unlock()
+            let incomplete = overflow != capturePostOverflow || windows.values.contains { $0.postOmitted > 0 }
+            queue.async { [self] in
+                // One bounded final flush. If the device already reported
+                // ENOSPC, keep unsaved payloads available for the quit dialog.
+                if !space.blocksWrites {
+                    _ = sharedStore?.retryForQuit()
+                    _ = OperationalDiagnostics.shared.flushCritical(timeout: 0.25, retryNow: true)
+                }
+                finishingGeneration = nil
+                space.finish(incomplete: incomplete || sharedStore?.stats.rejected != rejected, shortened: shortened)
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, !self.enabled else { return }
+                    self.timer?.cancel()
+                    self.timer = nil
+                }
+                storageObserver?()
+            }
+        }
+    }
+
+    #if HANQ_DIAGNOSTIC_TESTING
+    func checkDiskSpaceForTest() { queue.sync { checkDiskSpace() } }
+    #endif
+
+    private func clearObservationHistory(active: Bool) {
+        ring=DiagnosticFrameHistory(capacity:configured && active ? capacity:0);position=0;stored=0
+        applicationRegistry.reset()
+        reads.removeAll();shapes.removeAll();identities.removeAll();lastDecisions.removeAll();lastSourceEvidence.removeAll()
+        fields.removeAll();lastEdit = -Double.infinity;lastTrigger = -Double.infinity
+    }
+
     // Main-thread UI control. Preparation/draining stays on background queues.
     func setCollectionEnabled(_ active:Bool,completion:(()->Void)?=nil){
         let paused=gate.pause()
@@ -1487,6 +1696,11 @@ final class InputIncidentTrace {
             guard gate.generation==paused else{DispatchQueue.main.async{completion?()};return}
             storage?.withdrawReadiness()
             storageCheckDelay = 1
+            if active, let diskSpace, !diskSpace.beginManually() {
+                checkDiskSpace()
+                DispatchQueue.main.async { completion?() }
+                return
+            }
             preparingStorage = active && configured
             let last = preparingStorage ? prepareStorage(generation: paused) : 0
             decisionQueue.async{[self] in
@@ -1497,11 +1711,10 @@ final class InputIncidentTrace {
                     for request in window.requests{captureDiscarded[request.trigger,default:0]+=1}
                 }
                 windows.removeAll();drainScheduled=false
-                ring=DiagnosticFrameHistory(capacity:configured && active ? capacity:0);position=0;stored=0
-                applicationRegistry.reset()
-                reads.removeAll();shapes.removeAll();identities.removeAll();lastDecisions.removeAll();lastSourceEvidence.removeAll()
-                fields.removeAll();lastEdit = -Double.infinity;lastTrigger = -Double.infinity
-                if active,configured{captures=max(captures,last);_ = gate.activate(paused)}
+                clearObservationHistory(active: active)
+                if active,configured,diskSpace?.blocksWrites != true {
+                    captures=max(captures,last);_ = gate.activate(paused)
+                }
                 lock.unlock()
                 DispatchQueue.main.async{[weak self] in self?.start();completion?()}
             }
@@ -1721,7 +1934,7 @@ final class InputIncidentTrace {
                 windows[captures]=window
                 if !deferred {
                     var value=before;value.capturePreservation=preservation(window);value.captureBacklog=backlogSnapshot()
-                    queue.async{[self] in if gate.generation==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
+                    queue.async{[self] in if gate.generation==generation || finishingGeneration==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
                     if sharedStore != nil{window.before.frames=DiagnosticFrameSelection([])}
                 }
                 scheduleClose(window)
@@ -1729,7 +1942,7 @@ final class InputIncidentTrace {
         }
     }
     private func preservation(_ window:CaptureWindow)->CapturePreservation {
-        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown)
+        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown,endedForLowSpace:window.endedForLowSpace)
     }
     private func scheduleClose(_ window:CaptureWindow){
         window.revision+=1
@@ -1784,7 +1997,7 @@ final class InputIncidentTrace {
         }
         let writeBefore=window.deferred,generation=window.generation,incident=before.incident,postLease=window.postLease
         queue.async{[self] in
-            let attemptedPost=gate.generation==generation
+            let attemptedPost=gate.generation==generation || finishingGeneration==generation
             if !attemptedPost{manual?.finish(.incomplete)}
             if writeBefore, attemptedPost { write(before, manual: manual) }
             if attemptedPost { write(after, lease: postLease, manual: manual) }
@@ -1801,6 +2014,7 @@ final class InputIncidentTrace {
     private func write(_ capture:Capture,lease:DiagnosticCaptureLease?=nil,manual:DiagnosticManualCapture?=nil){
         if let writer{writer(capture);manual?.saved(phase:capture.phase);return}
         if let sharedStore {
+            if diskSpace != nil && finishingGeneration == nil { checkDiskSpace() }
             let phase=capture.phase
             _ = sharedStore.save(capture,lease:lease,completion:manual.map{receipt in {saved in
                 if saved{receipt.saved(phase:phase)}else{receipt.finish(.incomplete)}
@@ -2150,7 +2364,7 @@ final class InputIncidentTrace {
             completion(DiagnosticStorageHealth(readiness:readiness,missingWrites:missing,
                 suppressedWrites:0,
                 collectionEnabled:enabled,pendingWrites:sharedPending || issues.contains{$0.component != .detail && $0.component != .readiness},
-                currentFailure:currentFailure,manualCaptureAvailable:available,issues:issues))
+                currentFailure:currentFailure,manualCaptureAvailable:available,issues:issues,space:diskSpace?.state))
         }}
     }
     private func currentStorageIssues()->[DiagnosticStorageIssue]{
@@ -2163,7 +2377,12 @@ final class InputIncidentTrace {
         }
         return issues
     }
-    func observeStorage(_ callback:@escaping()->Void){queue.async{[self] in storageObserver=callback}}
+    func observeStorage(_ callback:@escaping()->Void) {
+        queue.async { [self] in
+            storageObserver = callback
+            if diskSpace?.state.suspended == true { callback() }
+        }
+    }
     func prepareExport(to directory:URL,reviewMetadata:Bool=false,request:DiagnosticSnapshotRequest=DiagnosticSnapshotRequest(),completion:@escaping(Result<Void,Error>)->Void){
         decisionQueue.async{[self] in
             let incidents=Set(windows.keys)
@@ -2284,12 +2503,13 @@ final class InputIncidentTrace {
         _ = OSAtomicCompareAndSwap32Barrier(1,0,&preparingQuit)
         queue.async{[self] in storageObserver?()}
     }
-    private func finishCaptureWindowsForQuit(){
+    private func finishCaptureWindowsForQuit(lowSpace:Bool=false){
         lock.lock();defer{lock.unlock()}
         preservePreviousFrame()
         for window in windows.values.sorted(by:{$0.before.incident<$1.before.incident}) where !window.submitted {
             if !window.closed {
-                window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown=true
+                window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown = !lowSpace
+                if lowSpace { window.endedForLowSpace = true }
                 window.after=snapshot(window.before.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.before.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             }
             submitWindow(window)
@@ -3110,12 +3330,17 @@ struct DiagnosticStorageHealth {
     var currentFailure:OperationalFailure?=nil
     var manualCaptureAvailable:Bool=true
     var issues:[DiagnosticStorageIssue]=[]
+    var space: DiagnosticSpaceGuard.State?
     var activeIssues:[DiagnosticStorageIssue] {
         guard (collectionEnabled || pendingWrites),readiness.reason != "not_checked",!readiness.ready else{return []}
         // An errno alone cannot establish that a retry is actually scheduled.
         return issues.isEmpty ? [DiagnosticStorageIssue(component:.readiness,failure:currentFailure,retry:.unknown)]:issues
     }
     var notice:DiagnosticStorageNotice? {
+        if let space, space.suspended {
+            return DiagnosticStorageNotice(title:"저장 공간 부족으로 진단 기록 중단",
+                detail:space.canEnable ? "진단 기록을 다시 켤 수 있습니다":"여유 공간을 2GB 이상 확보해 주세요",needsDetails:true)
+        }
         let all=activeIssues;guard let first=all.first else{return nil}
         let sameCause=all.allSatisfy{$0.cause==first.cause}
         let automatic=all.filter{$0.retry == .automatic}.count
@@ -3131,6 +3356,16 @@ struct DiagnosticStorageHealth {
     }
     var menuMessage:String?{notice?.message}
     var problemSummary:DiagnosticStorageProblemSummary? {
+        if let space, space.suspended {
+            let action = space.canEnable ? "필요하면 메뉴에서 진단 기록을 다시 켜세요." :
+                "여유 공간을 2GB 이상 확보한 뒤 메뉴에서 진단 기록을 다시 켜세요."
+            let result = space.incomplete || pendingWrites ?
+                "저장하지 못한 기록이 있습니다. 기존에 저장한 기록은 유지됩니다." :
+                (space.shortened ? "진행 중이던 기록은 중단 시점까지 저장했습니다. 기존 기록은 유지됩니다." :
+                 "기존에 저장한 기록은 유지됩니다.")
+            return DiagnosticStorageProblemSummary(cause:"한영 전환과 한자키는 계속 사용할 수 있습니다.",
+                action:action,retry:result)
+        }
         let all=activeIssues;guard let first=all.first else{return nil}
         let sameCause=all.allSatisfy{$0.cause==first.cause}
         let automatic=all.allSatisfy{$0.retry == .automatic}
@@ -3145,6 +3380,9 @@ struct DiagnosticStorageHealth {
         return DiagnosticStorageProblemSummary(cause:cause,action:action,retry:retry)
     }
     var detailMessage:String {
+        if let space, space.suspended, activeIssues.isEmpty {
+            return "진단 기록 수집과 자동 저장 재시도를 중단했습니다. 다시 시작하려면 여유 공간이 2GB 이상 필요합니다."
+        }
         let formatter=DateFormatter();formatter.dateStyle = .short;formatter.timeStyle = .medium
         let all=activeIssues
         return all.map {issue in

@@ -114,6 +114,31 @@ do {
     app.diagnosticManualMarker={reply in reply(.waiting);reply(.saved);reply(.incomplete);reply(.unavailable)}
     app.markInputIncident()
     precondition(statuses == [.waiting,.saved,.incomplete,.unavailable],"manual action routes only its real request results")
+    // Four status changes left older health reads in flight.
+    let earlier = replies
+    replies.removeAll()
+    let low = DiagnosticSpaceGuard.State(suspended:true,low:true,stopID:1)
+    for _ in 0..<3 {
+        app.refreshDiagnosticLogAvailability()
+        replies.removeFirst()(.init(readiness:.unavailable,missingWrites:0,collectionEnabled:false,manualCaptureAvailable:false,space:low))
+        settle()
+        precondition(!app.inputDiagnosticsItem.isEnabled && !app.inputIncidentItem.isEnabled)
+        precondition(app.diagnosticStorageNoticeView.detailLabel.stringValue.contains("2GB"))
+        precondition(!app.diagnosticStorageProblemItem.isHidden)
+    }
+    for reply in earlier { reply(.init(readiness:.ready,missingWrites:0)) }
+    settle()
+    precondition(!earlier.isEmpty && !app.inputDiagnosticsItem.isEnabled, "stale ready response must not re-enable")
+    precondition(presented.count == 2, "one alert per automatic stop")
+    var recovered = low
+    recovered.low = false
+    app.refreshDiagnosticLogAvailability()
+    replies.removeFirst()(.init(readiness:.unavailable,missingWrites:0,collectionEnabled:false,manualCaptureAvailable:false,space:recovered))
+    settle()
+    precondition(app.inputDiagnosticsItem.isEnabled && !app.inputIncidentItem.isEnabled && presented.count == 2)
+    app.refreshDiagnosticLogAvailability()
+    replies.removeFirst()(.init(readiness:.ready,missingWrites:0))
+    settle()
     app.diagnosticStorageProblemPresenter=nil
     replies.removeAll()
     app.showDiagnosticStorageProblem()

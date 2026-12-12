@@ -658,6 +658,9 @@ final class DiagnosticReviewSnapshot {
                         field("최근 관측 덮어쓰기 수", object["discardedOldFrames"])]
         if let preservation = object["capturePreservation"] as? [String: Any] {
             coverage.append(field("후속 관측 초과 수", preservation["postOmittedFrames"]))
+            if preservation["endedForLowSpace"] as? Bool == true {
+                coverage.append(.init(label: "중단 사유", value: "저장 공간 부족으로 후속 기록 구간이 짧아졌습니다."))
+            }
             if let ended = preservation["endedOnShutdown"] as? Bool, ended {
                 coverage.append(.init(label: "종료 상태", value: "앱 종료로 후속 기록 구간이 짧아졌습니다."))
             }
@@ -832,6 +835,7 @@ final class DiagnosticReviewSnapshot {
         var result:[String]=[]
         if let p=value["capturePreservation"] as? [String:Any],phase==1 {
             if (integer(p["postOmittedFrames"]) ?? 0)>0{result.append("선택한 기록에 용량 제한으로 담지 못한 후속 관측이 있습니다.")}
+            if p["endedForLowSpace"] as? Bool == true { result.append("저장 공간 부족으로 후속 기록 구간이 짧아진 항목이 있습니다.") }
             if p["endedOnShutdown"] as? Bool == true{result.append("앱 종료로 후속 기록 구간이 짧아진 항목이 있습니다.")}
         }
         if let coverage=value["coverage"] as? [String:Any],(integer(coverage["sequenceGaps"]) ?? 0)>0{result.append("선택한 기록의 관측 순번에 공백이 있습니다. 실제 키 입력의 누락을 뜻하지는 않습니다.")}

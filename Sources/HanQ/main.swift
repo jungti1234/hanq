@@ -118,13 +118,20 @@ final class DiagnosticStorageProblemController:NSObject,NSWindowDelegate {
         feedbackButton.frame=NSRect(x:width-24-132,y:y,width:132,height:32)
         exportButton.frame=NSRect(x:width-24-132-10-158,y:y,width:158,height:32)
     }
-    func update(_ health:DiagnosticStorageHealth,show:Bool=false){
+    func update(_ health:DiagnosticStorageHealth,show:Bool=false,notify:Bool=false){
         guard let value=health.problemSummary else{dismiss();return}
-        if show && !isVisible{detailsExpanded=false}
+        if (show || notify) && !isVisible{detailsExpanded=false}
+        titleLabel.stringValue = health.space?.suspended == true ?
+            "저장 공간 부족으로 진단 기록을 중단했어요" : UserFacingText.storageProblemTitle
         summary=value;causeLabel.stringValue=value.cause;actionLabel.stringValue=value.action;retryLabel.stringValue=value.retry
         message=health.detailMessage;textView.string=message
         layoutContent()
         if show{if !isVisible{window.center()};window.makeKeyAndOrderFront(nil);NSApp.activate(ignoringOtherApps:true)}
+        else if notify && !isVisible {
+            // A background storage warning must not take focus from an editor.
+            window.center()
+            window.orderFrontRegardless()
+        }
     }
     @objc func toggleDetails(){detailsExpanded.toggle();layoutContent()}
     @objc func dismiss(){window.orderOut(nil)}
@@ -370,6 +377,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let diagnosticStorageSeparator = NSMenuItem.separator()
     private var diagnosticStorageNotice:DiagnosticStorageNotice?
     private var showStorageProblemRequested=false
+    private var diagnosticSpace = DiagnosticSpaceGuard.State()
+    private var lastSpaceAlert = 0
     private(set) var diagnosticStorageProblem:DiagnosticStorageProblemController?
     var diagnosticStorageProblemPresenter:((DiagnosticStorageHealth)->Void)?
     private var diagnosticManualCaptureAvailable=true
@@ -1025,7 +1034,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleInputDiagnostics(){
         guard !changingInputDiagnostics else{return}
         let active = !InputIncidentTrace.shared.enabled
-        UserDefaults.standard.set(active,forKey:InputIncidentPreferences.key)
+        guard !active || diagnosticSpace.canEnable else { return }
+        // The writer rechecks capacity before persisting a manual restart.
+        if !active { UserDefaults.standard.set(false,forKey:InputIncidentPreferences.key) }
         changingInputDiagnostics=true
         diagnosticAvailabilityGeneration &+= 1
         diagnosticStorageNotice=nil
@@ -1046,17 +1057,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             DispatchQueue.main.async{
                 guard let self,self.diagnosticAvailabilityGeneration==generation,
                       !self.changingInputDiagnostics else{return}
+                self.diagnosticSpace = health.space ?? DiagnosticSpaceGuard.State()
+                let notify = self.diagnosticSpace.suspended && !self.diagnosticSpace.finishing
+                    && self.diagnosticSpace.stopID > self.lastSpaceAlert
+                if notify {
+                    self.lastSpaceAlert = self.diagnosticSpace.stopID
+                    self.dismissDiagnosticManualNotice()
+                }
                 self.diagnosticStorageNotice=health.notice
                 self.diagnosticManualCaptureAvailable=health.manualCaptureAvailable
-                if self.showStorageProblemRequested,let presenter=self.diagnosticStorageProblemPresenter {
+                if self.showStorageProblemRequested || notify,let presenter=self.diagnosticStorageProblemPresenter {
                     presenter(health)
-                }else if self.showStorageProblemRequested,self.diagnosticStorageProblem==nil {
+                }else if self.showStorageProblemRequested || notify,self.diagnosticStorageProblem==nil {
                     let controller=DiagnosticStorageProblemController()
                     controller.onReview={ [weak self] in self?.exportInputDiagnostics() }
                     controller.onFeedback={ [weak self] in self?.openFeedback() }
                     self.diagnosticStorageProblem=controller
                 }
-                self.diagnosticStorageProblem?.update(health,show:self.showStorageProblemRequested)
+                self.diagnosticStorageProblem?.update(health,show:self.showStorageProblemRequested,notify:notify)
                 self.showStorageProblemRequested=false
                 self.refreshStatus()
             }
@@ -1161,10 +1179,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             cachedAccessibilityPermission:permissionGranted,updateRestricted:updateRestricted)
     }
     @objc func markInputIncident(){
+        guard !diagnosticSpace.suspended else { return }
         let request=UUID()
         diagnosticManualMarker{[weak self] status in
             guard let self else{return}
             self.refreshDiagnosticLogAvailability()
+            guard !self.diagnosticSpace.suspended else { return }
             if let presenter=self.diagnosticManualNoticePresenter{presenter(status);return}
             if status == .saved {
                 if self.diagnosticManualAlertID==request{self.dismissDiagnosticManualNotice()}
@@ -1189,8 +1209,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func copyMismatchInput(){mismatchRecovery.copyRetained();refreshStatus()}
     func refreshStatus() {
         inputDiagnosticsItem.state=changingInputDiagnostics ? .mixed:(InputIncidentTrace.shared.enabled ? .on:.off)
-        inputDiagnosticsItem.isEnabled = !changingInputDiagnostics
-        inputIncidentItem.isEnabled=InputIncidentTrace.shared.enabled && !changingInputDiagnostics && diagnosticManualCaptureAvailable
+        inputDiagnosticsItem.isEnabled = !changingInputDiagnostics && diagnosticSpace.canEnable
+        inputDiagnosticsItem.toolTip = diagnosticSpace.canEnable ?
+            "재실행·재부팅 후에도 설정을 유지합니다. 끄면 수집을 중단하고 기존 기록은 보존합니다." : "여유 공간을 2GB 이상 확보해 주세요."
+        inputIncidentItem.isEnabled = !diagnosticSpace.suspended && InputIncidentTrace.shared.enabled && !changingInputDiagnostics && diagnosticManualCaptureAvailable
         inputIncidentItem.toolTip=diagnosticManualCaptureAvailable ? "최근 입력 처리 상태를 로컬에 저장합니다. 입력 본문·키 값·클립보드는 저장하지 않습니다.":"현재 새 문제 기록을 받아둘 수 없습니다."
         inputDiagnosticExportItem.isEnabled=hasDiagnosticLogs && !changingInputDiagnostics
         diagnosticStorageItem.isHidden=diagnosticStorageNotice==nil
@@ -1360,7 +1382,7 @@ guard let instanceLock = AppInstanceLock() else {
     exit(0)
 }
 if let directory=InputIncidentTrace.shared.destinationDirectory {
-    OperationalDiagnostics.shared.installJournal(DiagnosticCriticalJournal(directory:directory,preserve:InputIncidentTrace.shared.preservesDiagnostics))
+    OperationalDiagnostics.shared.installJournal(DiagnosticCriticalJournal(directory:directory,preserve:InputIncidentTrace.shared.preservesDiagnostics,space:InputIncidentTrace.shared.diskSpace))
 }
 let delegate = AppDelegate()
 app.delegate = delegate
