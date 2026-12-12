@@ -11,6 +11,31 @@ func pressNoticeKey(_ window:NSWindow,_ character:String,_ keyCode:UInt16) {
 // Exercises the production teardown with a Mach port/run-loop source, without
 // installing a global event tap or changing Accessibility permissions.
 let owner = AppDelegate()
+// Reflow presentation text without losing the underlying error or its recovery
+// metadata. Unknown/localized text outside these stock sentences is unchanged.
+do {
+    let stock="작업을 완료할 수 없습니다.(OSStatus 오류 -50.)"
+    let formatted=UserFacingText.errorBody(stock)
+    precondition(formatted == "작업을 완료할 수 없습니다.\n(OSStatus 오류 -50.)")
+    precondition(UserFacingText.errorBody(formatted)==formatted,"formatting is idempotent")
+    precondition(UserFacingText.errorBody("권한이 없기 때문에 해당 파일을 저장할 수 없습니다.") == "권한이 없기 때문에\n해당 파일을 저장할 수 없습니다.")
+    precondition(UserFacingText.errorBody("Different localized error (13)")=="Different localized error (13)")
+    let cause=NSError(domain:NSPOSIXErrorDomain,code:13)
+    let original=NSError(domain:NSOSStatusErrorDomain,code:-50,userInfo:[
+        NSLocalizedDescriptionKey:stock,NSLocalizedRecoverySuggestionErrorKey:"다시 시도해 주세요.",
+        NSUnderlyingErrorKey:cause,"context":"preserved"])
+    let shown=UserFacingText.updaterError(original)
+    precondition(shown.domain==original.domain && shown.code==original.code)
+    precondition(shown.userInfo[NSUnderlyingErrorKey] as? NSError === cause && shown.userInfo["context"] as? String == "preserved")
+    precondition(shown.localizedRecoverySuggestion==formatted+"\n\n다시 시도해 주세요.")
+    precondition(original.localizedDescription==stock && original.localizedRecoverySuggestion=="다시 시도해 주세요.","original error remains untouched")
+    let noUpdate=NSError(domain:"SUSparkleErrorDomain",code:1001,userInfo:[
+        NSLocalizedDescriptionKey:"현재 최신 버전을 사용 중입니다!",NSLocalizedRecoverySuggestionErrorKey:"현재 버전을 계속 사용하세요.","appcast":"preserved"])
+    let noUpdateShown=UserFacingText.updateNotFound(noUpdate)
+    precondition(noUpdateShown.localizedDescription=="현재 최신 버전을 사용 중입니다")
+    precondition(noUpdateShown.domain==noUpdate.domain && noUpdateShown.code==noUpdate.code && noUpdateShown.localizedRecoverySuggestion==noUpdate.localizedRecoverySuggestion && noUpdateShown.userInfo["appcast"] as? String == "preserved")
+    print("PASS: UI error reflow preserves original domains, codes, causes and recovery metadata")
+}
 // Out-of-order readiness callbacks must not restore a warning from the previous
 // collection state. Check the real menu item without reopening a menu or taps.
 do {

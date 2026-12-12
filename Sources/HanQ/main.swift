@@ -993,7 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         } catch {
             let alert = NSAlert()
             alert.messageText = "자동 실행 설정을 변경하지 못했어요"
-            alert.informativeText = error.localizedDescription
+            alert.informativeText = UserFacingText.errorBody(error.localizedDescription)
             alert.runModal()
         }
         refreshLaunchAtLogin()
@@ -1255,7 +1255,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             refreshStatus()
             let alert = NSAlert()
             alert.messageText = "Caps Lock 설정을 변경하지 못했어요"
-            alert.informativeText = error.localizedDescription
+            alert.informativeText = UserFacingText.errorBody(error.localizedDescription)
             alert.runModal()
         }
     }
