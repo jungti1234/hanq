@@ -214,6 +214,11 @@ do {
     check(partial.frames.map(\.sequence) == post.frames.map(\.sequence) &&
           partial.capturePreservation?.requests.first?.requestID == post.capturePreservation?.requests.first?.requestID &&
           partial.coverage?.frames == post.coverage?.frames && strict(partial), "post identity and observations survive pressure")
+    var denied = partial
+    denied.capturePreservation?.endedForStorageAccess = true
+    check(strict(denied), "permission and metadata limits are independent")
+    denied.capturePreservation?.endedForLowSpace = true
+    check(!strict(denied), "the two cutoff reasons are exclusive")
     var cutoff = partial
     cutoff.capturePreservation?.endedForLowSpace = true
     check(strict(cutoff), "an early low space stop and the metadata limit can coexist")

@@ -428,10 +428,38 @@ func verifyLowSpace() throws {
     check(trace.enabled && trace.sharedStatsForTest()?.pendingBytes == 0, "explicit restart drains preserved phases exactly once")
     disk.fail(true, code:EACCES)
     trace.mark(); trace.flush()
-    check(trace.enabled && health(trace).activeIssues.first?.cause == .permission, "access denial retains its independent recovery policy")
+    wait { !trace.enabled }
+    trace.flush()
+    let accessStop = health(trace)
+    check(accessStop.activeIssues.contains { $0.cause == .permission && $0.retry == .stopped },
+          "access denial stops retries without a space warning")
+    check(accessStop.space?.stoppedForAccess == true && accessStop.space?.stopID == 3 &&
+          !accessStop.manualCaptureAvailable && accessStop.pendingWrites, "permission cutoff preserves the active manual request")
+    check(accessStop.notice?.title.contains("권한") == true &&
+          accessStop.problemSummary?.action.contains("2GB") == false, "permission notice names the recovery step")
+    let calls = disk.calls
+    trace.mark()
+    trace.captureForTest(.axDelay)
+    trace.flush()
+    let pending = try review("permission-pending")
+    check(pending.pendingExport?.captures.count == 2 && disk.calls == calls, "only the original pair is exportable")
+    let pendingFiles = try pending.files(selected: pending.pendingIncidentIDs, environment: environment, allPending: true)
+    let accessArchive = try DiagnosticReviewArchive(files: pendingFiles)
+    check(accessArchive.warningMessage?.contains("저장 권한") == true ||
+          pendingFiles[0].readableText.contains("저장 권한"), "permission cutoff in export")
+    check(!makeGuard().launch(true), "relaunch never silently resumes after access denial")
+    enable()
+    check(!trace.enabled && !preferences.bool(forKey: InputIncidentPreferences.key),
+          "a second failed write test cannot resume capture")
     disk.fail(false)
-    trace.finishCaptureWindowsForTest(); trace.flush()
+    RunLoop.current.run(until:Date().addingTimeInterval(2.2))
+    trace.flush()
+    check(!trace.enabled && trace.sharedStatsForTest()?.saved == 4 &&
+          health(trace).space?.stopID == 3, "restoration does not auto-drain or repeat the alert")
+    enable()
     wait { trace.sharedStatsForTest()?.saved == 6 }
+    check(trace.enabled && trace.sharedStatsForTest()?.pendingBytes == 0 &&
+          !preferences.bool(forKey: DiagnosticSpaceGuard.accessKey), "explicit restart recovers the pair once")
     trace.stopAndFlush()
     setBytes(boundary - 1)
     let cold = makeGuard()
@@ -446,5 +474,57 @@ func verifyLowSpace() throws {
     }
 }
 try verifyLowSpace()
+
+func verifyActualDenial() throws {
+    let suite = "HanQ.DenialTest." + UUID().uuidString
+    let prefs = UserDefaults(suiteName:suite)!
+    defer { prefs.removePersistentDomain(forName:suite) }
+    let dir = root.appendingPathComponent("permission-cutoff-test")
+    try fm.createDirectory(at:dir,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    let detail = dir.appendingPathComponent(DiagnosticSharedStore.directoryName)
+    let guardPolicy = DiagnosticSpaceGuard(defaults:prefs, pathAllowsWrite:{ DiagnosticSpaceGuard.pathAllowsWrite(dir) }) { 2_000_000_000 }
+    let trace = InputIncidentTrace(destination:dir,diskSpace:guardPolicy,persistentOwnership:true)
+    trace.flush()
+    trace.mark()
+    trace.finishCaptureWindowsForTest()
+    trace.flush()
+    check(trace.sharedStatsForTest()?.saved == 2, "healthy manual pair")
+    let original = try fm.contentsOfDirectory(at:detail,includingPropertiesForKeys:nil).filter{DiagnosticSharedStore.validName($0.lastPathComponent)}
+    let bytes = try original.map{try Data(contentsOf:$0)}
+    guard chmod(detail.path,0o500)==0 else { fatalError("test access restriction") }
+    defer { _ = chmod(detail.path,0o700) }
+    trace.captureForTest(.axDelay)
+    trace.flush()
+    wait { !trace.enabled }
+    trace.flush()
+    let first = health(trace)
+    check(first.space?.stopID==1 && first.space?.stoppedForAccess==true && first.space?.canEnable==false,
+          "actual access denial suspends collection and locks the control")
+    check(first.activeIssues.contains{$0.cause == .permission && $0.retry == .stopped},
+          "real permission cause and stopped retry")
+    let frozen = trace.sharedStatsForTest()!
+    for _ in 0..<5 { trace.mark();trace.captureForTest(.axDelay) }
+    trace.flush()
+    check(frozen.submitted == 4 && trace.sharedStatsForTest()?.submitted == 4,
+          "do not grow either pending queue while stopped")
+    var done=false
+    trace.setCollectionEnabled(true){done=true}
+    wait{done}
+    check(!trace.enabled && health(trace).space?.stopID==1,"disabled control cannot be bypassed")
+    check(chmod(detail.path,0o700)==0,"restore temporary directory access")
+    trace.checkDiskSpaceForTest()
+    trace.flush()
+    check(!trace.enabled && health(trace).space?.canEnable==true && trace.sharedStatsForTest()?.saved==2,
+          "permission restoration alone cannot resume or drain")
+    done=false
+    trace.setCollectionEnabled(true){done=true}
+    wait{done && trace.enabled && trace.sharedStatsForTest()?.saved==4}
+    trace.flush()
+    check(try original.map{try Data(contentsOf:$0)} == bytes, "saved captures are unchanged")
+    check(trace.sharedStatsForTest()?.pendingBytes==0,"resume restores both phases exactly once")
+    trace.stopAndFlush()
+}
+try verifyActualDenial()
+
 
 print("PASS \(checks) current warning, manual completion/retry/cancel, export omissions and exact error/ZIP preservation; synthetic I/O failures, no input hooks")

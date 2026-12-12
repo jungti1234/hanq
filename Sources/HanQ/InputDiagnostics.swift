@@ -136,10 +136,11 @@ struct OperationalFailure:Error,Codable,Hashable {
 }
 // One guard per production destination, shared by the capture writer and all
 // three journal lanes. Only the storage queue samples disk capacity. Writers
-// can close admission immediately on ENOSPC without waiting for the next tick.
+// can close admission immediately on space or access errors.
 final class DiagnosticSpaceGuard {
     static let minimumBytes: UInt64 = 2_000_000_000
     static let stoppedKey = "inputIncidentStoppedForLowSpace"
+    static let accessKey = "inputIncidentStoppedForStorageAccess"
     struct State: Equatable {
         var suspended = false
         var low = false
@@ -147,33 +148,64 @@ final class DiagnosticSpaceGuard {
         var stopID = 0
         var incomplete = false
         var shortened = false
-        var canEnable: Bool { !low && !finishing }
+        var stoppedForAccess = false
+        var accessUnavailable = false
+        var canEnable: Bool { !low && !accessUnavailable && !finishing }
+        var instruction: String {
+            if low && accessUnavailable { return "저장 권한을 확인하고 여유 공간을 2GB 이상 확보해 주세요" }
+            if low { return "여유 공간을 2GB 이상 확보해 주세요" }
+            if accessUnavailable { return "진단 폴더의 쓰기 권한을 확인해 주세요" }
+            return "진단 기록을 다시 켤 수 있습니다"
+        }
     }
 
     private let capacity: () -> UInt64?
+    private let pathAllowsWrite: () -> Bool
     private let defaults: UserDefaults
     private let lock = NSLock()
     private var frozen = false
     private var failed = false
+    private var accessFailed = false
     private var closing = false
     private var wake: (() -> Void)?
     // The following state is owned by the storage queue after initialization.
     private(set) var state = State()
 
-    init(defaults: UserDefaults, capacity: @escaping () -> UInt64?) {
+    init(defaults: UserDefaults, pathAllowsWrite: @escaping () -> Bool = { true },
+         capacity: @escaping () -> UInt64?) {
+        self.pathAllowsWrite = pathAllowsWrite
         self.defaults = defaults
         self.capacity = capacity
         state.suspended = defaults.bool(forKey: Self.stoppedKey)
+        state.stoppedForAccess = defaults.bool(forKey: Self.accessKey)
+        state.suspended = state.suspended || state.stoppedForAccess
         frozen = state.suspended
     }
 
     convenience init(directory: URL) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        self.init(defaults: .standard) {
+        self.init(defaults: .standard, pathAllowsWrite: { Self.pathAllowsWrite(directory) }) {
             let volumes = [home, directory].map(Self.freeBytes)
             if let minimum = volumes.compactMap({ $0 }).min(), minimum < Self.minimumBytes { return minimum }
             return volumes.allSatisfy { $0 != nil } ? volumes.compactMap { $0 }.min() : nil
         }
+    }
+
+    // Never write to a disabled destination from a timer or menu refresh.
+    // The explicit restart also checks the real writers before turning on.
+    static func pathAllowsWrite(_ directory: URL) -> Bool {
+        let shared = directory.appendingPathComponent(DiagnosticSharedStore.directoryName)
+        for candidate in [shared, directory] {
+            var url = candidate
+            var info = stat()
+            while lstat(url.path, &info) != 0 {
+                guard errno == ENOENT, url.path != "/" else { return false }
+                url.deleteLastPathComponent()
+            }
+            guard info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid(),
+                  access(url.path, R_OK | W_OK | X_OK) == 0 else { return false }
+        }
+        return true
     }
 
     // New diagnostic directories may not exist yet. Never create a file to
@@ -192,23 +224,29 @@ final class DiagnosticSpaceGuard {
 
     var blocksWrites: Bool {
         lock.lock(); defer { lock.unlock() }
-        return frozen || failed
+        return frozen || failed || accessFailed
     }
 
     var blocksAdmission: Bool {
         lock.lock(); defer { lock.unlock() }
-        return closing || frozen || failed
+        return closing || frozen || failed || accessFailed
     }
 
     func observeFailure(_ body: @escaping () -> Void) {
-        lock.lock(); wake = body; lock.unlock()
+        lock.lock()
+        wake = body
+        let missed = failed || accessFailed
+        lock.unlock()
+        if missed { body() }
     }
 
-    func report(_ failure: OperationalFailure) {
-        guard DiagnosticStorageIssue(component: .detail, failure: failure, retry: .stopped).cause == .space else { return }
+    func report(_ failure: OperationalFailure, checkAccess: Bool = true) {
+        let cause = DiagnosticStorageIssue(component: .detail, failure: failure, retry: .stopped).cause
+        let denied = checkAccess && failure.domain != .policy && cause == .permission
+        guard cause == .space || denied else { return }
         lock.lock()
-        let notify = failed ? nil : wake
-        failed = true
+        let notify = (denied ? accessFailed : failed) ? nil : wake
+        if denied { accessFailed = true } else { failed = true }
         lock.unlock()
         notify?()
     }
@@ -219,9 +257,15 @@ final class DiagnosticSpaceGuard {
         let bytes = capacity()
         lock.lock()
         let full = failed
-        if frozen { failed = false }
+        let denied = accessFailed
+        if frozen { failed = false; accessFailed = false }
         lock.unlock()
         state.low = full || (bytes.map { $0 < Self.minimumBytes } ?? state.low)
+        if denied {
+            state.stoppedForAccess = true
+            defaults.set(true, forKey: Self.accessKey)
+        }
+        state.accessUnavailable = denied || (state.stoppedForAccess && !pathAllowsWrite())
     }
 
     func launch(_ requested: Bool) -> Bool {
@@ -249,14 +293,17 @@ final class DiagnosticSpaceGuard {
         state.shortened = shortened
     }
 
-    func beginManually() -> Bool {
+    func beginManually(verifyAccess: () -> Bool = { false }) -> Bool {
         sample()
         guard state.canEnable else { return false }
+        if state.stoppedForAccess && !verifyAccess() { return false }
         lock.lock()
-        guard !failed else { lock.unlock(); return false }
+        guard !failed && !accessFailed else { lock.unlock(); return false }
         frozen = false
         lock.unlock()
         state.suspended = false
+        state.stoppedForAccess = false
+        defaults.removeObject(forKey: Self.accessKey)
         state.incomplete = false
         state.shortened = false
         defaults.set(true, forKey: InputIncidentPreferences.key)
@@ -1377,6 +1424,7 @@ final class InputIncidentTrace {
         let deferred:Bool;let requests:[CaptureRequest]
         let postCapacity:Int;let postOmittedFrames:Int;let closed:Bool;let closedMilliseconds:Int?;let endedOnShutdown:Bool
         var endedForLowSpace: Bool? = nil
+        var endedForStorageAccess: Bool? = nil
         var postMetadataLimited: Bool? = nil
     }
     struct CaptureBacklog:Codable {
@@ -1507,6 +1555,7 @@ final class InputIncidentTrace {
         var post:[DiagnosticPackedFrame]=[];var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
         var closedMilliseconds:Int?;var endedOnShutdown=false
         var endedForLowSpace: Bool?
+        var endedForStorageAccess: Bool?
         var postMetadataLimited = false
         init(_ before:Capture,_ request:CaptureRequest,deferred:Bool,generation:Int32,postMetadataReservation:Int){
             trigger = before.trigger
@@ -1673,11 +1722,12 @@ final class InputIncidentTrace {
         guard let space = diskSpace, !space.state.finishing else { return }
         let previous = space.state
         space.sample()
-        guard space.state.low, !space.state.suspended else {
+        guard space.state.low || space.state.stoppedForAccess, !space.state.suspended else {
             if previous != space.state { storageObserver?() }
             return
         }
         let generation = gate.generation
+        let accessDenied = space.state.stoppedForAccess
         space.stop(notify: generation > 0)
         finishingGeneration = generation > 0 ? generation : nil
         _ = gate.pause()
@@ -1687,7 +1737,7 @@ final class InputIncidentTrace {
         decisionQueue.async { [self] in
             let shortened = windows.values.contains { !$0.closed }
             let overflow = capturePostOverflow
-            finishCaptureWindowsForQuit(lowSpace: true)
+            finishCaptureWindowsForQuit(lowSpace: !accessDenied, storageAccess: accessDenied)
             // Frozen payloads have their own leases. Release the live history.
             lock.lock()
             clearObservationHistory(active: false)
@@ -1733,7 +1783,9 @@ final class InputIncidentTrace {
             guard gate.generation==paused else{DispatchQueue.main.async{completion?()};return}
             storage?.withdrawReadiness()
             storageCheckDelay = 1
-            if active, let diskSpace, !diskSpace.beginManually() {
+            if active, let diskSpace, !diskSpace.beginManually(verifyAccess: {
+                storage?.verifyReadiness().ready == true && sharedStore?.verifyRestartAccess() == true
+            }) {
                 checkDiskSpace()
                 DispatchQueue.main.async { completion?() }
                 return
@@ -1922,7 +1974,7 @@ final class InputIncidentTrace {
             guard gate.generation==generation else{manual?.finish(.incomplete);return}
             collectDecisionOverflow();collectCaptureOverflow();let counters=collectObservationCounters()
             withObservation(.capture,.main,reason.rawValue%8,observedAt:time,enqueuedAt:enqueued){timing in
-                guard gate.generation==generation else{manual?.finish(.incomplete);return}
+                guard gate.generation==generation, diskSpace?.blocksAdmission != true else{manual?.finish(.incomplete);return}
                 mergeObservationCounters(counters)
                 let (identifier,origin)=reference.map{eventIdentity($0)} ?? (0,0)
                 var request=CaptureRequest(trigger:reason.rawValue,milliseconds:Int(max(0,time-self.origin)*1000),afterSequence:sequence,lane:lane.rawValue,detail:detail,event:identifier,inputOrigin:origin)
@@ -1979,7 +2031,7 @@ final class InputIncidentTrace {
         }
     }
     private func preservation(_ window:CaptureWindow)->CapturePreservation {
-        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown,endedForLowSpace:window.endedForLowSpace)
+        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown,endedForLowSpace:window.endedForLowSpace,endedForStorageAccess:window.endedForStorageAccess)
     }
     private func scheduleClose(_ window:CaptureWindow){
         window.revision+=1
@@ -2541,12 +2593,13 @@ final class InputIncidentTrace {
         _ = OSAtomicCompareAndSwap32Barrier(1,0,&preparingQuit)
         queue.async{[self] in storageObserver?()}
     }
-    private func finishCaptureWindowsForQuit(lowSpace:Bool=false){
+    private func finishCaptureWindowsForQuit(lowSpace:Bool=false, storageAccess:Bool=false){
         lock.lock();defer{lock.unlock()}
         preservePreviousFrame()
         for window in windows.values.sorted(by:{$0.incident<$1.incident}) where !window.submitted {
             if !window.closed {
-                window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown = !lowSpace
+                window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown = !lowSpace && !storageAccess
+                if storageAccess { window.endedForStorageAccess = true }
                 if lowSpace { window.endedForLowSpace = true }
                 window.after=snapshot(window.trigger,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:window.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             }
@@ -3376,8 +3429,9 @@ struct DiagnosticStorageHealth {
     }
     var notice:DiagnosticStorageNotice? {
         if let space, space.suspended {
-            return DiagnosticStorageNotice(title:"저장 공간 부족으로 진단 기록 중단",
-                detail:space.canEnable ? "진단 기록을 다시 켤 수 있습니다":"여유 공간을 2GB 이상 확보해 주세요",needsDetails:true)
+            return DiagnosticStorageNotice(
+                title: space.stoppedForAccess ? "저장 권한 문제로 진단 기록 중단" : "저장 공간 부족으로 진단 기록 중단",
+                detail: space.instruction, needsDetails: true)
         }
         let all=activeIssues;guard let first=all.first else{return nil}
         let sameCause=all.allSatisfy{$0.cause==first.cause}
@@ -3395,8 +3449,14 @@ struct DiagnosticStorageHealth {
     var menuMessage:String?{notice?.message}
     var problemSummary:DiagnosticStorageProblemSummary? {
         if let space, space.suspended {
-            let action = space.canEnable ? "필요하면 메뉴에서 진단 기록을 다시 켜세요." :
-                "여유 공간을 2GB 이상 확보한 뒤 메뉴에서 진단 기록을 다시 켜세요."
+            let action: String
+            if space.stoppedForAccess {
+                action = space.low ? "진단 폴더의 쓰기 권한과 2GB 이상의 여유 공간을 확인한 뒤 메뉴에서 진단 기록을 다시 켜세요." :
+                    "진단 폴더의 쓰기 권한을 확인한 뒤 메뉴에서 진단 기록을 다시 켜세요."
+            } else {
+                action = space.canEnable ? "필요하면 메뉴에서 진단 기록을 다시 켜세요." :
+                    "여유 공간을 2GB 이상 확보한 뒤 메뉴에서 진단 기록을 다시 켜세요."
+            }
             let result = space.incomplete || pendingWrites ?
                 "저장하지 못한 기록이 있습니다. 기존에 저장한 기록은 유지됩니다." :
                 (space.shortened ? "진행 중이던 기록은 중단 시점까지 저장했습니다. 기존 기록은 유지됩니다." :
@@ -3419,6 +3479,9 @@ struct DiagnosticStorageHealth {
     }
     var detailMessage:String {
         if let space, space.suspended, activeIssues.isEmpty {
+            if space.stoppedForAccess {
+                return "진단 기록 수집과 자동 저장 재시도를 중단했습니다. 다시 켤 때 진단 폴더에 쓸 수 있는지 확인합니다."
+            }
             return "진단 기록 수집과 자동 저장 재시도를 중단했습니다. 다시 시작하려면 여유 공간이 2GB 이상 필요합니다."
         }
         let formatter=DateFormatter();formatter.dateStyle = .short;formatter.timeStyle = .medium

@@ -238,8 +238,10 @@ struct RecorderCapturePreservation:Codable {
     let deferred:Bool;let requests:[RecorderCaptureRequest];let postCapacity:Int;let postOmittedFrames:Int;let closed:Bool
     let closedMilliseconds:Int?;let endedOnShutdown:Bool
     var endedForLowSpace: Bool? = nil
+    var endedForStorageAccess: Bool? = nil
     var postMetadataLimited: Bool? = nil
     var valid:Bool{!requests.isEmpty && requests.count<=32 && requests.allSatisfy{$0.valid} && (1...65536).contains(postCapacity) && postOmittedFrames>=0 && (closed == (closedMilliseconds != nil)) && (closedMilliseconds ?? 0)>=0 && (!endedOnShutdown || closed) &&
+        (endedForStorageAccess == nil || (closed && !endedOnShutdown && endedForStorageAccess == true && endedForLowSpace == nil)) &&
         (endedForLowSpace == nil || (closed && !endedOnShutdown && endedForLowSpace == true)) &&
         (postMetadataLimited == nil || (closed && postMetadataLimited == true))}
 }
@@ -323,7 +325,7 @@ struct RecorderTrace: Codable {
         }
         if let raw=object["applicationInfo"], DiagnosticApplicationSnapshot.parse(raw)==nil {throw RecorderError.invalidTrace}
         if let value=object["capturePreservation"] {
-            guard let v=value as? [String:Any],Set(v.keys).subtracting(["closedMilliseconds","postMetadataLimited","endedForLowSpace"])==Set(["deferred","requests","postCapacity","postOmittedFrames","closed","endedOnShutdown"]),let requests=v["requests"] as? [[String:Any]],requests.allSatisfy({Set($0.keys).subtracting(["requestID"])==Set(["trigger","milliseconds","afterSequence","lane","detail","event","inputOrigin"])}) else{throw RecorderError.invalidTrace}
+            guard let v=value as? [String:Any],Set(v.keys).subtracting(["closedMilliseconds","postMetadataLimited","endedForLowSpace","endedForStorageAccess"])==Set(["deferred","requests","postCapacity","postOmittedFrames","closed","endedOnShutdown"]),let requests=v["requests"] as? [[String:Any]],requests.allSatisfy({Set($0.keys).subtracting(["requestID"])==Set(["trigger","milliseconds","afterSequence","lane","detail","event","inputOrigin"])}) else{throw RecorderError.invalidTrace}
         }
         if let value=object["captureBacklog"] {
             guard let v=value as? [String:Any],Set(v.keys)==RecorderCaptureBacklog.keys else{throw RecorderError.invalidTrace}

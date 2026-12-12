@@ -219,7 +219,8 @@ def capture_coverage(value):
 
 def capture_preservation(value):
     keys={'deferred','requests','postCapacity','postOmittedFrames','closed','endedOnShutdown'}
-    if not isinstance(value,dict) or set(value)-{'closedMilliseconds','postMetadataLimited','endedForLowSpace'}!=keys:raise ValueError('invalid capture preservation')
+    if not isinstance(value,dict) or set(value)-{'closedMilliseconds','postMetadataLimited','endedForLowSpace','endedForStorageAccess'}!=keys:raise ValueError('invalid capture preservation')
+    if 'endedForStorageAccess' in value and (value['endedForStorageAccess'] is not True or value['closed'] is not True or value['endedOnShutdown'] is not False or 'endedForLowSpace' in value):raise ValueError('invalid storage access closure')
     if 'endedForLowSpace' in value and (value['endedForLowSpace'] is not True or value['closed'] is not True or value['endedOnShutdown'] is not False):raise ValueError('invalid low space closure')
     if 'postMetadataLimited' in value and (value['postMetadataLimited'] is not True or value['closed'] is not True):raise ValueError('invalid post metadata limit')
     if any(type(value[k]) is not bool for k in ['deferred','closed','endedOnShutdown']) or type(value['postCapacity']) is not int or not 1<=value['postCapacity']<=65536 or type(value['postOmittedFrames']) is not int or value['postOmittedFrames']<0:raise ValueError('invalid capture preservation bounds')

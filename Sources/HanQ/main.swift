@@ -121,8 +121,12 @@ final class DiagnosticStorageProblemController:NSObject,NSWindowDelegate {
     func update(_ health:DiagnosticStorageHealth,show:Bool=false,notify:Bool=false){
         guard let value=health.problemSummary else{dismiss();return}
         if (show || notify) && !isVisible{detailsExpanded=false}
-        titleLabel.stringValue = health.space?.suspended == true ?
-            "저장 공간 부족으로 진단 기록을 중단했어요" : UserFacingText.storageProblemTitle
+        if let space = health.space, space.suspended {
+            titleLabel.stringValue = space.stoppedForAccess ?
+                "저장 권한 문제로 진단 기록을 중단했어요" : "저장 공간 부족으로 진단 기록을 중단했어요"
+        } else {
+            titleLabel.stringValue = UserFacingText.storageProblemTitle
+        }
         summary=value;causeLabel.stringValue=value.cause;actionLabel.stringValue=value.action;retryLabel.stringValue=value.retry
         message=health.detailMessage;textView.string=message
         layoutContent()
@@ -1211,7 +1215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputDiagnosticsItem.state=changingInputDiagnostics ? .mixed:(InputIncidentTrace.shared.enabled ? .on:.off)
         inputDiagnosticsItem.isEnabled = !changingInputDiagnostics && diagnosticSpace.canEnable
         inputDiagnosticsItem.toolTip = diagnosticSpace.canEnable ?
-            "재실행·재부팅 후에도 설정을 유지합니다. 끄면 수집을 중단하고 기존 기록은 보존합니다." : "여유 공간을 2GB 이상 확보해 주세요."
+            "재실행·재부팅 후에도 설정을 유지합니다. 끄면 수집을 중단하고 기존 기록은 보존합니다." : diagnosticSpace.instruction + "."
         inputIncidentItem.isEnabled = !diagnosticSpace.suspended && InputIncidentTrace.shared.enabled && !changingInputDiagnostics && diagnosticManualCaptureAvailable
         inputIncidentItem.toolTip=diagnosticManualCaptureAvailable ? "최근 입력 처리 상태를 로컬에 저장합니다. 입력 본문·키 값·클립보드는 저장하지 않습니다.":"현재 새 문제 기록을 받아둘 수 없습니다."
         inputDiagnosticExportItem.isEnabled=hasDiagnosticLogs && !changingInputDiagnostics

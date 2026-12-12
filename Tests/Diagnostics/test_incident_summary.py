@@ -95,6 +95,12 @@ class IncidentSummaryTests(unittest.TestCase):
         limited=dict(preserved, postMetadataLimited=True)
         self.assertTrue(summary.capture_preservation(limited)["postMetadataLimited"])
         for base in [preserved, limited]:
+            denied=dict(base, endedForStorageAccess=True)
+            self.assertTrue(summary.capture_preservation(denied)["endedForStorageAccess"])
+            for invalid in [dict(denied, endedForStorageAccess=1), dict(denied, endedOnShutdown=True),
+                            dict(denied, endedForLowSpace=True), dict(denied, closed=False)]:
+                with self.assertRaises(ValueError):
+                    summary.capture_preservation(invalid)
             cutoff=dict(base, endedForLowSpace=True)
             self.assertTrue(summary.capture_preservation(cutoff)["endedForLowSpace"])
             for invalid in [dict(cutoff, endedForLowSpace=1), dict(cutoff, endedOnShutdown=True),

@@ -247,9 +247,9 @@ final class DiagnosticSharedStore {
     var stats:Stats {lock.lock();defer{lock.unlock()};var s=counters;s.pendingBytes=(pending?.bytes ?? 0)+(pending?.metadataPending?.bytes ?? 0)+waitingBytes;s.cachedFrameBytes=cache.values.reduce(0){$0+$1.packet.accountedBytes+128};return s}
     var lastCaptureIncident:Int {lock.lock();defer{lock.unlock()};return records.values.filter{($0.header.role ?? 0)==0}.map{$0.header.incident}.max() ?? 0}
     static func validName(_ name:String)->Bool {name.hasPrefix("shared-") && name.hasSuffix(".hqdiag") && UUID(uuidString:String(name.dropFirst(7).dropLast(7))) != nil}
-    private func fail(_ error:Error){
+    private func fail(_ error:Error, checkingSource: Bool = true){
         let failure=(error as? OperationalFailure) ?? OperationalFailure.capture(error,stage:.storageWrite)
-        space?.report(failure)
+        space?.report(failure, checkAccess: checkingSource)
         counters.failures+=1;counters.lastFailure=failure
         failureMilliseconds=Int64(clock()*1000)
         if !DiagnosticStorageRecovery.transient(failure),failure.domain != .cocoa{blocked=true}
@@ -415,8 +415,26 @@ final class DiagnosticSharedStore {
             try prune(dir);counters.lastFailure=nil;return true
         }catch{fail(error);return false}
     }
-    // Only after a failure with no queued payload. Healthy timer ticks never
-    // write probes. Use the same injected writer and preserve unrelated files.
+    // Only a user-requested restart may probe a suspended writer. A menu
+    // refresh, a review and the retry timer never create files to check access.
+    func verifyRestartAccess() -> Bool {
+        lock.lock(); defer { lock.unlock() }
+        guard !blocked else { return false }
+        do {
+            let fd = try DiagnosticOwnedIO.directory(directory)
+            defer { close(fd) }
+            var info = stat()
+            guard fstat(fd, &info) == 0 else { return false }
+            if let old = directoryIdentity, old.st_dev != info.st_dev || old.st_ino != info.st_ino { return false }
+            try verifyRecoveryWrite(fd)
+            return true
+        } catch {
+            fail(error)
+            return false
+        }
+    }
+
+    // Verify a fresh file without replacing any pending payload.
     private func verifyRecoveryWrite(_ dir:Int32)throws {
         let name=".storage-check-"+UUID().uuidString
         let fd=openat(dir,name,O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)
@@ -584,7 +602,7 @@ final class DiagnosticSharedStore {
         defer{try? FileManager.default.removeItem(at:staging)}
         var copied=false
         do{try request.check();try copySnapshot(into:staging,request:request);copied=true}
-        catch{try request.check();fail(error);result.unavailableSources.append("shared")}
+        catch{try request.check();fail(error, checkingSource: false);result.unavailableSources.append("shared")}
         if copied {
             for file in try FileManager.default.contentsOfDirectory(at:staging,includingPropertiesForKeys:nil){
                 try request.check()

@@ -136,6 +136,17 @@ do {
     replies.removeFirst()(.init(readiness:.unavailable,missingWrites:0,collectionEnabled:false,manualCaptureAvailable:false,space:recovered))
     settle()
     precondition(app.inputDiagnosticsItem.isEnabled && !app.inputIncidentItem.isEnabled && presented.count == 2)
+    let deniedState = DiagnosticSpaceGuard.State(suspended: true, stopID: 2, stoppedForAccess: true, accessUnavailable: true)
+    for _ in 0..<3 {
+        app.refreshDiagnosticLogAvailability()
+        replies.removeFirst()(.init(readiness: .unavailable, missingWrites: 0, collectionEnabled: false,
+                                   manualCaptureAvailable: false, space: deniedState))
+        settle()
+        precondition(!app.inputDiagnosticsItem.isEnabled && !app.inputIncidentItem.isEnabled)
+        precondition(app.diagnosticStorageNoticeView.detailLabel.stringValue.contains("권한"))
+        precondition(app.inputDiagnosticsItem.toolTip?.contains("2GB") == false)
+    }
+    precondition(presented.count == 3, "one separate access-denied alert")
     app.refreshDiagnosticLogAvailability()
     replies.removeFirst()(.init(readiness:.ready,missingWrites:0))
     settle()

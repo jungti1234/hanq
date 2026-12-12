@@ -661,6 +661,9 @@ final class DiagnosticReviewSnapshot {
             if preservation["postMetadataLimited"] as? Bool == true {
                 coverage.append(.init(label:"부가 정보 제한",value:"메모리 한도로 일부 상태 기준값, 앱 정보 또는 누적 통계가 생략됐습니다."))
             }
+            if preservation["endedForStorageAccess"] as? Bool == true {
+                coverage.append(.init(label: "중단 사유", value: "저장 권한 문제로 후속 기록 구간이 짧아졌습니다."))
+            }
             if preservation["endedForLowSpace"] as? Bool == true {
                 coverage.append(.init(label: "중단 사유", value: "저장 공간 부족으로 후속 기록 구간이 짧아졌습니다."))
             }
@@ -839,6 +842,7 @@ final class DiagnosticReviewSnapshot {
         if let p=value["capturePreservation"] as? [String:Any],phase==1 {
             if (integer(p["postOmittedFrames"]) ?? 0)>0{result.append("선택한 기록에 용량 제한으로 담지 못한 후속 관측이 있습니다.")}
             if p["postMetadataLimited"] as? Bool == true { result.append("메모리 한도로 후속 기록의 일부 상태 기준값, 앱 정보 또는 누적 통계가 생략됐습니다.") }
+            if p["endedForStorageAccess"] as? Bool == true { result.append("저장 권한 문제로 후속 기록 구간이 짧아진 항목이 있습니다.") }
             if p["endedForLowSpace"] as? Bool == true { result.append("저장 공간 부족으로 후속 기록 구간이 짧아진 항목이 있습니다.") }
             if p["endedOnShutdown"] as? Bool == true{result.append("앱 종료로 후속 기록 구간이 짧아진 항목이 있습니다.")}
         }
