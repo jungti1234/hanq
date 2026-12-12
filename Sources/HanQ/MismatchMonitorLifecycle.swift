@@ -5,13 +5,19 @@ extension MismatchRecoveryEngine {
     /// monitor may be rebuilt; an interrupted edit or retained input stays parked.
     func monitorTapFailed(_ kind:Int) {
         guard enabled else{return}
-        monitorRestartAllowed = !suspended && !recovering && !rollingBack &&
-            pending.isEmpty && retained.isEmpty && switchGate?.filter.consuming != true
+        if !suspended {
+            monitorRestartAllowed = !recovering && !rollingBack &&
+                pending.isEmpty && retained.isEmpty && switchGate?.filter.consuming != true
+        }
         suspended=true
         NSLog("입력 불일치 감시 중단: kind=%d recovering=%d retained=%d restart=%d",
               kind,recovering ? 1:0,retained.count+pending.count,monitorRestartAllowed ? 1:0)
         InputDiagnostics.shared.record("mismatch.monitor_tap_failed kind=\(kind) restart=\(monitorRestartAllowed)")
-        DispatchQueue.main.async{[weak self] in self?.suspend("tap_disabled")}
+        let epoch=recoveryEpoch
+        DispatchQueue.main.async{[weak self] in
+            guard let self,self.enabled,self.recoveryEpoch==epoch else{return}
+            self.suspend("tap_disabled")
+        }
     }
 
     func prepareIdleMonitorRestart()->Bool {

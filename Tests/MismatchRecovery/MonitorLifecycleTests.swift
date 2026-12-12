@@ -1,6 +1,56 @@
 import AppKit
 
+private func checkRepeatedMonitorInterruption(_ first: Int, _ second: Int, initiallyBusy: Bool) {
+    let controller = MismatchRecoveryController()
+    let engine = controller.engine
+    controller.active = true
+    controller.canRun = { true }
+    controller.permissionReady = { true }
+    controller.now = { 10 }
+    engine.enabled = true
+    engine.recovering = initiallyBusy
+    engine.testSource = { "com.apple.keylayout.ABC" }
+
+    var starts = 0
+    var posts = 0
+    controller.testStartMonitor = {
+        starts += 1
+        engine.enabled = true
+    }
+    engine.testPost = { _ in posts += 1 }
+    engine.monitorTapFailed(first)
+    probeTestCheck(engine.monitorRestartAllowed == !initiallyBusy)
+    engine.recovering = false
+    DispatchQueue.main.async { controller.tick() }
+    engine.monitorTapFailed(second)
+    probeTestCheck(engine.monitorRestartAllowed == !initiallyBusy)
+
+    var finished = false
+    DispatchQueue.main.async { finished = true }
+    let deadline = Date().addingTimeInterval(1)
+    while !finished && Date() < deadline {
+        RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+    }
+    probeTestCheck(finished && starts == (initiallyBusy ? 0 : 1))
+    probeTestCheck(engine.enabled == !initiallyBusy && engine.suspended == initiallyBusy)
+    probeTestCheck(posts == 0 && !engine.prepareIdleMonitorRestart())
+    if !initiallyBusy {
+        let key: CGKeyCode = 18
+        for down in [true, false] {
+            let event = CGEvent(keyboardEventSource: nil, virtualKey: key, keyDown: down)!
+            event.flags = []
+            let passed = engine.event(down ? .keyDown : .keyUp, event)
+            probeTestCheck(passed?.takeUnretainedValue() === event)
+            probeTestCheck(engine.heldKeys.contains(Int64(key)) == down)
+        }
+    }
+}
+
 func runMonitorLifecycleTests(){
+    for (first, second) in [(1, 2), (2, 1)] {
+        checkRepeatedMonitorInterruption(first, second, initiallyBusy: false)
+        checkRepeatedMonitorInterruption(first, second, initiallyBusy: true)
+    }
     for mode in ["idle","recovery","pending","retained","previous-park","switch-held"] {
         let p=MismatchRecoveryEngine();p.enabled=true
         let key=CGEvent(keyboardEventSource:nil,virtualKey:15,keyDown:true)!
