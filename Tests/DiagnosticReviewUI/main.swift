@@ -241,14 +241,32 @@ while hiddenSnapshot == nil && Date() < snapshotDeadline { RunLoop.current.run(u
 check(hiddenSnapshot != nil, "independent review of the stopped trace completes")
 let reference = try hiddenSnapshot!.get()
 check(reference.incidents.count == 1 && reference.incidents[0].complete, "stopped trace contains both phases of the marked incident")
-let expectedPaths = try reference.files(selected: [reference.incidents[0].id], environment: environment).filter { !$0.archiveOnly }.map(\.path)
+let expectedVisible = try reference.files(selected: [reference.incidents[0].id], environment: environment).filter { !$0.archiveOnly }
+let expectedPaths = expectedVisible.filter { !$0.sharedDependency }.map(\.path)
+let expectedDependencies = expectedVisible.filter(\.sharedDependency).map(\.path)
 let visiblePaths = (0..<hiddenFiles.numberOfRows).compactMap { row -> String? in
     guard let cell = hidden.tableView(hiddenFiles, viewFor: hiddenFiles.tableColumns[0], row: row) else { return nil }
     return descendants(cell).compactMap { ($0 as? NSTextField)?.toolTip }.first
 }
 let hiddenPreview = descendants(hidden.window!.contentView!).compactMap { $0 as? NSTextView }.first!
 check(hidden.hasRecords && hiddenPreview.string.contains("발생 전·후 모두 있음"), "hidden review presents both phases while collection is off")
-check(visiblePaths == expectedPaths, "hidden review lists exactly the selected files and their shared dependencies")
+check(visiblePaths == expectedPaths, "ordinary file rows retain their paths and order")
+let groupTitle = "함께 첨부되는 자료 \(expectedDependencies.count)개"
+let groups = (0..<hiddenFiles.numberOfRows).filter { row in
+    guard let cell = hidden.tableView(hiddenFiles, viewFor: hiddenFiles.tableColumns[0], row: row) else { return false }
+    return descendants(cell).compactMap { $0 as? NSTextField }.contains { $0.stringValue == groupTitle }
+}
+check(!expectedDependencies.isEmpty && groups.count == 1, "all required files appear in one counted group")
+guard let group = groups.first else { exit(1) }
+let disclosure = descendants(hidden.window!.contentView!).compactMap { $0 as? NSButton }.first { $0.accessibilityIdentifier() == "diagnosticSharedFilenames" }!
+hiddenFiles.selectRowIndexes(IndexSet(integer: group), byExtendingSelection: false)
+check(!disclosure.isHidden && !hiddenPreview.string.contains(".hqdiag"), "shared files start collapsed")
+disclosure.performClick(nil)
+check(disclosure.title == "파일 목록 숨기기" && expectedDependencies.allSatisfy { hiddenPreview.string.contains($0) }, "expanded filenames match the actual selected archive")
+hiddenFiles.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
+check(disclosure.isHidden, "ordinary documents keep their own preview")
+hiddenFiles.selectRowIndexes(IndexSet(integer: group), byExtendingSelection: false)
+check(disclosure.state == .off && !hiddenPreview.string.contains(".hqdiag"), "returning to the group collapses it")
 hidden.close()
 let cancelled = DiagnosticReviewController(environment: environment)
 let cancelledTable = descendants(cancelled.window!.contentView!).compactMap { $0 as? NSTableView }.first { $0.numberOfColumns == 1 }!

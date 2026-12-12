@@ -27,6 +27,51 @@ private final class DiagnosticReviewScrollView: NSScrollView {
     }
 }
 
+private enum DiagnosticPreviewRow {
+    case document(DiagnosticReviewFile)
+    case shared([String])
+
+    static func rows(for files: [DiagnosticReviewFile]) -> [Self] {
+        let visible = files.filter { !$0.archiveOnly }
+        let dependencies = visible.filter(\.sharedDependency).map(\.path)
+        var rows = [Self]()
+        var addedGroup = false
+        for file in visible {
+            if file.sharedDependency {
+                if !addedGroup {
+                    rows.append(.shared(dependencies))
+                    addedGroup = true
+                }
+            } else {
+                rows.append(.document(file))
+            }
+        }
+        return rows
+    }
+
+    var title: String {
+        switch self {
+        case .document(let file): return file.title
+        case .shared(let paths): return "함께 첨부되는 자료 \(paths.count)개"
+        }
+    }
+
+    func content(showNames: Bool) -> (text: String, document: DiagnosticReviewDocument?) {
+        switch self {
+        case .document(let file):
+            return (file.readableText, file.previewDocument)
+        case .shared(let paths):
+            let reason = DiagnosticReviewField(label: "내용", value: "선택한 기록을 복원하는 데 필요한 공통 자료입니다. 다른 사건과 공유하는 관측과 공통 정보가 포함되며 ZIP에 함께 저장됩니다.")
+            var sections = [DiagnosticReviewSection(title: "첨부 이유", fields: [reason])]
+            if showNames {
+                sections.append(.init(title: "파일 목록", fields: [.init(label: "파일", value: paths.joined(separator: "\n"))]))
+            }
+            let document = DiagnosticReviewDocument(title, sections)
+            return (document.readableText, document)
+        }
+    }
+}
+
 /// A standalone review window. It never creates input hooks or changes the
 /// diagnostic collection preference, and works while collection is OFF.
 final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NSTableViewDataSource, NSTableViewDelegate {
@@ -50,6 +95,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     private let selectionLabel = NSTextField(labelWithString: "선택한 기록 0/5건")
     private let statusLabel = NSTextField(labelWithString: "저장 중인 후속 기록을 기다리고 있습니다.")
     private let previewTitle = NSTextField(labelWithString: "미리보기")
+    private let filenamesButton = NSButton(title: "파일 목록 보기", target: nil, action: nil)
     private let saveButton = NSButton(title: "내보내기…", target: nil, action: nil)
     private let finderButton = NSButton(title: "Finder에서 보기", target: nil, action: nil)
     private let feedbackButton = NSButton(title: "피드백 열기", target: nil, action: nil)
@@ -70,7 +116,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
                         self.loadedPendingState = nil
                         self.archive = nil
                         self.saveButton.isEnabled = false
-                        self.visibleFiles.removeAll()
+                        self.clearPreview()
                         self.fileTable.reloadData()
                         self.statusLabel.stringValue = "현재 저장 대기 기록을 다시 확인하고 있습니다."
                         self.load(from: trace)
@@ -80,7 +126,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         }
     }
     private var visibleIncidents: [DiagnosticReviewIncident] = []
-    private var visibleFiles: [DiagnosticReviewFile] = []
+    private var previewRows: [DiagnosticPreviewRow] = []
     private let pendingOnly: Bool
     init(environment: DiagnosticReviewEnvironment, pendingOnly: Bool = false) {
         self.pendingOnly = pendingOnly
@@ -253,6 +299,13 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         let right = NSStackView(); right.orientation = .vertical; right.alignment = .leading; right.spacing = 8
         previewTitle.identifier = NSUserInterfaceItemIdentifier("diagnosticPreviewTitle")
         previewTitle.font = .systemFont(ofSize: 13, weight: .medium); right.addArrangedSubview(previewTitle)
+        filenamesButton.bezelStyle = .recessed
+        filenamesButton.setButtonType(.pushOnPushOff)
+        filenamesButton.target = self
+        filenamesButton.action = #selector(toggleFilenames)
+        filenamesButton.setAccessibilityIdentifier("diagnosticSharedFilenames")
+        filenamesButton.isHidden = true
+        right.addArrangedSubview(filenamesButton)
         textView.isEditable = false; textView.isSelectable = true; textView.isRichText = false
         textView.font = .systemFont(ofSize: 13)
         textView.textContainerInset = NSSize(width: 14, height: 12)
@@ -294,12 +347,14 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     }
 
     func numberOfRows(in tableView: NSTableView) -> Int {
-        tableView === recordTable ? visibleIncidents.count : visibleFiles.count
+        tableView === recordTable ? visibleIncidents.count : previewRows.count
     }
     func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
         if tableView === fileTable {
-            guard visibleFiles.indices.contains(row) else { return nil }
-            let field = label(visibleFiles[row].title); field.toolTip = visibleFiles[row].path; return cell(field)
+            guard previewRows.indices.contains(row) else { return nil }
+            let field = label(previewRows[row].title)
+            if case .document(let file) = previewRows[row] { field.toolTip = file.path }
+            return cell(field)
         }
         let incidents = visibleIncidents
         guard incidents.indices.contains(row) else { return nil }
@@ -340,7 +395,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
         let request = generation
         selectionLabel.stringValue = pendingOnly ? "대기 기록 전체 사본 · 내보내도 원본은 저장 대기에 남습니다." : "선택한 기록 \(selected.count)/\(DiagnosticReviewSnapshot.selectionLimit)건"
         recordTable.reloadData()
-        archive = nil; visibleFiles.removeAll(); savedURL = nil
+        archive = nil; clearPreview(); savedURL = nil
         finderButton.isHidden = true; feedbackButton.isHidden = true
         saveButton.isEnabled = false; fileTable.reloadData(); textView.string = ""
         previewTitle.stringValue = "미리보기"
@@ -357,7 +412,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
                 switch result {
                 case .success(let archive):
                     self.archive = archive
-                    self.visibleFiles = archive.files.filter { !$0.archiveOnly }
+                    self.previewRows = DiagnosticPreviewRow.rows(for: archive.files)
                     self.fileTable.reloadData()
                     self.fileTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
                     self.showFile()
@@ -369,14 +424,37 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
             }
         }
     }
+    private func clearPreview() {
+        previewRows.removeAll()
+        filenamesButton.state = .off
+        filenamesButton.isHidden = true
+        previewTitle.stringValue = "미리보기"
+        textView.string = ""
+    }
     private func showFile() {
-        guard visibleFiles.indices.contains(fileTable.selectedRow) else { return }
-        let file = visibleFiles[fileTable.selectedRow]
-        previewTitle.stringValue = file.title
-        let value = NSMutableAttributedString(string: file.readableText, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
+        filenamesButton.state = .off
+        renderPreview()
+    }
+    @objc private func toggleFilenames() {
+        renderPreview()
+    }
+    private func renderPreview() {
+        guard previewRows.indices.contains(fileTable.selectedRow) else {
+            filenamesButton.isHidden = true
+            previewTitle.stringValue = "미리보기"
+            textView.string = ""
+            return
+        }
+        let row = previewRows[fileTable.selectedRow]
+        if case .shared = row { filenamesButton.isHidden = false } else { filenamesButton.isHidden = true }
+        let expanded = filenamesButton.state == .on
+        filenamesButton.title = expanded ? "파일 목록 숨기기" : "파일 목록 보기"
+        let content = row.content(showNames: expanded)
+        previewTitle.stringValue = row.title
+        let value = NSMutableAttributedString(string: content.text, attributes: [.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.labelColor])
         let paragraphs = NSMutableParagraphStyle(); paragraphs.lineSpacing = 5; paragraphs.paragraphSpacing = 4
         value.addAttribute(.paragraphStyle, value: paragraphs, range: NSRange(location: 0, length: value.length))
-        if let document = file.previewDocument {
+        if let document = content.document {
             for title in [document.title] + document.sections.map(\.title) {
                 let range = (value.string as NSString).range(of: title)
                 if range.location != NSNotFound { value.addAttribute(.font, value: NSFont.boldSystemFont(ofSize: 14), range: range) }
@@ -419,6 +497,6 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
     func windowWillClose(_ notification: Notification) {
         closed = true
         generation += 1; archive = nil; snapshot = nil
-        visibleFiles.removeAll(); visibleIncidents.removeAll(); onClose?()
+        clearPreview(); visibleIncidents.removeAll(); onClose?()
     }
 }
