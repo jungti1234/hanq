@@ -91,6 +91,42 @@ class LiveTrialsTests(unittest.TestCase):
             write(f, baseline)
             self.assertEqual(trials.approved(self.target, f, self.target), baseline)
 
+    def test_retained_quit_is_scoped_to_one_settled_handoff(self):
+        live = self.root / 'hanq-candidate-live-evidence'
+        live.mkdir(mode=0o700)
+        row = dict(id='specific', status='armed', pair=dict(signed='new'),
+                   before=dict(pid=42, app=dict(build='7'), sha256='old'))
+        disk = dict(submitted=2, saved=2, rejected=0, incompleteFiles=0, pendingBytes=0)
+        state = dict(build=7, pid=42, latchedMenuEntry=1, pendingInputSurvivesQuit=False, disk=disk)
+        write(live / 'checkpoint.json', state)
+        with self.assertRaises(ValueError):
+            trials.check_quit(row, live)
+        with patch.object(trials.backup, 'inspect', return_value=row['before']['app']), \
+                patch.object(trials, 'one_main') as check:
+            def decide(pid):
+                trials.allow_retained_quit(row, live, self.target, approved_pid=pid)
+            with self.assertRaises(ValueError):
+                decide(41)
+            for field in ('pendingBytes', 'rejected', 'incompleteFiles', 'saved'):
+                write(live / 'checkpoint.json', dict(state, disk=dict(disk, **{field: 1})))
+                with self.assertRaises(ValueError):
+                    decide(42)
+            write(live / 'checkpoint.json', state)
+            decide(42)
+            check.assert_called_with(self.target, 42)
+            with self.assertRaises(FileExistsError):
+                decide(42)
+        trials.check_quit(row, live)
+        for changed in (dict(id='other'), dict(pair=dict(signed='other')),
+                        dict(before=dict(row['before'], sha256='older'))):
+            with self.assertRaises(ValueError):
+                trials.check_quit(dict(row, **changed), live)
+        for change in (dict(latchedMenuEntry=0), dict(latchedMenuEntry=2), dict(latchedMenuEntry=None),
+                       dict(pid=43), dict(pendingInputSurvivesQuit=True), dict(timeNS=2)):
+            write(live / 'checkpoint.json', dict(state, **change))
+            with self.assertRaises(ValueError):
+                trials.check_quit(row, live)
+
     def test_native_menu_flag(self):
         for ok in (False, 0):
             self.assertTrue(trials.empty_retained_flag(ok))

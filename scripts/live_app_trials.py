@@ -74,14 +74,50 @@ def empty_retained_flag(value):
     return value is False or (type(value) is int and value == 0)
 
 
-def verify_handoff(row, live, target):
+def settled_checkpoint(row, live):
     before = row['before']
     checkpoint = backup.read(live / 'checkpoint.json')
     disk = checkpoint['disk']
     require(checkpoint['pid'] == before['pid'] and str(checkpoint['build']) == before['app']['build']
-            and empty_retained_flag(checkpoint.get('latchedMenuEntry')) and disk['pendingBytes'] == 0
-            and disk['submitted'] == disk['saved'] and not disk['rejected'] and not disk['incompleteFiles'],
+            and disk['pendingBytes'] == 0 and disk['submitted'] == disk['saved']
+            and not disk['rejected'] and not disk['incompleteFiles'], 'Unsettled handoff')
+    return checkpoint
+
+
+def retained_release(row, live, checkpoint):
+    # No text or events. This decision belongs to a single pre-quit checkpoint.
+    flag = checkpoint.get('latchedMenuEntry')
+    require((flag is True or (type(flag) is int and flag == 1))
+            and checkpoint.get('pendingInputSurvivesQuit') is False, 'Unsettled handoff')
+    return dict(decision='allow-retained-input-loss', trial=row['id'], pid=row['before']['pid'],
+                before=row['before']['sha256'], candidate=row['pair']['signed'],
+                checkpoint=fingerprint(live / 'checkpoint.json'))
+
+
+def allow_retained_quit(row, live, target, *, approved_pid):
+    """Call only after explicit user confirmation, before terminating this PID."""
+    private_root(live, 'candidate-live-')
+    require(row['status'] == 'armed' and approved_pid == row['before']['pid']
+            and backup.inspect(target) == row['before']['app'], 'Different live source')
+    one_main(target, approved_pid)
+    checkpoint = settled_checkpoint(row, live)
+    release = retained_release(row, live, checkpoint)
+    record(live, 'retained-quit.json', release)
+
+
+def check_quit(row, live):
+    checkpoint = settled_checkpoint(row, live)
+    path = live / 'retained-quit.json'
+    if empty_retained_flag(checkpoint.get('latchedMenuEntry')):
+        require(not os.path.lexists(path), 'Unexpected retained input decision')
+        return
+    require(os.path.lexists(path) and backup.read(path) == retained_release(row, live, checkpoint),
             'Unsettled handoff')
+
+
+def verify_handoff(row, live, target):
+    before = row['before']
+    check_quit(row, live)
     ident = backup.read(live / 'identity.json')
     prev = live / ('previous-' + before['app']['build'] + '.app')
     require(ident['previousCopy'] == str(prev) and ident['certificateContinuity'] is True
