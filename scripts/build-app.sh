@@ -19,6 +19,9 @@ cache_mode=development
 for option in "$@"; do
   if [[ "$option" == --candidate ]]; then cache_mode=candidate; fi
 done
+if [[ "$cache_mode" == development && -z "${HANQ_TEST_SESSION+x}" && "${HANQ_DEVELOPMENT_ROOT:-}" != "$PWD" ]]; then
+  exec python3 -B scripts/compiler_session.py --mode development --final -- bash scripts/build-app.sh "$@"
+fi
 source scripts/test-workspace.sh
 hanq_compiler_session "$cache_mode" "$@"
 lane=normal

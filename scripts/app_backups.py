@@ -15,7 +15,7 @@ import tempfile
 import time
 import uuid
 
-from compiler_session import fingerprint, signature
+from compiler_session import fingerprint, record, signature
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUTS = {'normal': 'build/HanQ.app', 'candidate': 'build/candidate/HanQ.app'}
@@ -193,17 +193,25 @@ def publish(stage, lane):
         prior = data['current'].get(lane)
         if old and (not prior or prior['app'] != old):
             prior = entry(lane, old, 'unmanaged-or-changed')
+        owner = os.environ.get(OWNER)
         if old and new['digest'] == old['digest']:
+            if not owner and prior['status'] in ('pending', 'verified'):
+                prior.update(status='hold', reason='kept-for-follow-up')
+                write(base / 'index.json', data)
             print('Identical app, keeping existing output and backup history')
             return
         current = entry(lane, new, 'not-final')
-        owner = os.environ.get(OWNER)
         if not new['adhoc']:
             current['reason'] = 'certificate'
         elif not new['commit'] or before['commit'] != new['commit'] or clean_source() != new['commit']:
             current['reason'] = 'uncommitted-or-changed'
         elif owner:
+            run = Path(owner)
+            if run.parent != Path('/private/tmp') or not run.name.startswith('hanq-session-'):
+                raise ValueError('Invalid build owner')
+            owned(run, True)
             current.update(status='pending', reason='awaiting-verification', owner=owner)
+            record(run, 'publication-' + current['id'] + '.json', dict(lane=lane, id=current['id']))
         if old:
             dest = app_path(base, prior)
             if os.path.lexists(dest):
@@ -229,18 +237,196 @@ def publish(stage, lane):
             print('Previous app:', dest)
 
 
+def reproducible(path, app):
+    """Require exact committed inputs and a reachable, non-release source revision."""
+    commit = app['commit']
+    if not re.fullmatch('[a-f0-9]{40,64}', commit or ''):
+        return False
+    if subprocess.run(['git', 'merge-base', '--is-ancestor', commit, 'HEAD'], cwd=ROOT).returncode:
+        return False
+    if subprocess.check_output(['git', 'tag', '--points-at', commit], cwd=ROOT).strip():
+        return False
+    manifest = read(path / 'Contents/Resources/HanQBuild.json')
+    sources = manifest['sourceSHA256']
+    if not {'scripts/app_backups.py', 'version.env', 'Sources/HanQ/main.swift'} <= sources.keys():
+        return False
+    # Pass blob names over stdin, never as revision options or shell code.
+    names = sorted(sources)
+    if any(not re.fullmatch(r'[\w./ -]+', name) or '..' in name for name in names):
+        return False
+    refs = ''.join(commit + ':' + name + '\n' for name in names)
+    blobs = subprocess.check_output(['git', 'cat-file', '--batch'], input=refs.encode(), cwd=ROOT)
+    offset = 0
+    for name in names:
+        stop = blobs.index(b'\n', offset)
+        fields = blobs[offset:stop].split()
+        if len(fields) != 3 or fields[1] != b'blob':
+            return False
+        offset = stop + 1 + int(fields[2])
+        if hashlib.sha256(blobs[stop + 1:offset]).hexdigest() != sources[name]:
+            return False
+        offset += 1
+    return offset == len(blobs)
+
+
+def pin(lane, token):
+    with registry() as (base, data):
+        rows = [*data['history'], *data['current'].values()]
+        item, = [r for r in rows if r['lane'] == lane and r['id'] == token]
+        if item['status'] == 'retired':
+            raise ValueError('Backup already retired')
+        item.update(status='hold', reason='pinned')
+        write(base / 'index.json', data)
+
+
+def decisions(base, data, lane):
+    """Report only. The latest two distinct verified predecessors stay in each mode."""
+    output = output_for(lane)
+    current = data['current'][lane]
+    ok = (current['status'] == 'verified' and not os.path.lexists(base / 'KEEP')
+          and snapshot(output) == current['app'])
+    retained = set()
+    seen = set()
+    for item in reversed(data['history']):
+        if item['lane'] != lane or item['status'] == 'retired':
+            continue
+        path = app_path(base, item)
+        if path in seen or item['id'] == current['id']:
+            raise ValueError('Conflicting backup receipts')
+        seen.add(path)
+        app = item['app']
+        if item['status'] != 'verified':
+            reason = item['reason']
+        elif not ok or app['development'] != current['app']['development']:
+            reason = 'no-verified-successor-in-mode'
+        elif not app['adhoc'] or not item.get('proof') or type(app['development']) is not bool:
+            reason = 'protected'
+        elif (not os.path.lexists(path) or inspect(path) != app
+              or not reproducible(path, app)):
+            # Never expire a fallback on the strength of missing or damaged copies.
+            ok = False
+            reason = 'changed-or-source-unavailable'
+        elif len(retained) < 2 and app['digest'] not in retained:
+            retained.add(app['digest'])
+            reason = 'rollback'
+        else:
+            reason = 'eligible'
+        yield item, path, reason
+
+
+def unlink_bundle(path, files):
+    """Delete only the inspected entries relative to the original, open directories."""
+    if bundle(path)[1] != files:
+        raise ValueError('Replaced file or directory')
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with contextlib.ExitStack() as stack:
+        def opened(name, parent=None):
+            fd = os.open(name, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+
+        parent = opened(path.parent)
+        fds = {}
+        for key, sig in files.items():
+            if stat.S_ISDIR(sig[4]):
+                fd = opened(path.name, parent) if key == Path('.') else opened(key.name, fds[key.parent])
+                if signature(os.fstat(fd)) != sig:
+                    raise ValueError('Replaced directory')
+                fds[key] = fd
+        for key, sig in reversed(list(files.items())):
+            fd = parent if key == Path('.') else fds[key.parent]
+            name = path.name if key == Path('.') else key.name
+            now = signature(os.stat(name, dir_fd=fd, follow_symlinks=False))
+            if stat.S_ISDIR(sig[4]):
+                if now[:3] != sig[:3]:
+                    raise ValueError('Replaced directory')
+                os.rmdir(name, dir_fd=fd)
+            else:
+                if now != sig:
+                    raise ValueError('Replaced file')
+                os.unlink(name, dir_fd=fd)
+
+
+def finish(root, verify):
+    """Invoked only by the successful parent after log verification. No deletion CLI."""
+    notes = sorted(root.glob('publication-*.json'))
+    if not notes:
+        return []
+    with registry() as (base, data):
+        verify()
+        touched = set()
+        report = []
+        for note in notes:
+            msg = read(note)
+            lane = msg['lane']
+            item = data['current'].get(lane)
+            if not item or item.get('owner') != str(root) or item['status'] != 'pending':
+                continue
+            if (item['id'] != msg['id'] or item['app'] != snapshot(output_for(lane))
+                    or item['app']['commit'] != clean_source()):
+                continue
+            item.update(status='verified', reason='automated-tests',
+                        proof=fingerprint(root / 'result.json'))
+            touched.add(lane)
+        if not touched:
+            return []
+        index = base / 'index.json'
+        verify()
+        write(index, data)
+        for lane in sorted(touched):
+            plan = list(decisions(base, data, lane))
+            for item, path, reason in plan:
+                info = dict(id=item['id'], build=item['app']['build'], lane=lane, reason=reason)
+                report.append(info)
+                if reason != 'eligible' or item['status'] != 'verified':
+                    continue
+                # Recheck before unlink. A missing or damaged rollback blocks the batch.
+                if any(r == 'changed-or-source-unavailable' for _, _, r in plan):
+                    info['reason'] = 'review-required'
+                    continue
+                desc, files = bundle(path)
+                idle(path)
+                verify()
+                if (owned(base, True) != data['node'] or read(index) != data
+                        or os.path.lexists(base / 'KEEP') or inspect(path) != item['app']
+                        or snapshot(output_for(lane)) != data['current'][lane]['app']
+                        or any(inspect(p) != other['app'] for other, p, tag in plan if tag == 'rollback')
+                        or bundle(path)[1] != files):
+                    raise ValueError('Backup or evidence changed')
+                verify()
+                # A failed cleanup must leave a visible hold, never a future retry target.
+                item.update(status='hold', reason='retirement-started')
+                write(index, data)
+                unlink_bundle(path, files)
+                item.update(status='retired', reason='verified-history', retired=time.time_ns())
+                info.update(reason='retired', allocated=desc['bytes'])
+                write(index, data)
+        return report
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['prepare', 'publish', 'list'])
+    parser.add_argument('action', choices=['prepare', 'publish', 'list', 'pin'])
     parser.add_argument('--stage', type=Path)
     parser.add_argument('--lane', choices=list(OUTPUTS))
+    parser.add_argument('--id', help='pin a current or historical bundle by ID')
     args = parser.parse_args()
+    if args.action == 'pin':
+        if not args.lane or not args.id:
+            parser.error('Expected --lane and --id')
+        pin(args.lane, args.id)
+        return
     if args.action == 'list':
         if not os.path.lexists(ROOT / BASE):
             print('No managed backups')
             return
-        with registry(shared=True) as (_, data):
-            print(json.dumps(data, indent=2))
+        with registry(shared=True) as (base, data):
+            for lane, item in data['current'].items():
+                if args.lane and args.lane != lane:
+                    continue
+                print(lane, item['id'], item['app']['build'], 'current', item['status'], item['reason'])
+                for other, path, reason in decisions(base, data, lane):
+                    print(lane, other['id'], other['app']['build'], reason, path)
         return
     path = args.stage
     if (not args.lane or not path or path.parent != ROOT / '.build/hanq'

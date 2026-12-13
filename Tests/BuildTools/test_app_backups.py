@@ -133,3 +133,140 @@ class BackupTests(unittest.TestCase):
             self.build(b'2')
         self.assertEqual((self.output / 'program').read_bytes(), b'1')
         self.assertFalse(self.state()['history'])
+
+    def run_dir(self):
+        temp = tempfile.TemporaryDirectory(prefix='hanq-session-', dir='/private/tmp')
+        self.addCleanup(temp.cleanup)
+        session = Path(temp.name)
+        (session / 'result.json').write_bytes(b'{"exitCode": 0}\n')
+        return session
+
+    def automatic(self, payload, lane='normal', finish=True, check=lambda: None):
+        session = self.run_dir()
+        with patch.dict(os.environ, {backups.OWNER: str(session)}):
+            self.build(payload, lane)
+        if finish:
+            with patch.object(backups, 'reproducible', return_value=True):
+                return backups.finish(session, check)
+        return session
+
+    def history(self, lane='normal'):
+        return [(backups.app_path(self.base, row) / 'program').read_bytes()
+                for row in self.state()['history']
+                if row['status'] != 'retired' and row['lane'] == lane]
+
+    def test_last_two_distinct_per_output(self):
+        for lane in ('normal', 'candidate'):
+            for i in range(5):
+                results = self.automatic(str(i).encode(), lane)
+            self.assertEqual(results[-1]['reason'], 'retired')
+            self.assertEqual(self.history(lane), [b'2', b'3'])
+        self.assertEqual(self.history(), [b'2', b'3'])
+        self.assertEqual(len(list(self.base.glob('*.app'))), 4)
+
+    def test_pending_or_failed_owner_does_not_expire_old_apps(self):
+        for n in range(3):
+            self.automatic(bytes([n]))
+        pending = self.automatic(b'failed', finish=False)
+        self.assertEqual(len(self.history()), 3)
+        with self.assertRaisesRegex(ValueError, 'logs'):
+            backups.finish(pending, lambda: self.fail_verification())
+        self.assertEqual(len(self.history()), 3)
+        for n in range(4, 7):
+            self.automatic(bytes([n]))
+        self.assertIn(b'failed', self.history())
+        self.assertFalse(backups.finish(pending, self.noop))
+
+    @staticmethod
+    def noop():
+        return None
+
+    @staticmethod
+    def fail_verification():
+        raise ValueError('logs changed')
+
+    def test_pin_and_keep_are_not_counted_against_rollback_copies(self):
+        self.automatic(b'pinned')
+        backups.pin('normal', self.state()['current']['normal']['id'])
+        self.build(b'keep')
+        for n in range(5):
+            self.automatic(bytes([n]))
+        self.assertEqual(self.history(), [b'pinned', b'keep', b'\x02', b'\x03'])
+        (self.base / 'KEEP').touch()
+        self.automatic(b'five')
+        self.assertEqual(len(self.history()), 5)
+
+    def test_changed_or_missing_recent_bundle_blocks_removal(self):
+        for n in range(3):
+            self.automatic(bytes([n]))
+        recent = backups.app_path(self.base, self.state()['history'][-1])
+        (recent / 'unknown').write_bytes(b'keep me')
+        self.automatic(b'3')
+        self.assertEqual(len(self.history()), 3)
+        self.assertEqual((recent / 'unknown').read_bytes(), b'keep me')
+
+    def test_failed_process_check_and_late_keep(self):
+        for n in range(3):
+            self.automatic(bytes([n]))
+        session = self.automatic(b'new', finish=False)
+        with patch.object(backups, 'reproducible', return_value=True):
+            backups.idle.side_effect = ValueError('in use')
+            with self.assertRaisesRegex(ValueError, 'in use'):
+                backups.finish(session, self.noop)
+            backups.idle.side_effect = None
+            session = self.automatic(b'next', finish=False)
+            backups.idle.side_effect = lambda path: (self.base / 'KEEP').touch()
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                backups.finish(session, self.noop)
+        self.assertEqual(len(self.history()), 4)
+
+    def test_hold_signed_or_dirty_and_keep_identical(self):
+        for field, value in [('adhoc', False), ('commit', 'a' * 40)]:
+            with patch.object(backups, 'inspect',
+                              lambda app: dict(fake_inspect(app), **{field: value})):
+                self.automatic(field.encode())
+                self.assertEqual(self.state()['current']['normal']['status'], 'hold')
+        self.automatic(b'v')
+        self.build(b'v')
+        self.assertEqual(self.state()['current']['normal']['status'], 'hold')
+
+    def test_dry_run_does_not_modify_history(self):
+        for i in range(3):
+            self.automatic(bytes([i]))
+        self.automatic(b'pending', finish=False)
+        before = self.state()
+        with backups.registry(shared=True) as (base, data):
+            self.assertEqual(len(list(backups.decisions(base, data, 'normal'))), 3)
+        self.assertEqual(before, self.state())
+        self.assertEqual(len(self.history()), 3)
+
+    def test_unavailable_source_is_protected(self):
+        for i in range(3):
+            self.automatic(bytes([i]))
+        session = self.automatic(b'next', finish=False)
+        with patch.object(backups, 'reproducible', return_value=False):
+            report = backups.finish(session, self.noop)
+        self.assertEqual(report[0]['reason'], 'changed-or-source-unavailable')
+        self.assertEqual(len(self.history()), 3)
+
+    def test_record_cannot_redirect_unlink(self):
+        for i in range(3):
+            self.automatic(bytes([i]))
+        session = self.automatic(b'pending', finish=False)
+        state = self.state()
+        state['history'][0]['id'] = '../../../../build/HanQ'
+        backups.write(self.base / 'index.json', state)
+        with patch.object(backups, 'reproducible', return_value=True), \
+                self.assertRaisesRegex(ValueError, 'Invalid backup'):
+            backups.finish(session, self.noop)
+        self.assertEqual(len(list(self.base.glob('*.app'))), 3)
+        self.assertEqual((self.output / 'program').read_bytes(), b'pending')
+
+    def test_replaced_file_does_not_get_unlinked(self):
+        folder = self.root / 'managed.app'
+        fixture(folder)
+        _, stats = backups.bundle(folder)
+        (folder / 'program').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'Replaced file'):
+            backups.unlink_bundle(folder, stats)
+        self.assertEqual((folder / 'program').read_bytes(), b'changed')

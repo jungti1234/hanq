@@ -231,7 +231,7 @@ def status(root):
     if root.parent != TMP or not root.name.startswith('hanq-session-'):
         raise ValueError('Expected a test session under /private/tmp')
     identity(root)
-    for name in ('start.json', 'result.json', 'cleanup.json'):
+    for name in ('start.json', 'result.json', 'cleanup.json', 'backups.json'):
         path = root / name
         if path.exists():
             fingerprint(path)
@@ -294,8 +294,15 @@ def run(command, final=False, mode="test", extra=0):
     print('HanQ session ' + str(root), file=sys.stderr, flush=True)
     env = os.environ.copy()
     env.pop(BUILD_ROOT, None)
-    env[SESSION] = str(root)
-    env[MODULES] = str(cache)
+    env.pop('HANQ_BACKUP_RUN', None)
+    if final:
+        env['HANQ_BACKUP_RUN'] = str(root)
+    if mode == 'development':
+        # Normal builds retain the existing checkout cache, including in child tests.
+        env[BUILD_ROOT] = str(ROOT)
+    else:
+        env[SESSION] = str(root)
+        env[MODULES] = str(cache)
     try:
         code, logs, group = command_result(command, env, root, final)
     except BaseException:
@@ -314,6 +321,21 @@ def run(command, final=False, mode="test", extra=0):
             print('HanQ cache retained:', error, file=sys.stderr)
         decision.update(freeBefore=before, freeAfter=shutil.disk_usage(root).free)
         record(root, 'cleanup.json', decision)
+        if decision['cache'] == 'removed' and any(root.glob('publication-*.json')):
+            import app_backups
+
+            def verify():
+                if (identity(root) != info['root'] or os.path.lexists(root / 'KEEP')
+                        or json.loads((root / 'start.json').read_text()) != info
+                        or any(fingerprint(root / k) != v for k, v in proof.items())):
+                    raise ValueError('Test session changed')
+
+            try:
+                report = app_backups.finish(root, verify)
+                record(root, 'backups.json', dict(decisions=report))
+            except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+                print('HanQ backup review required:', error, file=sys.stderr)
+                record(root, 'backups.json', dict(review=str(error)))
     return code if code >= 0 else 128 - code
 
 
@@ -345,8 +367,8 @@ def main():
         return 0
     if len(args.command) < 2 or args.command[0] != '--':
         parser.error('Use -- followed by the test command')
-    if args.mode not in ('candidate', 'test'):
-        parser.error('Use --mode test or candidate to start a session')
+    if args.mode not in ('candidate', 'test', 'development'):
+        parser.error('Cannot start a child as a new session')
     return run(args.command[1:], args.final, args.mode, extra)
 
 
