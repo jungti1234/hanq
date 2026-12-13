@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/test-workspace.sh
-hanq_compiler_session test "$@"
+hanq_compiler_session automatic "$@"
 mkdir -p .build/hanq
 stage=$(hanq_test_stage mismatch)
 trap 'rm -rf "$stage"' EXIT

@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/test-workspace.sh
-hanq_compiler_session test "$@"
+hanq_compiler_session automatic "$@"
 stage=$(hanq_test_stage hanja-candidates)
 trap 'chmod -R u+rwX "$stage"; rm -rf "$stage"' EXIT
 clang++ -fobjc-arc -framework Foundation -framework CoreServices Tests/HanjaCandidates/make-fixture.mm -o "$stage/make-fixture"

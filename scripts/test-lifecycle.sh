@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/test-workspace.sh
-hanq_compiler_session test "$@"
+hanq_compiler_session automatic "$@"
 stage=$(hanq_test_stage lifecycle)
 trap 'rm -rf "$stage"' EXIT
 # Exclude only the executable bootstrap to exercise the real AppDelegate.

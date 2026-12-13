@@ -16,8 +16,18 @@ def launch(*args, options=()):
     env = os.environ.copy()
     for key in (session.SESSION, session.MODULES, session.BUILD_ROOT):
         env.pop(key, None)
-    return subprocess.Popen([sys.executable, '-B', str(SCRIPTS / 'compiler_session.py'),
-                             *options, '--', *args], env=env, cwd=ROOT, text=True,
+    runner = [str(SCRIPTS / 'compiler_session.py')]
+    if session.TMP != Path('/private/tmp'):
+        # Keep intentional failures out of real follow-up lists.
+        runner = ['-c', """import sys
+from pathlib import Path
+sys.path.insert(0, 'scripts')
+import compiler_session as module
+module.TMP = Path(sys.argv.pop(1))
+sys.exit(module.main())
+""", str(session.TMP)]
+    return subprocess.Popen([sys.executable, '-B', *runner, *options, '--', *args],
+                            env=env, cwd=ROOT, text=True,
                             stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 

@@ -239,6 +239,47 @@ def status(root):
     print('modules present:', (root / 'modules').exists())
 
 
+def pending():
+    """Read only our private receipts. Even verified success is not deletion authority."""
+    for root in sorted(TMP.glob('hanq-session-*')):
+        try:
+            rid = identity(root)
+            cache = root / 'modules'
+            if not os.path.lexists(cache):
+                continue
+            start = root / 'start.json'
+            fingerprint(start)
+            info = json.loads(start.read_text())
+            if rid != info['root'] or identity(cache) != info['cache']:
+                raise ValueError('Changed identity')
+            result = root / 'result.json'
+            if not os.path.lexists(result):
+                state = 'running-or-interrupted'
+            else:
+                fingerprint(result)
+                verdict = json.loads(result.read_text())
+                if verdict.get('exitCode') != 0:
+                    state = 'failed-or-interrupted'
+                elif not verdict.get('final') or os.path.lexists(root / 'KEEP'):
+                    state = 'kept-for-follow-up'
+                else:
+                    state = 'review-required'
+            if any(cache.iterdir()) or state == 'running-or-interrupted':
+                yield dict(path=str(root), state=state, pid=info['pid'], source=info.get('source'))
+        except (KeyError, ValueError, TypeError, OSError):
+            # Never descend into a changed or foreign directory.
+            continue
+
+
+def source_identity():
+    try:
+        commit = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=ROOT, text=True,
+                                         stderr=subprocess.DEVNULL).strip()
+        return commit if re.fullmatch('[0-9a-f]{40,64}', commit) else None
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def run(command, final=False, mode="test", extra=0):
     if SESSION in os.environ:
         raise ValueError('Nested commands already inherit the test session')
@@ -248,6 +289,7 @@ def run(command, final=False, mode="test", extra=0):
     cache.mkdir(mode=0o700)
     info = dict(pid=os.getpid(), root=identity(root), cache=identity(cache),
                 compiler=compiler(), space=space, workingDirectory=str(Path.cwd()), started=time.time())
+    info.update(source=source_identity(), final=final, mode=mode)
     record(root, 'start.json', info)
     print('HanQ session ' + str(root), file=sys.stderr, flush=True)
     env = os.environ.copy()
@@ -279,6 +321,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument('--check', action='store_true')
+    actions.add_argument('--pending', action='store_true', help='list outstanding test caches without changes')
     actions.add_argument('--status', type=Path)
     actions.add_argument('--final', action='store_true', help='save logs and clean after verified success')
     actions.add_argument('--keep', action='store_true', help='retain cache for follow-up (default)')
@@ -289,6 +332,10 @@ def main():
     if args.extra_mib < 0:
         parser.error('Expected a non-negative space estimate')
     extra = args.extra_mib * build_space.MIB
+    if args.pending:
+        for entry in pending():
+            print(json.dumps(entry, sort_keys=True))
+        return 0
     if args.status:
         status(args.status)
         return 0

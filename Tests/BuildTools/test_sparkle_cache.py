@@ -42,6 +42,17 @@ class ArchiveTests(unittest.TestCase):
             cache.prepare()
         self.assertEqual(path.read_bytes(), b'bad')
 
+    def test_new_version_and_hash_have_separate_namespaces(self):
+        self.local.write_bytes(self.content)
+        first = cache.prepare()
+        with patch.object(cache, 'VERSION', 'test-next-version'):
+            self.assertNotEqual(first.parent, cache.prepare().parent)
+        with patch.object(cache, 'SHA256', '0' * 64):
+            self.assertNotEqual(first.parent, cache.store())
+            with self.assertRaises(ValueError):
+                cache.prepare()
+        self.assertEqual(first.read_bytes(), self.content)
+
     def test_no_unverified_publish(self):
         with self.assertRaisesRegex(ValueError, 'offline'):
             cache.prepare()
