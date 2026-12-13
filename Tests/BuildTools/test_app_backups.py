@@ -1,6 +1,9 @@
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -270,3 +273,65 @@ class BackupTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Replaced file'):
             backups.unlink_bundle(folder, stats)
         self.assertEqual((folder / 'program').read_bytes(), b'changed')
+
+    def test_interrupted_identical_retest_is_never_aged_out(self):
+        self.automatic(b'original')
+        original = self.output.stat().st_ino
+        session = self.automatic(b'original', finish=False)
+        self.assertEqual(self.output.stat().st_ino, original)
+        self.assertEqual(self.state()['current']['normal']['status'], 'pending')
+        self.assertNotIn('proof', self.state()['current']['normal'])
+        self.assertEqual(self.history(), [])
+        shutil.rmtree(self.stage / 'HanQ.app')
+        for i in range(4):
+            self.automatic(bytes([i]))
+        self.assertIn(b'original', self.history())
+        self.assertFalse(backups.finish(session, self.noop))
+
+    def test_identical_retest_keeps_id_and_requires_its_own_proof(self):
+        self.automatic(b'original')
+        original = self.state()['current']['normal']
+        self.automatic(b'original')
+        latest = self.state()['current']['normal']
+        self.assertEqual(latest['status'], 'verified')
+        self.assertNotEqual(original['owner'], latest['owner'])
+        self.assertEqual(original['app'], latest['app'])
+        self.assertEqual(original['id'], latest['id'])
+        self.assertEqual(self.history(), [])
+
+    def test_protect_release_or_changed_inputs_even_with_matching_source_commit(self):
+        def git(*args):
+            return subprocess.check_output(['git', '-c', 'user.name=Fixture',
+                                            '-c', 'user.email=fixture@example.invalid',
+                                            '-c', 'commit.gpgsign=false', *args],
+                                           cwd=self.root, text=True).strip()
+
+        git('init', '-q')
+        inputs = {}
+        for name in ('scripts/app_backups.py', 'version.env', 'Sources/HanQ/main.swift'):
+            src = self.root / name
+            src.parent.mkdir(parents=True, exist_ok=True)
+            src.write_bytes(name.encode())
+            inputs[name] = hashlib.sha256(src.read_bytes()).hexdigest()
+        git('add', '--', *inputs)
+        git('commit', '-qm', 'test: record fixture inputs')
+        app = dict(commit=git('rev-parse', 'HEAD'))
+        folder = self.output / 'Contents/Resources'
+        folder.mkdir(parents=True)
+        manifest = folder / 'HanQBuild.json'
+        manifest.write_text(json.dumps(dict(sourceSHA256=inputs)))
+        self.assertTrue(backups.reproducible(self.output, app))
+        manifest.write_text(json.dumps(dict(sourceSHA256=dict(inputs, extra='0' * 64))))
+        self.assertFalse(backups.reproducible(self.output, app))
+        manifest.write_text(json.dumps(dict(sourceSHA256=inputs)))
+        git('tag', 'local-fixture-release')
+        self.assertFalse(backups.reproducible(self.output, app))
+
+    def test_late_source_change_retains_all(self):
+        for i in range(3):
+            self.automatic(bytes([i]))
+        session = self.automatic(b'latest', finish=False)
+        with patch.object(backups, 'reproducible', side_effect=[True, True, True, False]), \
+                self.assertRaisesRegex(ValueError, 'changed'):
+            backups.finish(session, self.noop)
+        self.assertEqual(len(self.history()), 3)

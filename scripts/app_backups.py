@@ -193,18 +193,18 @@ def publish(stage, lane):
         prior = data['current'].get(lane)
         if old and (not prior or prior['app'] != old):
             prior = entry(lane, old, 'unmanaged-or-changed')
-        owner = os.environ.get(OWNER)
-        if old and new['digest'] == old['digest']:
-            if not owner and prior['status'] in ('pending', 'verified'):
-                prior.update(status='hold', reason='kept-for-follow-up')
-                write(base / 'index.json', data)
-            print('Identical app, keeping existing output and backup history')
+        identical = old and new['digest'] == old['digest']
+        if identical and prior['status'] != 'verified':
+            # An older hold or an incomplete run cannot be cleared by rebuilding.
+            print('Identical protected app, keeping existing output and backup history')
             return
-        current = entry(lane, new, 'not-final')
+        current = prior if identical else entry(lane, new, 'not-final')
+        current.pop('proof', None)
+        owner = os.environ.get(OWNER)
         if not new['adhoc']:
-            current['reason'] = 'certificate'
+            current.update(status='hold', reason='certificate')
         elif not new['commit'] or before['commit'] != new['commit'] or clean_source() != new['commit']:
-            current['reason'] = 'uncommitted-or-changed'
+            current.update(status='hold', reason='uncommitted-or-changed')
         elif owner:
             run = Path(owner)
             if run.parent != Path('/private/tmp') or not run.name.startswith('hanq-session-'):
@@ -212,6 +212,14 @@ def publish(stage, lane):
             owned(run, True)
             current.update(status='pending', reason='awaiting-verification', owner=owner)
             record(run, 'publication-' + current['id'] + '.json', dict(lane=lane, id=current['id']))
+        else:
+            current.update(status='hold', reason='kept-for-follow-up')
+
+        if identical:
+            # Same file, new test. Do not rely on a prior success if this run fails.
+            write(base / 'index.json', data)
+            print('Identical app, retaining the existing bundle and recording the retest')
+            return
         if old:
             dest = app_path(base, prior)
             if os.path.lexists(dest):
@@ -389,6 +397,7 @@ def finish(root, verify):
                 verify()
                 if (owned(base, True) != data['node'] or read(index) != data
                         or os.path.lexists(base / 'KEEP') or inspect(path) != item['app']
+                        or not reproducible(path, item['app'])
                         or snapshot(output_for(lane)) != data['current'][lane]['app']
                         or any(inspect(p) != other['app'] for other, p, tag in plan if tag == 'rollback')
                         or bundle(path)[1] != files):
