@@ -21,13 +21,14 @@ for option in "$@"; do
 done
 source scripts/test-workspace.sh
 hanq_compiler_session "$cache_mode" "$@"
+lane=normal
 output=build/HanQ.app
 development=false
 signing_identity="${HANQ_SIGNING_IDENTITY:--}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --development) development=true; shift ;;
-    --candidate) output=build/candidate/HanQ.app; shift ;;
+    --candidate) lane=candidate; output=build/candidate/HanQ.app; shift ;;
     --signing-identity) signing_identity="${2:?인증서 SHA-1 지문이 필요합니다.}"; shift 2 ;;
     *) echo '사용법: bash scripts/build-app.sh [--print-version | --development | --candidate] [--signing-identity SHA1]' >&2; exit 1 ;;
   esac
@@ -67,6 +68,7 @@ stage=$(mktemp -d "$PWD/.build/hanq/stage.XXXXXX")
 test_stage=$(hanq_test_stage core)
 trap 'rm -rf "$stage" "$test_stage"' EXIT
 app="$stage/HanQ.app"
+python3 -B scripts/app_backups.py prepare --stage "$stage" --lane "$lane"
 runtime_resources=(HanQ.icns HanQ-MenuBar-Template.pdf HanQ-Logo.png)
 for resource in "${runtime_resources[@]}"; do
   if [[ ! -f "Resources/$resource" ]]; then
@@ -111,11 +113,6 @@ bash scripts/test-watchdog.sh
 bash scripts/test-permission-monitor.sh
 bash scripts/test-recovery.sh
 bash scripts/test-update-policy.sh
-previous_app="$output"
-previous=unknown
-if [[ -f "$previous_app/Contents/Info.plist" ]]; then
-  previous=$(/usr/libexec/PlistBuddy -c 'Print CFBundleVersion' "$previous_app/Contents/Info.plist")
-fi
 cat > "$app/Contents/Info.plist" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -145,13 +142,5 @@ plutil -lint "$app/Contents/Info.plist"
 python3 scripts/sign-app.py "$app" --identity "$signing_identity"
 codesign --verify --deep --strict "$app"
 cmp LICENSE "$app/Contents/Resources/LICENSE.txt"
-if [[ -d "$previous_app" ]]; then
-  mkdir -p .build/hanq/backups
-  ditto "$previous_app" ".build/hanq/backups/HanQ-build-$previous-$(date +%s).app"
-  mv "$previous_app" "$stage/previous.app"
-fi
-if ! mv "$app" "$output"; then
-  if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$previous_app"; fi
-  exit 1
-fi
+python3 -B scripts/app_backups.py publish --stage "$stage" --lane "$lane"
 echo "Built $PWD/$output · $RELEASE_VERSION ($BUILD_NUMBER) · macOS $macos_minimum+ · $build_arch"
