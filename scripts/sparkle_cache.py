@@ -7,6 +7,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 
 import build_space
@@ -91,6 +92,65 @@ def archive(root):
     return path
 
 
+def verify_payload(root, source, mask):
+    """Compare every entry with the pinned tar stream, including implicit directories."""
+    private_directory(root, create=False)
+    expected = {}
+    with tarfile.open(source, 'r|xz') as tar:
+        for item in tar:
+            name = Path(item.name)
+            for parent in name.parents:
+                if parent != Path('.'):
+                    expected[parent] = (stat.S_IFDIR, 0o777 & ~mask, None)
+            if item.issym():
+                kind, data = stat.S_IFLNK, item.linkname
+            elif item.isfile():
+                kind = stat.S_IFREG
+                with tar.extractfile(item) as stream:
+                    data = hashlib.sha256(stream.read()).digest()
+            else:
+                raise ValueError('Unexpected pinned archive structure')
+            expected[name] = (kind, item.mode & ~mask, data)
+    for path in root.rglob('*'):
+        item = expected.pop(path.relative_to(root), None)
+        meta = path.lstat()
+        if (not item or meta.st_uid != os.getuid() or stat.S_IFMT(meta.st_mode) != item[0]
+                or stat.S_IMODE(meta.st_mode) != item[1]):
+            raise ValueError('Unexpected Sparkle entry or permissions: ' + str(path))
+        if stat.S_ISREG(meta.st_mode):
+            if meta.st_nlink != 1 or hashlib.sha256(path.read_bytes()).digest() != item[2]:
+                raise ValueError('Changed Sparkle file: ' + str(path))
+        if stat.S_ISLNK(meta.st_mode) and os.readlink(path) != item[2]:
+            raise ValueError('Changed Sparkle link: ' + str(path))
+    if expected:
+        raise ValueError('Missing Sparkle entry: ' + str(next(iter(expected))))
+    if not (root / 'Sparkle.framework').is_dir() or not (root / 'LICENSE').is_file():
+        raise ValueError('Missing framework or license')
+    for tool in ('sign_update', 'generate_keys', 'generate_appcast'):
+        if not os.access(root / 'bin' / tool, os.X_OK):
+            raise ValueError('Missing Sparkle tool: ' + tool)
+
+
+def payload(root, source):
+    # The caller's umask affects permissions of the files later copied into the app.
+    mask = os.umask(0o077)
+    os.umask(mask)
+    destination = root / f'payload-{mask:03o}'
+    if os.path.lexists(destination):
+        verify_payload(destination, source, mask)
+        return destination
+    build_space.check([(root, 128 * build_space.MIB)])
+    with tempfile.TemporaryDirectory(dir=root, prefix='unpack-') as stage:
+        tmp = Path(stage) / 'payload'
+        tmp.mkdir(mode=0o700)
+        subprocess.run(['/usr/bin/tar', '-xf', source, '-C', tmp], check=True)
+        verify_payload(tmp, source, mask)
+        if os.path.lexists(destination):
+            raise ValueError('Sparkle destination changed during preparation')
+        tmp.rename(destination)
+    return destination
+
+
 def prepare():
     build_space.check([(build_space.sparkle_root(), build_space.MIB)])
     root = store()
@@ -100,11 +160,11 @@ def prepare():
         if not stat.S_ISREG(s.st_mode) or s.st_uid != os.getuid() or s.st_nlink != 1:
             raise ValueError('Invalid Sparkle lock')
         fcntl.flock(lock, fcntl.LOCK_EX)
-        return archive(root)
+        return payload(root, archive(root))
 
 
 if __name__ == '__main__':
     try:
         print(prepare())
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+    except (OSError, ValueError, tarfile.TarError, subprocess.CalledProcessError) as exc:
         sys.exit(str(exc))

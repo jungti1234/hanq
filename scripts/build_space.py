@@ -50,5 +50,5 @@ def preflight(mode, extra=0):
         budgets.append((dest, 384 * MIB))
     if mode in ('candidate', 'development'):
         budgets += [(ROOT / '.build', 64 * MIB), (ROOT / 'build', 64 * MIB),
-                    (sparkle_root(), 32 * MIB), (ROOT / '.build/dependencies', 128 * MIB)]
+                    (sparkle_root(), 160 * MIB)]
     return check(budgets)

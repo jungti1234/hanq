@@ -22,6 +22,7 @@ class ArchiveTests(unittest.TestCase):
         self.content = b'known test archive'
         self.configure(patch.dict(os.environ, HANQ_SPARKLE_CACHE=str(self.store), HANQ_SPARKLE_OFFLINE='1'))
         self.configure(patch.object(cache, 'LOCAL', self.local))
+        self.configure(patch.object(cache, 'payload', lambda root, path: path))
         self.configure(patch.object(cache, 'SHA256', hashlib.sha256(self.content).hexdigest()))
 
     def configure(self, change):
@@ -52,6 +53,7 @@ class ArchiveTests(unittest.TestCase):
 
     def test_competing_downloads(self):
         calls = []
+
         def download(target):
             calls.append(target)
             target.write_bytes(self.content)
@@ -87,6 +89,67 @@ class ArchiveTests(unittest.TestCase):
         with self.assertRaises(OSError):
             cache.prepare()
         self.assertFalse((self.path / 'missing').exists())
+
+
+class PayloadTests(unittest.TestCase):
+    def setUp(self):
+        import io
+        import tarfile
+        temp = tempfile.TemporaryDirectory(dir='/private/tmp')
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name)
+        self.source = self.path / 'fixture.tar.xz'
+        with tarfile.open(self.source, 'w:xz') as f:
+            for name in ['Sparkle.framework/real', 'LICENSE', 'bin/sign_update',
+                         'bin/generate_keys', 'bin/generate_appcast']:
+                entry = tarfile.TarInfo(name)
+                entry.mode = 0o755 if name.startswith('bin/') else 0o644
+                entry.size = 4
+                f.addfile(entry, io.BytesIO(b'data'))
+            link = tarfile.TarInfo('Sparkle.framework/link')
+            link.type = tarfile.SYMTYPE
+            link.mode = 0o755
+            link.linkname = 'real'
+            f.addfile(link)
+        self.prepared = cache.payload(self.path, self.source)
+
+    def test_reject_changed_bytes_mode_link_and_missing_or_added_file(self):
+        self.assertEqual(self.prepared, cache.payload(self.path, self.source))
+        license = self.prepared / 'LICENSE'
+        mode = license.stat().st_mode & 0o777
+        for filename, change in [
+            ('LICENSE', lambda p: p.write_bytes(b'edit')),
+            ('LICENSE', lambda p: p.chmod(0o400)),
+            ('LICENSE', lambda p: p.unlink()),
+            ('extra', lambda p: p.touch()),
+            ('Sparkle.framework/link', lambda p: (p.unlink(), p.symlink_to('other')))
+        ]:
+            with self.subTest(filename=filename):
+                path = self.prepared / filename
+                change(path)
+                with self.assertRaises(ValueError):
+                    cache.payload(self.path, self.source)
+                if filename == 'LICENSE':
+                    license.touch(exist_ok=True)
+                    license.chmod(mode)
+                    license.write_bytes(b'data')
+                else:
+                    path.unlink()
+
+    def test_payload_symlink_does_not_redirect_or_replace(self):
+        self.prepared.rename(self.path / 'other')
+        self.prepared.symlink_to('other')
+        with self.assertRaises(ValueError):
+            cache.payload(self.path, self.source)
+        self.assertTrue(self.prepared.is_symlink())
+
+    def test_interrupted_extract_never_publishes(self):
+        self.prepared.rename(self.path / 'old')
+        with patch.object(cache.subprocess, 'run', side_effect=OSError('interrupted')):
+            with self.assertRaises(OSError):
+                cache.payload(self.path, self.source)
+        self.assertFalse(self.prepared.exists())
+        self.assertTrue((self.path / 'old/LICENSE').is_file())
 
 
 if __name__ == '__main__':
