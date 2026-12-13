@@ -13,7 +13,8 @@ def source_hashes():
               Path('scripts/build-app.sh'), Path('scripts/configure-updates.py'),
               Path('scripts/prepare-sparkle.sh'), Path('scripts/build-manifest.py'),
               Path('scripts/compiler_session.py'), Path('scripts/test-workspace.sh'),
-              Path('scripts/build_space.py'), Path('scripts/sign-app.py')}
+              Path('scripts/sparkle_cache.py'), Path('scripts/build_space.py'),
+              Path('scripts/sign-app.py')}
     return {str(p): hashlib.sha256(p.read_bytes()).hexdigest() for p in sorted(paths) if p.is_file() and p.name != '.DS_Store'}
 
 

@@ -1,12 +1,22 @@
 """Check headroom on the volumes a build will actually use. No reservations or writes."""
 import os
 from pathlib import Path
+import pwd
 import shutil
 
 MIB = 1024 ** 2
 FLOOR = 2_000_000_000
 TEMP = Path('/private/tmp')
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def user_caches():
+    # Temporary HOME for an isolated build must not multiply the dependency.
+    return Path(pwd.getpwuid(os.getuid()).pw_dir) / 'Library/Caches'
+
+
+def sparkle_root():
+    return Path(os.environ.get('HANQ_SPARKLE_CACHE', user_caches() / 'HanQ/Sparkle'))
 
 
 def check(budgets):
@@ -40,5 +50,5 @@ def preflight(mode, extra=0):
         budgets.append((dest, 384 * MIB))
     if mode in ('candidate', 'development'):
         budgets += [(ROOT / '.build', 64 * MIB), (ROOT / 'build', 64 * MIB),
-                    (ROOT / '.build/dependencies', 160 * MIB)]
+                    (sparkle_root(), 32 * MIB), (ROOT / '.build/dependencies', 128 * MIB)]
     return check(budgets)
