@@ -127,11 +127,15 @@ class ToolchainChecks(unittest.TestCase):
             compiler.write_text("#!/bin/sh\nexit 0\n")
             compiler.chmod(0o700)
             original = dict(os.environ)
-            with patch.dict(os.environ, {"TOOLCHAINS": "other", "SDKROOT": "/old/sdk", "SWIFT_EXEC": "/other/swiftc"}):
+            with patch.dict(os.environ, {"TOOLCHAINS": "other", "SDKROOT": "/old/sdk", "SWIFT_EXEC": "/other/swiftc",
+                                         "HANQ_TEST_SESSION": "/other/session", "HANQ_MODULE_CACHE": "/old/cache",
+                                         "HANQ_DEVELOPMENT_ROOT": "/old/source"}):
                 parent = dict(os.environ)
                 env = module.tool_environment(compiler, Path(tmp))
                 self.assertEqual(dict(os.environ), parent)
                 self.assertNotIn("TOOLCHAINS", env)
+                for key in ("HANQ_TEST_SESSION", "HANQ_MODULE_CACHE", "HANQ_DEVELOPMENT_ROOT"):
+                    self.assertNotIn(key, env)
                 self.assertNotIn("SDKROOT", env)
                 self.assertEqual(env["SWIFT_EXEC"], str(compiler))
                 self.assertEqual(env["PATH"].split(os.pathsep)[0], tmp)

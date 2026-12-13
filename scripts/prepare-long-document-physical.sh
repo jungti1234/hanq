@@ -2,18 +2,19 @@
 # Prepare a human-only, owned native editor. Never posts keys or starts a step.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?사용법: prepare-long-document-physical.sh record.json 새-결과-디렉터리}
 output=${2:?새 결과 디렉터리가 필요합니다}
 python3 scripts/prepare-app-test.py check "$record"
 [[ ! -e "$output" ]] || { echo '기존 결과를 덮어쓰지 않습니다.' >&2; exit 1; }
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-source scripts/test-workspace.sh
 stage=$(hanq_test_stage long-physical)
 printf '%s\n' "$stage" > "$output/stage.txt"
 app="$stage/HanQLongPhysical.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -target arm64-apple-macosx13.0 -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputSourceGuard.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/LongDocumentInput/Support.swift Tests/LongDocumentInput/PhysicalMain.swift -o "$app/Contents/MacOS/HanQLongPhysical"
+swiftc -target arm64-apple-macosx13.0 -module-cache-path "$HANQ_MODULE_CACHE" Tests/Support/OwnedInputSourceGuard.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/LongDocumentInput/Support.swift Tests/LongDocumentInput/PhysicalMain.swift -o "$app/Contents/MacOS/HanQLongPhysical"
 "$app/Contents/MacOS/HanQLongPhysical" --self-test > "$output/self-test.log"
 python3 - "$app" "$record" "$stage" <<'PY'
 import pathlib,plistlib,json,sys,hashlib
@@ -26,7 +27,7 @@ assert hashlib.sha256(exe.read_bytes()).hexdigest()==identity['executable_sha256
 PY
 cp "$stage/product.json" "$output/product.json"
 codesign --force --sign - "$app"
-swiftc -target arm64-apple-macosx13.0 -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputFocus.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/Support/OwnedInputSourceControl.swift -o "$stage/source-control"
+swiftc -target arm64-apple-macosx13.0 -module-cache-path "$HANQ_MODULE_CACHE" Tests/Support/OwnedInputFocus.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/Support/OwnedInputSourceControl.swift -o "$stage/source-control"
 "$stage/source-control" "$stage" taek.in.hanq.long-document-physical "$app/Contents/MacOS/HanQLongPhysical" > "$output/source-control.log" 2>&1 &
 printf '%s\n' "$!" > "$output/source-control-pid.txt"
 python3 Tests/LongDocumentInput/fixture_cache.py wait-ready "$stage"

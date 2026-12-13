@@ -13,6 +13,8 @@ import uuid
 
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parents[2]
+sys.path.insert(0, str(REPO / "scripts"))
+import compiler_session
 
 
 class FeedHandler(http.server.BaseHTTPRequestHandler):
@@ -44,7 +46,7 @@ def build_fixture(root, port):
     sources = [REPO / "Sources/HanQ" / (name + ".swift") for name in modules]
     shutil.copy2(REPO / "Resources/HanQ-MenuBar-Template.pdf", app / "Resources")
     executable = app / "MacOS/HanQReminderTrial"
-    subprocess.run(["swiftc", "-D", "HANQ_UPDATE_TESTING", "-module-cache-path", str(REPO / ".build/hanq/module-cache"),
+    subprocess.run(["swiftc", "-D", "HANQ_UPDATE_TESTING", "-module-cache-path", str(compiler_session.current()),
                     "-F", sparkle, "-framework", "Sparkle", "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../Frameworks",
                     *sources, HERE / "main.swift", "-o", executable], cwd=root, check=True)
     key = base64.b64encode(os.urandom(32)).decode()
@@ -102,4 +104,6 @@ type="application/octet-stream" length="123" sparkle:edSignature="{signature}"/>
 
 
 if __name__ == "__main__":
+    if compiler_session.SESSION not in os.environ:
+        sys.exit(compiler_session.run([sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]]))
     main()

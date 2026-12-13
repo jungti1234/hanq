@@ -1,6 +1,8 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 mode="${1:-normal}"
 [[ "$mode" == normal || "$mode" == --required ]] || { echo 'Usage: prepare-update-e2e.sh [--required]' >&2; exit 1; }
 root="/private/tmp/hanq-update-e2e-$UID"
@@ -12,10 +14,10 @@ if [[ -e "$root/installed/HanQ Update E2E.app" || -e "$root/server/update.dmg" ]
   exit 1
 fi
 sparkle=$(bash scripts/prepare-sparkle.sh)
-mkdir -p "$root/new" "$root/installed" "$root/server" .build/hanq/module-cache
-swiftc -parse-as-library -module-cache-path .build/hanq/module-cache Sources/HanQ/UpdatePolicy.swift Tests/UpdateEndToEnd/key.swift -o "$root/make-key"
+mkdir -p "$root/new" "$root/installed" "$root/server"
+swiftc -parse-as-library -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/UpdatePolicy.swift Tests/UpdateEndToEnd/key.swift -o "$root/make-key"
 "$root/make-key" "$root/test-signing.key" "$root/required.json" > "$root/public-key"
-swiftc -module-cache-path .build/hanq/module-cache -F "$sparkle" -framework Sparkle \
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" -F "$sparkle" -framework Sparkle \
   -Xlinker -rpath -Xlinker @executable_path/../Frameworks Sources/HanQ/AppUpdater.swift Sources/HanQ/UpdatePolicy.swift \
   Sources/HanQ/UpdatePolicyClient.swift Sources/HanQ/UserFacingText.swift Tests/UpdateEndToEnd/main.swift -o "$root/HanQUpdateE2E"
 python3 - "$root" "$sparkle" "$mode" <<'PY'

@@ -162,7 +162,8 @@ def run_text(args, *, env=None, cwd=None):
 def tool_environment(compiler, developer_dir):
     env = os.environ.copy()
     # Scope selection to these child processes; never change xcode-select or a shell profile.
-    for key in ("TOOLCHAINS", "SWIFT_EXEC", "SDKROOT", "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"):
+    for key in ("HANQ_TEST_SESSION", "HANQ_MODULE_CACHE", "HANQ_DEVELOPMENT_ROOT",
+                "TOOLCHAINS", "SWIFT_EXEC", "SDKROOT", "SWIFT_DRIVER_SWIFT_FRONTEND_EXEC"):
         env.pop(key, None)
     env["DEVELOPER_DIR"] = str(developer_dir)
     env["PATH"] = str(compiler.parent) + os.pathsep + env.get("PATH", "/usr/bin:/bin")

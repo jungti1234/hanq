@@ -1,16 +1,16 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-mkdir -p .build/hanq/module-cache
 source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 stage=$(hanq_test_stage hanja-candidates)
 trap 'chmod -R u+rwX "$stage"; rm -rf "$stage"' EXIT
 clang++ -fobjc-arc -framework Foundation -framework CoreServices Tests/HanjaCandidates/make-fixture.mm -o "$stage/make-fixture"
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/HanjaCandidates.swift Tests/HanjaCandidates/main.swift -o "$stage/candidate-tests"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/HanjaCandidates.swift Tests/HanjaCandidates/main.swift -o "$stage/candidate-tests"
 hanq_test_run "$stage/candidate-tests" "$stage" "$stage/make-fixture"
 app="$stage/HanjaCandidateTests.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/HanjaCandidateSelection.swift Sources/HanQ/HanjaCandidatePanel.swift Tests/HanjaCandidates/Native/main.swift -o "$app/Contents/MacOS/HanjaCandidateTests"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/HanjaCandidateSelection.swift Sources/HanQ/HanjaCandidatePanel.swift Tests/HanjaCandidates/Native/main.swift -o "$app/Contents/MacOS/HanjaCandidateTests"
 python3 - "$app" <<'PY'
 import pathlib, plistlib, sys
 app = pathlib.Path(sys.argv[1])

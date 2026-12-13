@@ -2,16 +2,16 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 stage=$(hanq_test_stage diagnostic-review)
 trap 'rm -rf "$stage"' EXIT
-mkdir -p .build/hanq/module-cache
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Tests/DiagnosticReview/main.swift -o "$stage/tests"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Tests/DiagnosticReview/main.swift -o "$stage/tests"
 hanq_test_run "$stage/tests"
-swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Tests/DiagnosticReviewIntegration/main.swift -o "$stage/integration-tests"
+swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Tests/DiagnosticReviewIntegration/main.swift -o "$stage/integration-tests"
 cp scripts/summarize-input-incident.py scripts/shared_diagnostic.py "$stage/"
 hanq_test_run "$stage/integration-tests"
 if [[ "${1:-}" == --ui ]]; then
-    swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Sources/HanQ/UserFacingText.swift Sources/HanQ/DiagnosticReviewController.swift Tests/DiagnosticReviewUI/main.swift -o "$stage/ui-tests"
+    swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/DiagnosticReview.swift Sources/HanQ/UserFacingText.swift Sources/HanQ/DiagnosticReviewController.swift Tests/DiagnosticReviewUI/main.swift -o "$stage/ui-tests"
     cp Resources/HanQ-Logo.png "$stage/HanQ-Logo.png"
     hanq_test_run "$stage/ui-tests" "$stage/review.png"
     mkdir -p .build/hanq/diagnostic-review

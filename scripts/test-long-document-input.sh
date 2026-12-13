@@ -2,6 +2,8 @@
 # The running product handles guarded synthetic HID in this owned native app.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?사용법: test-long-document-input.sh record.json 새-결과-디렉터리}
 output=${2:?새 결과 디렉터리가 필요합니다}
 if [[ "${3:-}" == --control-no-product ]]; then
@@ -17,7 +19,6 @@ fi
 [[ ! -e "$output" ]] || { echo '기존 결과를 덮어쓰지 않습니다.' >&2; exit 1; }
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-source scripts/test-workspace.sh
 stage=$(hanq_test_stage long-document)
 printf '%s\n' "$stage" > "$output/stage.txt"
 if [[ "${3:-}" != --control-no-product ]]; then

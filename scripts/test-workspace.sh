@@ -8,3 +8,19 @@ hanq_test_run() (
     cd "$stage"
     "$@"
 )
+
+# Only the compiler cache is shared. Every fixture still owns its own stage.
+hanq_compiler_session() {
+    local mode=$1
+    shift
+    if [[ -n "${HANQ_TEST_SESSION+x}" ]]; then
+        HANQ_MODULE_CACHE=$(python3 -B scripts/compiler_session.py --check) || return 1
+    elif [[ "$mode" == development || "${HANQ_DEVELOPMENT_ROOT:-}" == "$PWD" ]]; then
+        export HANQ_DEVELOPMENT_ROOT="$PWD"
+        HANQ_MODULE_CACHE="$PWD/.build/hanq/module-cache"
+        mkdir -p "$HANQ_MODULE_CACHE"
+    else
+        exec python3 -B scripts/compiler_session.py -- bash "scripts/${0##*/}" "$@"
+    fi
+    export HANQ_MODULE_CACHE
+}

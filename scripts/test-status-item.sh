@@ -2,9 +2,10 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 stage=$(hanq_test_stage status-item)
 trap 'rm -rf "$stage"' EXIT
-swiftc -target arm64-apple-macosx13.0 -module-cache-path .build/hanq/module-cache \
+swiftc -target arm64-apple-macosx13.0 -module-cache-path "$HANQ_MODULE_CACHE" \
   Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Sources/HanQ/StatusItemController.swift \
   Sources/HanQ/UserFacingText.swift Sources/HanQ/MenuBarRecoveryNotice.swift \
   Tests/StatusItem/main.swift -o "$stage/status-item-tests"

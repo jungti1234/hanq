@@ -1,15 +1,17 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 out="${1:-build/input-test-recorder}"
-mkdir -p "$out" .build/hanq/module-cache
+mkdir -p "$out"
 app="$out/HanQ Input Test Recorder.app"
 if [[ -e "$app" ]]; then
     echo "기존 앱을 덮어쓰지 않습니다: $app" >&2
     exit 1
 fi
 mkdir -p "$app/Contents/MacOS"
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/DiagnosticArchiveFormat.swift Tools/InputTestRecorder/RecorderCore.swift Tools/InputTestRecorder/main.swift -o "$app/Contents/MacOS/HanQInputTestRecorder"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/DiagnosticArchiveFormat.swift Tools/InputTestRecorder/RecorderCore.swift Tools/InputTestRecorder/main.swift -o "$app/Contents/MacOS/HanQInputTestRecorder"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">

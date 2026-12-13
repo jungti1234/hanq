@@ -3,6 +3,8 @@
 # Final body equality must be checked with HanQ's recovery completion trace.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?권한 사전 체크 기록이 필요합니다}
 output=${2:?새 결과 디렉터리가 필요합니다}
 diagnostics=${3:?한Q의 --diagnose-input 진단 파일 경로가 필요합니다}
@@ -13,7 +15,6 @@ python3 scripts/prepare-app-test.py check "$record"
 [[ ! -e "$output" ]] || { echo '기존 결과를 덮어쓰지 않습니다.' >&2; exit 1; }
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-source scripts/test-workspace.sh
 ipc=$(hanq_test_stage source-live)
 printf '%s\n' "$ipc" > "$output/ipc-path.txt"
 if [[ -n "${4:-}" ]]; then cp "$4" "$ipc/prior.json"; fi
@@ -22,7 +23,7 @@ mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>SourceInteractionFixture</string><key>CFBundleIdentifier</key><string>taek.in.hanq.source-interaction-fixture</string><key>CFBundleName</key><string>SourceInteractionFixture</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>
 PLIST
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/PhysicalLetterKeys.swift Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Sources/HanQ/RomanSwitchController.swift Tests/MismatchRecovery/Live/CapsTrial.swift Tests/MismatchRecovery/Live/TrialTrace.swift Tests/MismatchRecovery/Live/main.swift -o "$app/Contents/MacOS/SourceInteractionFixture"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/PhysicalLetterKeys.swift Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Sources/HanQ/RomanSwitchController.swift Tests/MismatchRecovery/Live/CapsTrial.swift Tests/MismatchRecovery/Live/TrialTrace.swift Tests/MismatchRecovery/Live/main.swift -o "$app/Contents/MacOS/SourceInteractionFixture"
 codesign --force --sign - "$app"
 build_number=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"]["build_number"])' "$record")
 hanq_pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main_pid"])' "$record")

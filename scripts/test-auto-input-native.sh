@@ -1,12 +1,13 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 destination="${1:?결과 JSON 경로를 지정하세요}"
 [[ ! -e "$destination" ]] || exit 1
-source scripts/test-workspace.sh
 stage=$(hanq_test_stage auto-input-native)
 trap 'rm -rf "$stage"' EXIT
-swiftc -module-cache-path .build/hanq/module-cache Tools/InputTestRecorder/AutoInputEngine.swift Tools/InputTestRecorder/AutoInputCases.swift Tests/InputTestRecorder/NativeAuto/main.swift -o "$stage/tests"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tools/InputTestRecorder/AutoInputEngine.swift Tools/InputTestRecorder/AutoInputCases.swift Tests/InputTestRecorder/NativeAuto/main.swift -o "$stage/tests"
 hanq_test_run "$stage/tests" "$stage/results.json"
 cp "$stage/results.json" "$destination"
 python3 - "$destination" <<'PY'

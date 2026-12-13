@@ -2,6 +2,8 @@
 # Explicit installed-app check, owned editor only, no global keys.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?permission record required}
 output=${2:?new output directory required}
 python3 scripts/prepare-app-test.py check "$record"
@@ -14,8 +16,8 @@ mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fixture</string><key>CFBundleIdentifier</key><string>taek.in.hanq.ax-semantics-fixture</string><key>CFBundleName</key><string>AXSemanticsFixture</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>
 PLIST
-swiftc -module-cache-path .build/hanq/module-cache Tests/Diagnostics/AXSemantics/fixture.swift -o "$app/Contents/MacOS/Fixture"
-swiftc -module-cache-path .build/hanq/module-cache Tests/SourceTimestamps/Native/marker.swift -o "$stage/marker"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/Diagnostics/AXSemantics/fixture.swift -o "$app/Contents/MacOS/Fixture"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/SourceTimestamps/Native/marker.swift -o "$stage/marker"
 codesign --force --sign - "$app"
 open -n "$app" --args "$output/result.json"
 python3 - "$output/result.json" <<'PY'

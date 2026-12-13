@@ -2,6 +2,8 @@
 # Human input only in an owned window; no key posts or global event taps.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?사용법: test-keyboard-state-physical.sh record.json 새-결과-디렉터리}
 output=${2:?새 결과 디렉터리가 필요합니다}
 prior=${3:-}
@@ -11,13 +13,12 @@ python3 scripts/prepare-app-test.py check "$record"
 [[ ! -e "$output" ]] || { echo '기존 결과를 덮어쓰지 않습니다.' >&2; exit 1; }
 mkdir -p "$output"
 output=$(cd "$output" && pwd)
-source scripts/test-workspace.sh
 stage=$(hanq_test_stage physical-keys)
 printf '%s\n' "$stage" > "$output/ipc-path.txt"
 [[ -z "$prior" ]] || cp "$prior" "$stage/prior.json"
 app="$stage/HanQPhysicalKeys.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/InputSourceAccess.swift Tests/KeyboardStateMirror/Physical/main.swift -o "$app/Contents/MacOS/HanQPhysicalKeys"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/InputSourceAccess.swift Tests/KeyboardStateMirror/Physical/main.swift -o "$app/Contents/MacOS/HanQPhysicalKeys"
 python3 - "$app" <<'PY'
 import pathlib,plistlib,sys
 p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'

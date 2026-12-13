@@ -2,6 +2,8 @@
 # Exact installed HanQ, global HID only to an owned synthetic editor.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source scripts/test-workspace.sh
+hanq_compiler_session test "$@"
 record=${1:?usage: test-source-timestamps-native.sh record.json new-output-directory}
 output=${2:?new output directory required}
 python3 scripts/prepare-app-test.py check "$record"
@@ -15,10 +17,10 @@ mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>Fixture</string><key>CFBundleIdentifier</key><string>taek.in.hanq.late-layout-fixture</string><key>CFBundleName</key><string>SourceTimestampFixture</string><key>NSPrincipalClass</key><string>HanQTimestampApplication</string></dict></plist>
 PLIST
-swiftc -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputSourceGuard.swift Tests/SourceTimestamps/Native/fixture.swift -o "$app/Contents/MacOS/Fixture"
-swiftc -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputFocus.swift Sources/HanQ/KeyboardStateMirror.swift Tests/OnsetRecovery/LateApp/PostedKeys.swift Tests/SourceTimestamps/Native/sender.swift -o "$ipc/sender"
-swiftc -module-cache-path .build/hanq/module-cache Tests/SourceTimestamps/Native/marker.swift -o "$ipc/marker"
-swiftc -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputFocus.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/Support/OwnedInputSourceControl.swift -o "$ipc/source-control"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/Support/OwnedInputSourceGuard.swift Tests/SourceTimestamps/Native/fixture.swift -o "$app/Contents/MacOS/Fixture"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/Support/OwnedInputFocus.swift Sources/HanQ/KeyboardStateMirror.swift Tests/OnsetRecovery/LateApp/PostedKeys.swift Tests/SourceTimestamps/Native/sender.swift -o "$ipc/sender"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/SourceTimestamps/Native/marker.swift -o "$ipc/marker"
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" Tests/Support/OwnedInputFocus.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/Support/OwnedInputSourceControl.swift -o "$ipc/source-control"
 codesign --force --sign - "$app"
 "$ipc/source-control" "$ipc" taek.in.hanq.late-layout-fixture "$app/Contents/MacOS/Fixture" > "$output/source-control.log" 2>&1 &
 python3 Tests/LongDocumentInput/fixture_cache.py wait-ready "$ipc"

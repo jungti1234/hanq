@@ -9,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 
+import compiler_session
+
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / '.build/dmg-design-tools'))
 
@@ -37,7 +39,7 @@ def main():
     output.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix='dmg-art-', dir=ROOT / '.build/hanq') as stage:
         renderer = Path(stage) / 'render-background'
-        run('swiftc', '-module-cache-path', ROOT / '.build/hanq/module-cache',
+        run('swiftc', '-module-cache-path', compiler_session.current(),
             ROOT / 'packaging/dmg/render-background.swift', '-o', renderer)
         run(renderer, ROOT / 'Resources/HanQ-Logo.png', output, version, build)
     dmg = output / f'HanQ-{version}-build{build}-design-preview.dmg'
@@ -49,7 +51,7 @@ def main():
         @staticmethod
         def for_file(path):
             data = subprocess.check_output([
-                'swift', '-module-cache-path', str(ROOT / '.build/hanq/module-cache'),
+                'swift', '-module-cache-path', str(compiler_session.current()),
                 '-e', 'import Foundation; let u = URL(fileURLWithPath: CommandLine.arguments[1]); '
                 'let d = try u.bookmarkData(options: [], includingResourceValuesForKeys: nil, relativeTo: nil); '
                 'FileHandle.standardOutput.write(d)', str(path)])
