@@ -61,7 +61,7 @@ check(statuses(recoveredDir).count==2 && previousStatusPreserved,"prior run stat
 // Current captures report shared writer statistics, not legacy companion writes.
 var time=100.0
 let traceDir=root.appendingPathComponent("trace")
-let trace=InputIncidentTrace(destination:traceDir,clock:{time},retention:.init(maximumAutomaticFiles:2,maximumAutomaticBytes:1_000_000))
+let trace=InputIncidentTrace(destination:traceDir,clock:{time})
 trace.captureForTest(.axDelay);trace.flush()
 check(trace.sharedStatsForTest()?.saved==1,"current pre has one shared completion")
 trace.finishCaptureWindowsForTest();trace.flush()

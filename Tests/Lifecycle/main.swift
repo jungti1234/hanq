@@ -264,11 +264,14 @@ do {
  let root=fm.temporaryDirectory.appendingPathComponent("hanq-interruption-feedback-"+UUID().uuidString)
  try fm.createDirectory(at:root,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
  defer {try? fm.removeItem(at:root)}
- let store=LegacyFixtureStore(directory:root.appendingPathComponent("store"),policy:.incidentDefault)
- let data=try JSONSerialization.data(withJSONObject:["schema":1,"incident":1,"phase":0,"trigger":5,"frames":[]] as [String:Any])
- precondition(store.save(data,incident:1,phase:0,automatic:true) == .saved)
+ let store = DiagnosticSharedStore(directory:root.appendingPathComponent("store"),preserve:true)
+ let run = UUID().uuidString
+ let value:[String:Any] = ["schema":1,"runID":run,"incident":1,"phase":0,"trigger":5]
+ let metadata = try JSONDecoder().decode(DiagnosticJSON.self,from: JSONSerialization.data(withJSONObject:value))
+ precondition(store.submit(.init(metadata:metadata,frames:[],run:run,incident:1,phase:0,trigger:5,milliseconds:1000)))
  let directory=root.appendingPathComponent("snapshot")
- try store.copyExportSnapshot(to:directory,reviewMetadata:true)
+ try fm.createDirectory(at:directory,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+ try store.copySnapshot(into:directory)
  let snapshot=try DiagnosticReviewSnapshot(directory:directory)
  let app=AppDelegate()
  app.permissionGranted=true

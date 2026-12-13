@@ -45,7 +45,7 @@ check(!errors.isEmpty,"actual injected failure has an important error file")
 let originalErrors=try errors.map{try Data(contentsOf:$0)}
 let exported=root.appendingPathComponent("pending-export")
 var exportResult:Result<Void,Error>?
-trace.prepareExport(to:exported,reviewMetadata:true){exportResult=$0}
+trace.prepareExport(to:exported){exportResult=$0}
 wait{exportResult != nil};try exportResult!.get()
 check(health(trace).menuMessage != nil,"opening export cannot clear a failed pending write")
 let snapshot=try DiagnosticReviewSnapshot(directory:exported)
@@ -76,7 +76,7 @@ let written=writer.calls
 RunLoop.current.run(until:Date().addingTimeInterval(2.1))
 check(writer.calls==written,"healthy retry timer adds no probe writes")
 let completeURL=root.appendingPathComponent("complete-export")
-exportResult=nil;trace.prepareExport(to:completeURL,reviewMetadata:true){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
+exportResult=nil;trace.prepareExport(to:completeURL){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
 let complete=try DiagnosticReviewSnapshot(directory:completeURL)
 let completeFiles=try complete.files(selected:Set(complete.incidents.map(\.id)),environment:environment)
 check(try DiagnosticReviewArchive(files:completeFiles).warningMessage==nil,"historical retry count is not an export omission")
@@ -165,7 +165,7 @@ journalTrace.setCollectionEnabled(false);journalTrace.flush();settle()
 check(health(journalTrace).menuMessage != nil,"OFF does not hide an active important error write failure")
 let pendingCritical=root.appendingPathComponent("critical-pending-export")
 var criticalExport:Result<Void,Error>?
-journalTrace.prepareExport(to:pendingCritical,reviewMetadata:true){criticalExport=$0}
+journalTrace.prepareExport(to:pendingCritical){criticalExport=$0}
 wait{criticalExport != nil};try criticalExport!.get()
 let criticalSnapshot=try DiagnosticReviewSnapshot(directory:pendingCritical)
 check(criticalSnapshot.hasRecords,"pending critical status remains reviewable without a detailed capture")
@@ -216,7 +216,7 @@ let blockedCalls=blockedWriter.calls
 RunLoop.current.run(until:Date().addingTimeInterval(2.1))
 check(blockedWriter.calls==blockedCalls,"reported stopped writer does not secretly keep retrying")
 let blockedExport=root.appendingPathComponent("blocked-export")
-exportResult=nil;blockedTrace.prepareExport(to:blockedExport,reviewMetadata:true){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
+exportResult=nil;blockedTrace.prepareExport(to:blockedExport){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
 let blockedSnapshot=try DiagnosticReviewSnapshot(directory:blockedExport)
 let blockedFiles=try blockedSnapshot.files(selected:Set(blockedSnapshot.incidents.map(\.id)),environment:environment)
 let blockedArchive=try DiagnosticReviewArchive(files:blockedFiles)
@@ -265,7 +265,7 @@ check(mixedHealth.activeIssues.contains{$0.component == .observations && $0.retr
 check(mixedHealth.notice?.detail.contains("일부")==true && mixedHealth.notice?.needsDetails==true,"mixed failures never promise every lane retries")
 check(mixedHealth.problemSummary?.retry.contains("중요 오류 기록: 자동으로")==true && mixedHealth.problemSummary?.retry.contains("사건 관측 기록: 자동 재시도가 중단")==true,"compact summary names each lane when retry states differ")
 let mixedExport=root.appendingPathComponent("mixed-export")
-exportResult=nil;mixedTrace.prepareExport(to:mixedExport,reviewMetadata:true){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
+exportResult=nil;mixedTrace.prepareExport(to:mixedExport){exportResult=$0};wait{exportResult != nil};try exportResult!.get()
 let mixedSnapshot=try DiagnosticReviewSnapshot(directory:mixedExport)
 let mixedFiles=try mixedSnapshot.files(selected:Set(mixedSnapshot.incidents.map(\.id)),environment:environment)
 let mixedWarnings=try DiagnosticReviewArchive(files:mixedFiles).warningMessage ?? ""
@@ -286,7 +286,7 @@ mixedTrace.stopAndFlush()
 // A real denied initialization records its preparation-stage cause.
 let denied=root.appendingPathComponent("denied-preflight")
 try fm.createDirectory(at:denied,withIntermediateDirectories:false,attributes:[.posixPermissions:0o500])
-let deniedStore=DiagnosticLogStore(directory:denied,policy:.incidentDefault)
+let deniedStore=DiagnosticLogStore(directory:denied)
 check(!deniedStore.verifyReadiness().ready && deniedStore.lastStorageFailure?.underlyingPOSIX==Int(EACCES),"actual denied preparation preserves the OS failure")
 try fm.setAttributes([.posixPermissions:0o700],ofItemAtPath:denied.path)
 check(deniedStore.verifyReadiness().ready && deniedStore.lastStorageFailure==nil,"successful preparation clears only the active failure")
@@ -385,7 +385,7 @@ func verifyLowSpace() throws {
     func review(_ name: String) throws -> DiagnosticReviewSnapshot {
         let target = root.appendingPathComponent(name)
         var outcome: Result<Void, Error>?
-        trace.prepareExport(to: target, reviewMetadata: true) { outcome = $0 }
+        trace.prepareExport(to: target) { outcome = $0 }
         wait { outcome != nil }
         try outcome!.get()
         return try DiagnosticReviewSnapshot(directory: target)

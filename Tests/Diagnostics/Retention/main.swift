@@ -86,7 +86,7 @@ check(delayed.save(bytes(20),incident:4,phase:0,automatic:true) == .saved,"later
 // Production no longer routes custom historical limits to a JSON writer.
 var time=100.0
 let traceDir=root.appendingPathComponent("trace")
-let trace=InputIncidentTrace(destination:traceDir,clock:{time},retention:.init(maximumAutomaticFiles:6,maximumAutomaticBytes:1_000_000))
+let trace=InputIncidentTrace(destination:traceDir,clock:{time})
 trace.mark();trace.flush();trace.finishCaptureWindowsForTest();trace.flush()
 let shared=traceDir.appendingPathComponent(DiagnosticSharedStore.directoryName)
 let protected=try fm.contentsOfDirectory(at:shared,includingPropertiesForKeys:nil).first{(try? DiagnosticSharedStore.readHeader($0).0.trigger)==1}!

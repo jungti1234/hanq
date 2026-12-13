@@ -594,3 +594,16 @@ final class LegacyFixtureStore {
     }
 
 }
+
+// Retired quota parameters are only used to generate historical test inputs.
+struct DiagnosticLogRetentionPolicy {
+    let maximumAutomaticFiles:Int
+    let maximumAutomaticBytes:Int
+    let maximumManualBytes:Int
+    static let incidentDefault=Self(maximumAutomaticFiles:64,maximumAutomaticBytes:32*1024*1024)
+    static let investigation=Self(maximumAutomaticFiles:Int.max,maximumAutomaticBytes:Int.max,maximumManualBytes:Int.max)
+    init(maximumAutomaticFiles:Int,maximumAutomaticBytes:Int,maximumManualBytes:Int=16*1024*1024){
+        precondition(maximumAutomaticFiles>0 && maximumAutomaticBytes>0 && maximumManualBytes>0)
+        self.maximumAutomaticFiles=maximumAutomaticFiles;self.maximumAutomaticBytes=maximumAutomaticBytes;self.maximumManualBytes=maximumManualBytes
+    }
+}

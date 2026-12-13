@@ -21,7 +21,6 @@ if !isWriter { try fm.createDirectory(at: root, withIntermediateDirectories: fal
 defer { if !isWriter { try? fm.removeItem(at: root) } }
 let directory = root.appendingPathComponent("source")
 let clock = TestClock()
-let policy = DiagnosticLogRetentionPolicy(maximumAutomaticFiles: 4, maximumAutomaticBytes: 1_000_000, maximumManualBytes: 1_000_000)
 func manifest(_ directory: URL) throws -> [String: Data] {
     var result:[String:Data]=[:]
     for case let file as URL in fm.enumerator(at:directory,includingPropertiesForKeys:[.isRegularFileKey])! {
@@ -31,12 +30,12 @@ func manifest(_ directory: URL) throws -> [String: Data] {
     }
     return result
 }
-func originalPayload(_ name:String)->Bool {name.hasSuffix(".hqdiag") || name.hasPrefix("incident-") || name=="storage-status.json"}
+func originalPayload(_ name:String)->Bool {name.hasSuffix(".hqdiag")}
 
-func snapshot(_ trace: InputIncidentTrace, to directory: URL, review: Bool = true) throws {
+func snapshot(_ trace: InputIncidentTrace, to directory: URL) throws {
     let done = DispatchSemaphore(value: 0)
     var result: Result<Void, Error>?
-    trace.prepareExport(to: directory, reviewMetadata: review) { result = $0; done.signal() }
+    trace.prepareExport(to: directory) { result = $0; done.signal() }
     check(done.wait(timeout: .now() + 20) == .success, "snapshot completes asynchronously")
     try result!.get()
 }
@@ -52,7 +51,7 @@ if !isWriter {
     try child.run()
     child.waitUntilExit()
     check(child.terminationReason == .exit && child.terminationStatus == 0, "first writer finished and released its exclusive store")
-    let restarted = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
+    let restarted = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now)
     restarted.flush(); complete(restarted)
     let afterRestart = root.appendingPathComponent("restarted")
     try snapshot(restarted, to: afterRestart)
@@ -63,7 +62,7 @@ if !isWriter {
     try fm.removeItem(at: root)
     exit(0)
 }
-let trace = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now, retention: policy)
+let trace = InputIncidentTrace(destination: directory, persistentOwnership: true, clock: clock.now)
 trace.context()
 let read = trace.beginRead(.mismatchAX)
 trace.endRead(.mismatchAX, read)
@@ -93,7 +92,7 @@ do {
             active.cancel()
         }
     }
-    trace.prepareExport(to: cancelledURL, reviewMetadata: true, request: active) { result in
+    trace.prepareExport(to: cancelledURL, request: active) { result in
         if case .failure(DiagnosticLogExport.Failure.cancelled) = result { stopped = true }
         done.signal()
     }
@@ -126,7 +125,7 @@ do {
 
 let copyURL = root.appendingPathComponent("copy")
 try snapshot(trace, to: copyURL)
-check(try manifest(directory) == original, "review snapshot does not change captures, ownership index or storage status")
+check(try manifest(directory) == original, "review snapshot leaves current captures and storage metadata intact")
 for name in original.keys where name.hasPrefix("Shared-v1/") && name.hasSuffix(".hqdiag") {
     check(try Data(contentsOf: directory.appendingPathComponent(name)) == Data(contentsOf: copyURL.appendingPathComponent(URL(fileURLWithPath:name).lastPathComponent)), "real review copy preserves each source payload")
 }
@@ -180,9 +179,9 @@ let off = root.appendingPathComponent("off")
 try snapshot(trace, to: off)
 let afterOffReview = try manifest(directory)
 check(!trace.enabled && afterOffReview == beforeOffReview, "collection-OFF review is read-only and does not turn collection on")
-let legacy = root.appendingPathComponent("legacy-export")
-try snapshot(trace, to: legacy, review: false)
-check(!fm.fileExists(atPath: legacy.appendingPathComponent("review-dates.json").path), "legacy full export keeps its original file set")
+let direct = root.appendingPathComponent("direct-export")
+try snapshot(trace, to: direct)
+check(!fm.fileExists(atPath: direct.appendingPathComponent("review-dates.json").path), "shared export does not create legacy review dates")
 // A memory rescue has its own file names. Compare the standalone ZIP bytes,
 // then compare decoded content to the eventual on-disk shared captures.
 func checkPendingRecoveryArchive() throws {

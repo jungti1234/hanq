@@ -141,7 +141,7 @@ check(captures.filter{$0.header.phase==1}.allSatisfy{$0.frames.map(\.millisecond
 check(liveJournal.flush(timeout:5),"trace facts flushed")
 let export=root.appendingPathComponent("export"),done=DispatchSemaphore(value:0)
 var exportError:Error?
-trace.prepareExport(to:export,reviewMetadata:true){result in if case .failure(let e)=result{exportError=e};done.signal()}
+trace.prepareExport(to:export){result in if case .failure(let e)=result{exportError=e};done.signal()}
 check(done.wait(timeout:.now()+10) == .success && exportError==nil,"snapshot export")
 let review=try! DiagnosticReviewSnapshot(directory:export)
 check(review.incidents.count==2 && review.incidents.allSatisfy(\.complete),"review recognizes shared incidents")
@@ -325,7 +325,7 @@ let preserveDir=directory("critical-preserved"),preserveJournal=DiagnosticCritic
 preserveJournal.record(cause);check(preserveJournal.flush(timeout:5),"preservation fixture error durable")
 errorWall+=100*3600
 check(preserveJournal.flush(timeout:5) && (try! records(preserveDir)).count==1,"explicit investigation preserves errors beyond default age")
-let preserveTrace=InputIncidentTrace(destination:nil,retention:.investigation)
+let preserveTrace=InputIncidentTrace(destination:nil,preserve:true)
 check(preserveTrace.preservesDiagnostics,"investigation bootstrap retains critical journal policy");preserveTrace.stopAndFlush()
 // Ordinary and manual pending memory are independent and follow retry queues.
 let memory=DiagnosticCaptureMemory()

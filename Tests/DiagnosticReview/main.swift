@@ -11,7 +11,7 @@ let root = fm.temporaryDirectory.appendingPathComponent("hanq-review-tests-" + U
 try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 defer { try? fm.removeItem(at: root) }
 let live = root.appendingPathComponent("live")
-let store = LegacyFixtureStore(directory: live, policy: .incidentDefault)
+let store = DiagnosticSharedStore(directory: live, preserve: true)
 let run = UUID().uuidString
 func capture(_ id: Int, _ phase: Int, runID: String? = nil, trigger: Int? = nil) throws -> Data {
     let cause = trigger ?? (id == 6 ? 2 : 1)
@@ -30,11 +30,38 @@ func capture(_ id: Int, _ phase: Int, runID: String? = nil, trigger: Int? = nil)
         "observationDelivery": ["overflow": ["1": 3], "coalesced": ["1": 5], "omitted": ["1": 7]]]
     return try JSONSerialization.data(withJSONObject: object)
 }
-for id in 1...7 { for phase in 0...1 { check(store.save(try capture(id, phase), incident: id, phase: phase, automatic: id == 6) == .saved, "fixture saves") } }
+
+// Exercise presentation independently of the archive decoder with partial
+// and invalid fields that must never appear verbatim in a user preview.
+func project(_ object: [String: Any]) throws -> DiagnosticReviewDocument {
+    let frames = object["frames"] as! [[String: Any]]
+    return try DiagnosticReviewSnapshot.capture(object, phase: 0) { visit in
+        for frame in frames { try visit(frame) }
+    }
+}
+let synthetic = try JSONSerialization.jsonObject(with: capture(7,0)) as! [String:Any]
+let projection = try project(synthetic)
+func savePair(_ id: Int, trigger: Int? = nil, runID: String = run, phases: [Int] = [0,1], at: Int64? = nil) throws {
+    for phase in phases {
+        var value = try JSONSerialization.jsonObject(with: capture(id,phase,runID:runID,trigger:trigger)) as! [String:Any]
+        value.removeValue(forKey:"frames")
+        let json = try JSONDecoder().decode(DiagnosticJSON.self, from:JSONSerialization.data(withJSONObject:value))
+        let frame = InputIncidentTrace.Frame(sequence:id*2+phase, milliseconds:id*100, lane:.main, kind:.sourceBoundary,
+            event:0, edge:0, category:8, inputOrigin:0, consumed:false, durationMicros:0, count:0, selected:false, field:0,
+            decisionTiming:nil, observationTiming:nil)
+        let packet = try DiagnosticPackedFrame(frame)
+        check(store.submit(.init(metadata:json,frames:[packet],run:runID,incident:id,phase:phase,
+            trigger:value["trigger"] as! Int,milliseconds:at ?? Int64(1_800_000_000_000+id*1_000+phase))),"shared phase saved")
+    }
+}
+func takeSnapshot(_ url:URL) throws -> DiagnosticReviewSnapshot {
+    try fm.createDirectory(at:url,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+    try store.copySnapshot(into:url)
+    return try DiagnosticReviewSnapshot(directory:url)
+}
+for id in 1...7 {try savePair(id)}
 let snapshotURL = root.appendingPathComponent("snapshot")
-try store.copyExportSnapshot(to: snapshotURL, reviewMetadata: true)
-check(fm.fileExists(atPath: snapshotURL.appendingPathComponent("review-dates.json").path), "source creation dates accompany review snapshot")
-let snapshot = try DiagnosticReviewSnapshot(directory: snapshotURL)
+let snapshot = try takeSnapshot(snapshotURL)
 check(snapshot.incidents.count == 7, "full list is not limited to five visible rows")
 check(snapshot.incidents.first?.number == 7, "latest first")
 check(snapshot.incidents.allSatisfy(\.complete), "pre and post group into one incident")
@@ -45,30 +72,32 @@ let environment = DiagnosticReviewEnvironment(
     diagnosticsEnabled: true, inputMonitoringEnabled: true, cachedAccessibilityPermission: true, updateRestricted: false)
 let selection = Set([snapshot.incidents[0].id])
 let files = try snapshot.files(selected: selection, environment: environment)
-check(files.count == 5, "one incident exports summary, environment, two phases, storage status")
+check(files.contains{$0.path == "selection-manifest.json"}, "shared selection carries its dependency manifest")
 check(files.contains { $0.path == "environment.json" }, "environment is unconditional")
-let rawFiles = files.filter { $0.path.hasPrefix("incident-") }
+func originals(_ files: [DiagnosticReviewFile]) -> [DiagnosticReviewFile] {
+    files.filter { DiagnosticSharedStore.validName($0.path) && !$0.sharedDependency }
+}
+let rawFiles = originals(files)
 check(rawFiles.count == 2, "whole original pre and post pair included")
-let text = files.map(\.readableText).joined()
+let text = projection.readableText + files.map(\.readableText).joined()
 check(text.contains("부가 정보 제한") && text.contains("일부 상태 기준값, 앱 정보 또는 누적 통계"), "post metadata warning survives review")
 for secret in ["SECRET_INPUT", "SECRET_CLIPBOARD", "SECRET_PASSWORD", "SECRET_UNKNOWN", "SECRET/PATH", "keyClass", "timestampMicros", "incomingFlags", "998877", "123456789"] {
     check(!text.contains(secret), "preview does not display arbitrary strings or raw event metadata: \(secret)")
 }
-let before = rawFiles.first { (try? JSONSerialization.jsonObject(with: $0.data) as? [String: Any])?["phase"] as? Int == 0 }!
+let before = rawFiles.first { $0.path == snapshot.incidents[0].originals[0]!.filename }!
 for file in rawFiles {
-    check(try file.data == Data(contentsOf: live.appendingPathComponent(file.path)), "selected log keeps exact original filename and source bytes")
+    check(try file.data == Data(contentsOf: store.directory.appendingPathComponent(file.path)), "selected logs match their originals")
 }
-check(try files.last!.data == Data(contentsOf: snapshotURL.appendingPathComponent("storage-status.json")), "storage status keeps exact writer-snapshot bytes")
-let rawObject = try JSONSerialization.jsonObject(with: before.data) as! [String: Any]
-let rawFrames = rawObject["frames"] as! [[String: Any]]
-check(rawObject["runID"] as? String == run && rawFrames.count == 11, "raw run identity and every frame survive")
-check(rawFrames.last?["kind"] as? Int == 999 && rawFrames.last?["text"] as? String == "SECRET_UNKNOWN", "unknown raw fields and synthetic sentinel values are not silently projected away")
-check((rawFrames[0]["eventEvidence"] as? [String: Any])?["timestampMicros"] as? Int == 123456789, "original event timing survives export")
+let storage = files.first { $0.path == "shared-storage-status.json" }!
+check(try storage.data == Data(contentsOf: snapshotURL.appendingPathComponent(storage.path)), "current status bytes")
+let expanded = try DiagnosticArchiveReader.expand(before.path, in:snapshotURL)
+check(expanded.header.runID == run && expanded.frames.count == 1, "raw run identity and frames survive")
+let metadata = try JSONSerialization.jsonObject(with: JSONEncoder().encode(expanded.metadata)) as! [String:Any]
+check(metadata["clipboard"] as? String == "SECRET_CLIPBOARD", "sentinel stays in the unmodified test payload only")
 check(before.readableText == before.previewDocument?.readableText, "screen interpretation stays separate from original bytes")
 for phrase in ["전환 대기 기한 초과", "보정 시작", "허용 상태 관측", "95000µs", "자리 부족", "반복 관측 묶음", "후보와 본문 불일치", "해석하지 못한 판단 사유", "두벌식", "시스템 키보드 배열", "스레드 변경 관측 수　1"] {
-    check(before.readableText.contains(phrase), "readable fixed-label interpretation: \(phrase)")
+    check(projection.readableText.contains(phrase), "readable fixed-label interpretation: \(phrase)")
 }
-check(files.last!.readableText.contains("내역 (누적)"), "storage counters retain concise cumulative scope")
 let exportedSummary = String(data: try files.first!.data, encoding: .utf8)!
 check(exportedSummary == files.first!.readableText, "summary preview and exported text match exactly")
 check(files.first!.readableText.contains("기록 수　1건")
@@ -90,18 +119,16 @@ let unknownEnvironment = DiagnosticReviewEnvironment(
 let unknownEnvironmentFile = try DiagnosticReviewFile(environment: unknownEnvironment)
 check(unknownEnvironmentFile.readableText.contains("한영키 설정　꺼짐") && unknownEnvironmentFile.readableText.contains("Caps Lock 전환　미확인")
       && unknownEnvironmentFile.readableText.contains("로그인 자동 실행　승인 필요"), "environment preview changes with observed values and preserves unknown/approval states")
-check(files.last!.readableText.contains("자동 기록　2개 ·") && files.last!.readableText.contains("수동 기록　12개 ·"), "storage preview labels file counts separately from incident counts")
-check(files.last!.readableText.contains("기록된 내역 없음") && !files.last!.readableText.contains("저장 시도")
-      && !files.last!.readableText.contains("저장 성공") && !files.last!.readableText.contains("(바이트)"), "zero issue counters and internal totals do not clutter storage preview")
+check(storage.readableText.contains("저장과 중복 제거") && storage.readableText.contains("완료 · 대기 바이트"), "actual shared writer state shown")
 let two = try snapshot.files(selected: Set(snapshot.incidents.prefix(2).map(\.id)), environment: environment)
-check(two.count == 7, "multi-select preserves both complete pairs")
+check(originals(two).count == 4, "multi-select preserves both complete pairs")
 let five = try snapshot.files(selected: Set(snapshot.incidents.prefix(5).map(\.id)), environment: environment)
-check(five.count == 13, "five incidents include ten pre/post files and all mandatory documents")
+check(originals(five).count == 10, "five incidents include ten pre/post files and all mandatory documents")
 check(five.first!.readableText.contains("기록 수　5건"), "pre/post pairs count as five incidents")
-check(try five.filter { $0.path.hasPrefix("incident-") }.allSatisfy { file in
+check(try originals(five).allSatisfy { file in
     try Data(contentsOf: snapshotURL.appendingPathComponent(file.path)) == file.data
 }, "all five selected pairs retain original bytes")
-check(try snapshot.files(selected: Set(snapshot.incidents.suffix(5).map(\.id)), environment: environment).count == 13, "older incidents beyond the first five remain selectable")
+check(try originals(snapshot.files(selected: Set(snapshot.incidents.suffix(5).map(\.id)), environment: environment)).count == 10, "older incidents beyond the first five remain selectable")
 do {
     _ = try snapshot.files(selected: Set(snapshot.incidents.prefix(6).map(\.id)), environment: environment)
     check(false, "six incidents rejected")
@@ -109,8 +136,7 @@ do {
 do { _ = try snapshot.files(selected: [], environment: environment); check(false, "empty selection rejected") } catch { check(true, "empty selection rejected") }
 do { _ = try snapshot.files(selected: ["absent"], environment: environment); check(false, "unknown selection rejected") } catch { check(true, "unknown selection rejected") }
 
-// The live store changes after review, but the reviewed snapshot and ZIP stay fixed.
-check(store.save(try capture(8, 0), incident: 8, phase: 0, automatic: false) == .saved, "new live incident")
+try savePair(8, phases:[0])
 let archive = try DiagnosticReviewArchive(files: files)
 let original = try Data(contentsOf: archive.url)
 check(original.count == archive.bytes && archive.sourceBytes == files.reduce(0) { $0 + $1.bytes }, "actual compressed and source sizes")
@@ -138,30 +164,22 @@ check(try Data(contentsOf: output) == original, "tamper failure preserves destin
 check(!((try fm.contentsOfDirectory(atPath: root.path)).contains { $0.hasPrefix(".HanQ-Review-") }), "failed publication cleans temporary copies")
 
 // Different runs can reuse incident numbers; an absent phase is explicitly visible.
+let otherRun = UUID().uuidString
+try savePair(42,runID:run,phases:[0],at:1_800_000_120_000)
+try savePair(42,runID:otherRun,phases:[0],at:1_800_000_121_000)
 let secondRun = root.appendingPathComponent("other-run")
-try fm.createDirectory(at: secondRun, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-let names = ["incident-1-0-a.json", "incident-1-0-b.json"]
-for (index, name) in names.enumerated() {
-    let path = secondRun.appendingPathComponent(name)
-    try capture(1, 0, runID: index == 0 ? run : UUID().uuidString).write(to: path)
-    try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
-}
-for (name, data) in [("review-dates.json", try JSONEncoder().encode([names[0]: 1000.0, names[1]: 2000.0])), ("storage-status.json", Data("{\"schema\":1,\"status\":{}}".utf8))] {
-    let path = secondRun.appendingPathComponent(name); try data.write(to: path); try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
-}
-let other = try DiagnosticReviewSnapshot(directory: secondRun)
-check(other.incidents.count == 2 && other.incidents.allSatisfy { !$0.complete }, "run identity separates reused IDs and shows incomplete captures")
-check(other.incidents[0].savedAt! > other.incidents[1].savedAt!, "source creation date ordering")
-let incompleteFiles = try other.files(selected: Set(other.incidents.map(\.id)), environment: environment)
-check(incompleteFiles.first!.readableText.contains("발생 후 기록 없음"), "incomplete summary identifies the missing phase")
-check(incompleteFiles.last!.readableText.contains("미확인") && !incompleteFiles.last!.readableText.contains("기록된 내역 없음"), "missing storage counters are not treated as zero failures")
-let invalid = secondRun.appendingPathComponent(names[0]); try Data("{}".utf8).write(to: invalid)
+let other = try takeSnapshot(secondRun)
+let partial = other.incidents.filter { $0.number == 42 }
+check(partial.count == 2 && partial.allSatisfy { !$0.complete }, "run identity separates incomplete captures")
+check(partial[0].savedAt! > partial[1].savedAt!, "capture header timestamps order the records")
+let incompleteFiles = try other.files(selected:Set(partial.map(\.id)), environment:environment)
+check(incompleteFiles.first!.readableText.contains("발생 후 기록 없음"), "missing phase identified")
+let invalid = partial.first!.originals[0]!.url
+try Data("{}".utf8).write(to:invalid)
 do { _ = try DiagnosticReviewSnapshot(directory: secondRun); check(false, "invalid capture fails visibly") } catch { check(true, "invalid capture fails visibly") }
 check(fm.fileExists(atPath: live.path), "review never deletes live store")
-for phase in 0...1 { check(store.save(try capture(9, phase, trigger: 6), incident: 9, phase: phase, automatic: true) == .saved, "recovery-start fixture saves") }
-let recoveryURL = root.appendingPathComponent("recovery-review")
-try store.copyExportSnapshot(to: recoveryURL, reviewMetadata: true)
-let recovery = try DiagnosticReviewSnapshot(directory: recoveryURL)
+try savePair(9,trigger:6,at:1_800_000_125_000)
+let recovery = try takeSnapshot(root.appendingPathComponent("recovery-review"))
 let recoveryFiles = try recovery.files(selected: [recovery.incidents.first!.id], environment: environment)
 check(recoveryFiles.contains { $0.readableText.contains("최초 보정 감지 사유　영문 결과 불일치") }, "first detector reason survives readable projection")
 do {
@@ -169,36 +187,9 @@ do {
     check(false, "unsafe export path rejected")
 } catch { check(true, "unsafe export path rejected") }
 
-func previewSnapshot(_ frames: [[String: Any]], status: [String: Any] = [:]) throws -> DiagnosticReviewSnapshot {
-    let directory = root.appendingPathComponent(UUID().uuidString)
-    try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
-    let name = "incident-1-0-fixture.json"
-    let capture: [String: Any] = ["schema": 1, "runID": UUID().uuidString, "incident": 1, "phase": 0, "trigger": 3, "frames": frames]
-    for (name, object) in [(name, capture), ("review-dates.json", [name: 1000.0]), ("storage-status.json", ["schema": 1, "status": status])] as [(String, [String: Any])] {
-        let path = directory.appendingPathComponent(name)
-        try JSONSerialization.data(withJSONObject: object).write(to: path)
-        try fm.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path.path)
-    }
-    return try DiagnosticReviewSnapshot(directory: directory)
+func projected(_ frames: [[String:Any]]) throws -> DiagnosticReviewDocument {
+    try project(["frames":frames])
 }
-func projected(_ frames: [[String: Any]]) throws -> DiagnosticReviewDocument {
-    try previewSnapshot(frames).incidents[0].documents[0]!
-}
-let issues: [String: Any] = ["automaticFiles": 8, "automaticBytes": 2_000_000, "manualFiles": 2,
-    "manualBytes": 1024, "limited": 4, "retired": 0, "unavailable": 2,
-    "encodingFailures": 0, "statusWriteFailures": 1, "lastFailureStage": 17,
-    "lastErrno": 13, "unknownFutureField": "SYNTHETIC_ORIGINAL_ONLY"]
-let issueSnapshot = try previewSnapshot([], status: issues)
-let issueFiles = try issueSnapshot.files(selected: [issueSnapshot.incidents[0].id], environment: environment)
-let issueFile = issueFiles.last!
-check(issueFile.readableText.contains("한도로 저장 생략　4회") && issueFile.readableText.contains("저장 불가　2회")
-      && issueFile.readableText.contains("저장 상태 기록 실패　1회"), "nonzero failure and omission counters remain visible")
-check(!issueFile.readableText.contains("기한 경과") && !issueFile.readableText.contains("진단 파일 생성 실패"), "zero issue details are omitted from preview only")
-check(!issueFile.readableText.contains("lastErrno") && !issueFile.readableText.contains("SYNTHETIC_ORIGINAL_ONLY"), "internal error details remain outside readable preview")
-check(try issueFile.data == Data(contentsOf: issueSnapshot.directory.appendingPathComponent("storage-status.json"))
-      && String(data: issueFile.data, encoding: .utf8)!.contains("SYNTHETIC_ORIGINAL_ONLY"), "storage simplification preserves every original byte including unknown fields")
-let missingPhaseFiles = try issueSnapshot.files(selected: [issueSnapshot.incidents[0].id], environment: environment)
-check(missingPhaseFiles.first!.readableText.contains("발생 후 기록 없음"), "summary never hides incomplete capture")
 let startedRead = try projected([["kind": 2, "category": 1, "durationMicros": 0]])
 check(startedRead.readableText.contains("최대 접근성 조회 시간　미측정"), "unfinished AX read is not reported as a completed zero-duration lookup")
 let invalidClock = try projected([

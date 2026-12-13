@@ -783,7 +783,6 @@ final class DiagnosticCriticalJournal {
     typealias Header=DiagnosticCriticalLane.Header
     typealias Decoded=DiagnosticCriticalLane.Decoded
     typealias Status=DiagnosticCriticalLane.Status
-    static let filenames=DiagnosticCriticalLane.filenames // read-only v2 compatibility
     static let maximumSegmentBytes=DiagnosticCriticalLane.maximumSegmentBytes
     static let laneDirectories=["CriticalErrors-v3","CriticalObservations-v3","CriticalTerminal-v3"]
     private let errors:DiagnosticCriticalLane,observations:DiagnosticCriticalLane,terminal:DiagnosticCriticalLane
@@ -829,10 +828,9 @@ final class DiagnosticCriticalJournal {
     }
     static func decode(_ data:Data)->Decoded? {DiagnosticCriticalLane.decode(data)}
     static func exportedName(_ name:String)->Bool {
-        filenames.map{String($0.dropFirst())}.contains(name) || DiagnosticCriticalLane.validName("."+name)
+        DiagnosticCriticalLane.validName("."+name)
     }
     static func forEachFile(_ dir:Int32,_ body:(String,Data)throws->Void)throws {
-        try DiagnosticCriticalLane.forEachFile(dir,body)
         for name in laneDirectories {
             let fd=openat(dir,name,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)
             if fd<0{if errno==ENOENT{continue};throw DiagnosticLogExport.Failure.unavailable};defer{close(fd)}

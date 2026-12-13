@@ -62,9 +62,6 @@ try! DiagnosticCriticalJournal.forEachFile(liveFD){name,data in
     try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
 }
 close(liveFD)
-for (name,value) in [("review-dates.json","{}"),("storage-status.json","{\"schema\":1,\"status\":{}}")] {
-    let p=snapshot.appendingPathComponent(name);try! Data(value.utf8).write(to:p);try! fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:p.path)
-}
 var blocked=true,total=0,retry=100.0
 let partial=DiagnosticSharedStore(directory:directory("partial"),preserve:true,retryClock:{retry},writer:{fd,p,n in
     if blocked,total>=100000{errno=ENOSPC;return -1}

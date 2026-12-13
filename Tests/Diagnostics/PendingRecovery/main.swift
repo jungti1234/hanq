@@ -12,8 +12,6 @@ let environment=DiagnosticReviewEnvironment(appVersion:"0",build:"433",macOSVers
 func exported(_ store:DiagnosticSharedStore,_ name:String)throws->DiagnosticReviewSnapshot {
  let dest=directory(name),pending=try store.copyReviewSnapshot(into:dest,request:DiagnosticSnapshotRequest())
  try DiagnosticSharedStore.writeExport(try JSONEncoder().encode(pending),to:dest.appendingPathComponent("pending-export.json"))
- try DiagnosticSharedStore.writeExport(Data("{}".utf8),to:dest.appendingPathComponent("review-dates.json"))
- try DiagnosticSharedStore.writeExport(Data("{\"schema\":1,\"status\":{}}".utf8),to:dest.appendingPathComponent("storage-status.json"))
  return try DiagnosticReviewSnapshot(directory:dest)
 }
 func input(_ incident:Int,_ phase:Int=0)->DiagnosticSharedStore.Input{.init(metadata:.object(["schema":.integer(1),"build":.string("433")]),frames:packets,run:run,incident:incident,phase:phase,trigger:1,milliseconds:1000000)}
@@ -134,8 +132,6 @@ var journalPending=DiagnosticPendingExport()
 for (name,data,count) in try journal.pendingExport(){try DiagnosticSharedStore.writeExport(data,to:journalCopy.appendingPathComponent(name));journalPending.journalFiles[name]=count}
 check(journalPending.journalFiles.values.reduce(0,+)==1,"one important error enters memory rescue")
 try DiagnosticSharedStore.writeExport(try JSONEncoder().encode(journalPending),to:journalCopy.appendingPathComponent("pending-export.json"))
-try DiagnosticSharedStore.writeExport(Data("{}".utf8),to:journalCopy.appendingPathComponent("review-dates.json"))
-try DiagnosticSharedStore.writeExport(Data("{\"schema\":1,\"status\":{}}".utf8),to:journalCopy.appendingPathComponent("storage-status.json"))
 let journalIssues=DiagnosticStorageIssueSnapshot(issues:[.init(component:.criticalErrors,failure:.posix(.storageWrite,ENOSPC),retry:.automatic),.init(component:.detail,failure:.policy(.storageOwnership,1),retry:.stopped)])
 try DiagnosticSharedStore.writeExport(try JSONEncoder().encode(journalIssues),to:journalCopy.appendingPathComponent("storage-issues.json"))
 // An independent, already-persisted journal is visible in a normal review.

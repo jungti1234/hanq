@@ -14,35 +14,43 @@ let fm = FileManager.default
 let root = fm.temporaryDirectory.appendingPathComponent("hanq-review-ui-" + UUID().uuidString)
 try fm.createDirectory(at: root, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 defer { try? fm.removeItem(at: root) }
-let store = LegacyFixtureStore(directory: root.appendingPathComponent("store"), policy: .incidentDefault)
-let run = UUID().uuidString
-for incident in 1...12 {
-    for phase in 0...1 {
-        let data = try JSONSerialization.data(withJSONObject: ["schema": 1, "runID": run, "build": "296", "incident": incident, "phase": phase, "trigger": incident % 2 == 0 ? 1 : 3,
-            "discardedOldFrames": 4,
-            "frames": [["kind": 7, "category": 8], ["kind": 6, "category": 1], ["kind": 11, "controlEvidence": ["runtime": 3]]]] as [String: Any])
-        check(store.save(data, incident: incident, phase: phase, automatic: incident % 2 != 0) == .saved, "synthetic capture")
-    }
-}
-let snapshotURL = root.appendingPathComponent("snapshot")
-try store.copyExportSnapshot(to: snapshotURL, reviewMetadata: true)
-// Exercise the actual list cell with a known timestamp and a leading zero.
-let knownTime = try JSONDecoder().decode([String: Double].self,
-    from: Data(contentsOf: snapshotURL.appendingPathComponent("review-dates.json")))
 var moment = DateComponents()
 moment.calendar = Calendar(identifier: .gregorian)
 moment.timeZone = .current
 moment.year = 2026; moment.month = 12; moment.day = 7
 moment.hour = 10; moment.minute = 42; moment.second = 18
 let preciseTime = moment.date!.timeIntervalSince1970 + 0.024
-try JSONEncoder().encode(knownTime.mapValues { _ in preciseTime })
-    .write(to: snapshotURL.appendingPathComponent("review-dates.json"), options: .atomic)
+
+let store = DiagnosticSharedStore(directory: root.appendingPathComponent("store"),preserve:true)
+let saved = Int64((preciseTime * 1000).rounded())
+for incident in 1...12 {
+    let run = UUID().uuidString
+    for phase in 0...1 {
+        let trigger = incident % 2 == 0 ? 1 : 3
+        let value:[String:Any] = ["schema":1,"runID":run,"incident":incident,"phase":phase,"trigger":trigger]
+        let metadata = try JSONDecoder().decode(DiagnosticJSON.self,from: JSONSerialization.data(withJSONObject:value))
+        let frame = InputIncidentTrace.Frame(sequence:incident*2+phase,milliseconds:incident*100,lane:.main,kind:.sourceBoundary,
+            event:0,edge:0,category:8,inputOrigin:0,consumed:false,durationMicros:0,count:0,selected:false,field:0,decisionTiming:nil,observationTiming:nil)
+        let packet = try DiagnosticPackedFrame(frame)
+        check(store.submit(.init(metadata:metadata,frames:[packet],run:run,incident:incident,phase:phase,trigger:trigger,milliseconds:saved)), "shared capture")
+    }
+}
+let snapshotURL = root.appendingPathComponent("snapshot")
+try fm.createDirectory(at:snapshotURL,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+try store.copySnapshot(into:snapshotURL)
 let snapshot = try DiagnosticReviewSnapshot(directory: snapshotURL)
 let environment = DiagnosticReviewEnvironment(
     appVersion: "0.3.1-beta.1", build: "306", macOSVersion: "15.7.9", modelIdentifier: "Mac14,7", keyboardLayout: .twoSet,
     koreanKeyEnabled: true, hanjaKeyEnabled: true, hudEnabled: true, capsLockSwitchEnabled: true, loginItemState: .enabled,
     diagnosticsEnabled: true, inputMonitoringEnabled: true, cachedAccessibilityPermission: true, updateRestricted: false)
 let controller = DiagnosticReviewController(environment: environment)
+
+func visibleCount(_ count: Int) throws -> Int {
+    let files = try snapshot.files(selected:Set(snapshot.incidents.prefix(count).map(\.id)),environment:environment)
+    check(files.filter{DiagnosticSharedStore.validName($0.path) && !$0.sharedDependency}.count == count*2, "both captured phases for each selected incident")
+    return files.filter{!$0.archiveOnly && !$0.sharedDependency}.count + (files.contains{$0.sharedDependency} ? 1 : 0)
+}
+let oneRowCount = try visibleCount(1), twoRowCount = try visibleCount(2), fiveRowCount = try visibleCount(5)
 let window = controller.window!
 window.appearance = NSAppearance(named: .aqua)
 window.setFrameOrigin(NSPoint(x: -5000, y: -5000))
@@ -63,7 +71,7 @@ let deadline = Date().addingTimeInterval(15)
 while fileTable.numberOfRows == 0 && Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
 check(recordTable.numberOfRows == 12, "all records exist beyond five visible rows")
 check(recordTable.enclosingScrollView?.hasVerticalScroller == true, "all records can scroll")
-check(fileTable.numberOfRows == 5, "latest incident selected and all mandatory files included")
+check(fileTable.numberOfRows == oneRowCount, "latest incident selected and all mandatory files included")
 let selectionLabel = views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "선택한 기록 1/5건" }
 check(selectionLabel != nil, "one incident selected by default with persistent count")
 check(views.compactMap { $0 as? NSTextField }.contains { $0.stringValue == "보관 중인 최근 기록" }, "agreed title")
@@ -76,10 +84,9 @@ fileTable.selectRowIndexes(IndexSet(integer: 0), byExtendingSelection: false)
 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
 check(preview.string.contains("기록 수　1건") && preview.string.contains("발생 전·후 모두 있음")
       && !preview.string.contains("incident-"), "actual summary view uses the concise exported summary")
-fileTable.selectRowIndexes(IndexSet(integer: 4), byExtendingSelection: false)
+fileTable.selectRowIndexes(IndexSet(integer:oneRowCount-1),byExtendingSelection:false)
 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
-check(preview.string.contains("보관 중인 파일") && preview.string.contains("기록된 내역 없음")
-      && !preview.string.contains("저장 시도"), "actual storage view uses usage and meaningful issue state")
+check(preview.string.contains("저장과 중복 제거") && preview.string.contains("실패 · 대기 초과 · 부분 파일"),"real shared storage status")
 check(!preview.string.contains("검토 시점") && !preview.string.contains("선택한 기록의 결과 아님"), "storage heading has no explanatory suffixes")
 fileTable.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
@@ -154,12 +161,12 @@ func awaitFiles(_ count: Int) {
     while fileTable.numberOfRows != count && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.02)) }
 }
 checkbox(1).performClick(nil)
-awaitFiles(7)
-check(fileTable.numberOfRows == 7, "checkbox updates exact selected-file set")
+awaitFiles(twoRowCount)
+check(fileTable.numberOfRows == twoRowCount, "checkbox updates exact selected-file set")
 let staleCheckbox = checkbox(5)
 for row in 2...4 { checkbox(row).performClick(nil) }
-awaitFiles(13)
-check(fileTable.numberOfRows == 13, "five incidents export all ten pre/post documents")
+awaitFiles(fiveRowCount)
+check(fileTable.numberOfRows == fiveRowCount, "five incidents export all ten pre/post documents")
 check(selectionLabel?.stringValue == "선택한 기록 5/5건", "persistent selection count reaches five")
 check((0...4).allSatisfy { checkbox($0).isEnabled && checkbox($0).state == .on }, "five selected checkboxes stay enabled for deselection")
 check((5...11).allSatisfy { !checkbox($0).isEnabled && checkbox($0).state == .off }, "all unselected checkboxes disabled at five including offscreen rows")
@@ -168,7 +175,7 @@ checkbox(5).performClick(nil)
 check(selectionLabel?.stringValue == "선택한 기록 5/5건", "sixth checkbox cannot add an incident")
 // A queued action from a previously enabled cell must obey the same limit.
 app.sendAction(staleCheckbox.action!, to: staleCheckbox.target, from: staleCheckbox)
-check(selectionLabel?.stringValue == "선택한 기록 5/5건" && fileTable.numberOfRows == 13, "stale action cannot bypass five-incident limit")
+check(selectionLabel?.stringValue == "선택한 기록 5/5건" && fileTable.numberOfRows == fiveRowCount, "stale action cannot bypass five-incident limit")
 fileTable.selectRowIndexes(IndexSet(integer: 2), byExtendingSelection: false)
 recordTable.scrollRowToVisible(0)
 RunLoop.current.run(until: Date().addingTimeInterval(0.05))
@@ -180,7 +187,7 @@ checkbox(4).performClick(nil)
 check(selectionLabel?.stringValue == "선택한 기록 4/5건", "deselection updates count immediately")
 check(checkbox(11).isEnabled, "deselecting re-enables older unselected records")
 checkbox(11).performClick(nil)
-awaitFiles(13)
+awaitFiles(fiveRowCount)
 check(checkbox(11).state == .on && selectionLabel?.stringValue == "선택한 기록 5/5건", "older record can replace a selected incident")
 for row in [0, 1, 2, 3, 11] { checkbox(row).performClick(nil) }
 check(selectionLabel?.stringValue == "선택한 기록 0/5건" && fileTable.numberOfRows == 0, "all records can be deselected")
@@ -196,17 +203,14 @@ check(finder.isHidden && !feedbackButton.isHidden && feedbackButton.isEnabled, "
 feedbackButton.performClick(nil)
 check(feedbackCount == 1 && !saveButton.isEnabled, "feedback needs no selection")
 checkbox(0).performClick(nil)
-awaitFiles(5)
-check(fileTable.numberOfRows == 5 && saveButton.isEnabled && selectionLabel?.stringValue == "선택한 기록 1/5건", "new selection replaces stale async results and enables saving without capacity gate")
+awaitFiles(oneRowCount)
+check(fileTable.numberOfRows == oneRowCount && saveButton.isEnabled && selectionLabel?.stringValue == "선택한 기록 1/5건", "new selection replaces stale async results and enables saving without capacity gate")
 // Keep the general export available when the only saved data is its event journal.
 let eventsOnlyURL = root.appendingPathComponent("events-only-snapshot")
 let journalURL = root.appendingPathComponent("journal-source")
 for directory in [eventsOnlyURL, journalURL] {
     try fm.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
 }
-try Data("{}".utf8).write(to: eventsOnlyURL.appendingPathComponent("review-dates.json"))
-try fm.copyItem(at: snapshotURL.appendingPathComponent("storage-status.json"),
-                to: eventsOnlyURL.appendingPathComponent("storage-status.json"))
 let journal = DiagnosticCriticalJournal(directory: journalURL)
 journal.record(.policy(.incidentTrigger, 3), observation: true)
 check(journal.flush(timeout: 5), "minimum event reaches the storage journal")

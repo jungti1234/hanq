@@ -199,7 +199,7 @@ final class DiagnosticReviewController: NSWindowController, NSWindowDelegate, NS
                              directory: URL = FileManager.default.temporaryDirectory.appendingPathComponent("HanQ-Review-" + UUID().uuidString),
                              request: DiagnosticSnapshotRequest = DiagnosticSnapshotRequest(),
                              completion: @escaping (Result<DiagnosticReviewSnapshot, Error>) -> Void) {
-        trace.prepareExport(to: directory, reviewMetadata: true, request: request) { result in
+        trace.prepareExport(to: directory, request: request) { result in
             worker.async {
                 let loaded = result.flatMap { _ in
                     Result<DiagnosticReviewSnapshot, Error> {

@@ -1087,7 +1087,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             hasDiagnosticLogs=false;refreshStatus();return
         }
         DispatchQueue.global(qos:.utility).async{[weak self] in
-            let found=((try? FileManager.default.contentsOfDirectory(atPath:directory.path)) ?? []).contains{($0.hasPrefix("incident-") && $0.hasSuffix(".json")) || DiagnosticCriticalJournal.filenames.contains($0) || DiagnosticCriticalJournal.laneDirectories.contains($0) || $0==DiagnosticSharedStore.directoryName}
+            let found=((try? FileManager.default.contentsOfDirectory(atPath:directory.path)) ?? []).contains{DiagnosticCriticalJournal.laneDirectories.contains($0) || $0==DiagnosticSharedStore.directoryName}
             DispatchQueue.main.async{
                 guard let self,self.diagnosticAvailabilityGeneration==generation,
                       !self.changingInputDiagnostics else{return}
