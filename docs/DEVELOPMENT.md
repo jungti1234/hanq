@@ -18,6 +18,37 @@ bash scripts/build-app.sh
 
 앱 버전은 `version.env`에서 읽으며 변경 규칙은 [버전 관리](VERSIONING.md)를 따른다. 변경 내용·공개 상태에 맞는 버전과 변경 이력을 함께 갱신한다. 문서 수정이나 동일 입력의 재빌드만으로 번호를 올리지 않는다. 배포 대상·번들 ID는 빌드 스크립트에서 관리하고 컴파일 아키텍처는 arm64로 고정한다. 기존 설치를 업데이트할 때는 번들 ID와 앱 경로를 유지하고 사용자 설정이 보존되는지 확인한다.
 
+### 시험별 컴파일 캐시와 공간 점검
+
+후보 빌드와 독립 시험에는 [시험 실행 도구](../scripts/compiler_session.py)를 쓴다. 표준 오류에 표시되는 `/private/tmp/hanq-session-…` 경로를 실행 기록에 남긴다. 한 실행의 상위 명령과 하위 검사만 같은 `modules`를 사용한다. 입력·진단 도우미와 시험 데이터는 계속 별도의 실행별 작업 폴더에 둔다. 동시 빌드는 소스 사본과 앱 출력 경로도 분리한다. 일반 `bash scripts/build-app.sh`와 `--development`는 같은 소스 사본의 `.build/hanq/module-cache`를 유지한다.
+
+| 작업 | 실행과 정리 |
+|---|---|
+| 후보 한 번 | `bash scripts/build-app.sh --candidate`가 자동으로 실행을 열고, 성공과 로그 보존을 모두 확인한 뒤 전용 캐시만 정리한다. |
+| 개별 자동 검사 | `hanq_compiler_session automatic`을 사용하는 검사를 인수 없이 직접 실행하면 같은 기준을 적용한다. |
+| 여러 검사와 반복 빌드 | 아래처럼 바깥 명령 한 개로 묶는다. 중간 실패가 성공으로 처리되지 않도록 각 단계의 종료 코드를 확인한다. |
+| 수동·물리 시험 준비, 재시험, 원인 조사, 인계 | 시작할 때 `--keep`을 지정한다. 준비 절차와 새로운 시험 스크립트는 기본 보관이다. 실행 도중 보관으로 전환할 때는 종료 전에 실행 폴더 바로 아래에 `KEEP` 파일을 만든다. |
+
+```sh
+# 후보 두 번과 하위 검사에서 같은 캐시 사용
+python3 -B scripts/compiler_session.py --mode candidate --final -- \
+  bash -e -c 'bash scripts/build-app.sh --candidate && bash scripts/build-app.sh --candidate'
+
+# 설치 앱으로 이어지는 검증을 준비하고 추가 512MiB를 예상한 예
+python3 -B scripts/compiler_session.py --mode candidate --extra-mib 512 --keep -- \
+  bash scripts/build-app.sh --candidate
+
+# 이전 실행은 읽기 전용으로 확인
+python3 -B scripts/compiler_session.py --pending
+python3 -B scripts/compiler_session.py --status /private/tmp/hanq-session-실행식별자
+```
+
+- 새 셸 검사는 저장소 루트에서 `source scripts/test-workspace.sh` 이후 `hanq_compiler_session test "$@"`를 한 번 호출한다. 이 함수는 `scripts/` 아래의 실행 파일을 다시 시작할 수 있으므로 인수 변경이나 파일 생성 전에 호출한다. 임시 도구는 도구 자체를 `python3 -B scripts/compiler_session.py --keep -- …`로 감싼다. Swift와 Clang에는 각각 `-module-cache-path "$HANQ_MODULE_CACHE"`, `-fmodules-cache-path="$HANQ_MODULE_CACHE"`를 넘긴다. Python 도우미도 같은 환경 변수의 절대 경로를 넘긴다. 새 경로에 기존 캐시를 복사하지 않는다. 컴파일러나 SDK를 바꾸면 새 실행을 시작한다.
+- [공간 점검](../scripts/build_space.py)은 볼륨마다 2,000,000,000바이트에 예상 증가량을 더한다. 모듈 384MiB와 임시 자료 128MiB, 후보 빌드는 추가로 작업·앱 각 64MiB와 Sparkle 준비 160MiB를 잡는다. 같은 볼륨의 후보는 합계 800MiB를 더한다. 장시간 수집, 추가 사본이나 대규모 자료는 실측 예상치를 `--extra-mib`에 더한다. 하위 시험도 남은 공간을 다시 확인한다. 이 점검은 공간을 예약하지 않는다. 부족하면 새 작업을 멈추고 이전 완료분의 정리 가능 여부부터 검토한다.
+- `start.json`은 원래 경로, 실행 프로세스, 컴파일 환경, 소스 커밋과 공간 점검을 기록한다. `--final`은 `stdout`과 `stderr`를 따로 보존하고 다시 읽어 해시를 확인한다. 종료 코드는 `result.json`, 정리 결과는 `cleanup.json`에서 확인한다. `--keep`의 출력은 호출자가 보존한다. `/private/tmp`는 장기 보관용이 아니다. 필요한 결과는 작업 기록에 별도로 옮긴다.
+- 실패·중단·보관 요청, 소유권이나 폴더 변경, 낯선 파일·링크, 실행 중인 자식이나 열린 파일, 프로세스 조회 실패 시 보존한다. 강제 종료 후에는 다음 작업에서 `--pending`으로 확인한다. 이 목록은 확인 가능한 실행 중·미완료·보관 캐시만 보여 주며 삭제하지 않는다. 이전 캐시, 결과 자료, 앱과 소스, Sparkle 공유본은 자동 정리 범위 밖이다.
+- 도구 검사는 `python3 -B -m unittest discover -s Tests/BuildTools`로 실행한다. 실제 파일 사용 여부를 대조하려면 macOS에서 `ps`와 `lsof` 조회가 가능해야 한다.
+
 ### 기본 Swift와 최신 안정 Swift로 추가 검사
 
 배포 준비와 툴체인 호환성 점검에는 다음 명령을 사용한다. Python 3.9 이상과 Git, Xcode 또는 Command Line Tools가 필요하다. `--ref`에 확정한 커밋을 지정하며, 생략하면 현재 `HEAD`의 커밋을 검사한다. 미커밋 파일은 포함하지 않는다. 결과 경로는 작업 트리 밖의 존재하지 않는 새 절대 경로여야 한다.
@@ -105,7 +136,11 @@ python3 scripts/prepare-app-test.py prepare build/candidate/HanQ.app \
 
 `bash scripts/build-app.sh --candidate`는 `build/candidate/HanQ.app`을 생성한다. 기존 `build/HanQ.app`은 계속 실행할 수 있으며 후보 앱 자체가 실행 중이면 교체하지 않는다. 실제 입력 검증은 기존 앱을 종료한 뒤 같은 설치 경로에서 수행하며, 위 권한 사전 체크를 완료한다. 후보 생성과 실제 실행 검증은 구분한다.
 
-Sparkle 2.10.0 공식 아카이브와 SHA-256은 `scripts/prepare-sparkle.sh`에 고정한다. 최초 빌드에는 네트워크가 필요하고 이후 검증된 로컬 아카이브를 사용한다. 프레임워크의 심볼릭 링크·서명과 라이선스를 보존해 앱에 포함한다. 공개 업데이트 주소·검증키는 `updates/config.json`에 있으며 개인키는 포함하지 않는다.
+[Sparkle 준비 도구](../scripts/sparkle_cache.py)에 공식 배포본 버전 2.10.0과 SHA-256을 고정한다. `bash scripts/prepare-sparkle.sh`는 검증한 전개본의 절대 경로 한 줄을 출력한다. 공개 업데이트 주소·검증키는 `updates/config.json`에 있으며 개인키는 포함하지 않는다.
+
+- 사용자 계정의 `~/Library/Caches/HanQ/Sparkle` 아래 버전·SHA-256별로 압축본 한 개를 공유한다. 임시 `HOME`에서도 같은 계정의 경로를 쓴다. 독립 대조에는 `/private/tmp` 아래 새 사용자 전용 폴더의 별도 하위 경로를 `HANQ_SPARKLE_CACHE`로 지정할 수 있다.
+- 공용 압축본이 없으면 작업 사본의 `.build/dependencies/Sparkle-2.10.0.tar.xz`를 검증해 복사한다. 두 곳에 모두 없을 때만 공식 배포본을 내려받는다. `HANQ_SPARKLE_OFFLINE=1`이면 다운로드하지 않는다. 동시 요청은 같은 버전·해시의 잠금을 기다리고, 검증을 마친 자료만 공유 경로에 내놓는다.
+- 전개본은 `umask`별로 분리한다. 재사용할 때도 압축본의 해시, 파일과 폴더 목록·내용·권한, 링크 대상, 라이선스와 필요한 실행 도구를 확인한다. 이상이 있으면 기존 파일을 보존하고 멈춘다. 원인 확인 중에는 새 전용 경로와 검증된 압축본으로 다시 시험할 수 있다. 서명과 변경은 필요한 파일을 앱에 복사한 뒤 수행한다.
 
 `bash scripts/test-update-policy.sh`는 정책 서명·경계·만료·적용 범위와 네트워크 실패·정책 철회의 기능 복귀 결정을 검사한다. `test-lifecycle.sh`는 제한 시 입력 해제·재활성화 방지·설정 보존도 확인한다. 실서버 조회는 `bash scripts/test-update-network.sh`로 별도 확인한다. `bash scripts/test-update-integration.sh`는 별도 번들에서 실제 안내창·AppDelegate 제한·오프라인 복귀·서명된 정책 철회를 함께 검사한다. `--interactive`는 재확인 버튼을 직접 확인할 때 사용한다. 운영 정책·실제 한Q 설정·전역 입력 탭은 변경하지 않는다.
 
