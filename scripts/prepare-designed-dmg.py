@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 
+import build_space
 import compiler_session
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -36,6 +37,8 @@ def main():
     if any('/' in str(v) or '\\' in str(v) for v in [version, build]):
         parser.error('Invalid release identity.')
     run('codesign', '--verify', '--deep', '--strict', app)
+    build_space.check([(compiler_session.current(), 384 * build_space.MIB),
+                       (output, 128 * build_space.MIB)])
     output.mkdir(parents=True)
     with tempfile.TemporaryDirectory(prefix='dmg-art-', dir=ROOT / '.build/hanq') as stage:
         renderer = Path(stage) / 'render-background'

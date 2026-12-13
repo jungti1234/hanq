@@ -14,15 +14,17 @@ hanq_compiler_session() {
     local mode=$1
     shift
     if [[ -n "${HANQ_TEST_SESSION+x}" ]]; then
-        HANQ_MODULE_CACHE=$(python3 -B scripts/compiler_session.py --check) || return 1
+        HANQ_MODULE_CACHE=$(python3 -B scripts/compiler_session.py --check --mode child) || return 1
     elif [[ "$mode" == development || "${HANQ_DEVELOPMENT_ROOT:-}" == "$PWD" ]]; then
+        if [[ "$mode" != development ]]; then mode=child; fi
+        python3 -B scripts/compiler_session.py --check --mode "$mode" >/dev/null || return 1
         export HANQ_DEVELOPMENT_ROOT="$PWD"
         HANQ_MODULE_CACHE="$PWD/.build/hanq/module-cache"
         mkdir -p "$HANQ_MODULE_CACHE"
     else
         local disposition=--keep
         if [[ "$mode" == candidate ]]; then disposition=--final; fi
-        exec python3 -B scripts/compiler_session.py "$disposition" -- bash "scripts/${0##*/}" "$@"
+        exec python3 -B scripts/compiler_session.py --mode "$mode" "$disposition" -- bash "scripts/${0##*/}" "$@"
     fi
     export HANQ_MODULE_CACHE
 }

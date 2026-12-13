@@ -16,6 +16,8 @@ import sys
 import tempfile
 import time
 
+import build_space
+
 
 ROOT = Path(__file__).resolve().parents[1]
 TMP = Path('/private/tmp')
@@ -237,14 +239,15 @@ def status(root):
     print('modules present:', (root / 'modules').exists())
 
 
-def run(command, final=False):
+def run(command, final=False, mode="test", extra=0):
     if SESSION in os.environ:
         raise ValueError('Nested commands already inherit the test session')
+    space = build_space.preflight(mode, extra)
     root = Path(tempfile.mkdtemp(prefix='hanq-session-', dir=TMP))
     cache = root / 'modules'
     cache.mkdir(mode=0o700)
     info = dict(pid=os.getpid(), root=identity(root), cache=identity(cache),
-                compiler=compiler(), workingDirectory=str(Path.cwd()), started=time.time())
+                compiler=compiler(), space=space, workingDirectory=str(Path.cwd()), started=time.time())
     record(root, 'start.json', info)
     print('HanQ session ' + str(root), file=sys.stderr, flush=True)
     env = os.environ.copy()
@@ -279,17 +282,25 @@ def main():
     actions.add_argument('--status', type=Path)
     actions.add_argument('--final', action='store_true', help='save logs and clean after verified success')
     actions.add_argument('--keep', action='store_true', help='retain cache for follow-up (default)')
+    parser.add_argument('--mode', choices=['development', 'candidate', 'test', 'child'], default='test')
+    parser.add_argument('--extra-mib', type=int, default=0)
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.extra_mib < 0:
+        parser.error('Expected a non-negative space estimate')
+    extra = args.extra_mib * build_space.MIB
     if args.status:
         status(args.status)
         return 0
     if args.check:
+        build_space.preflight(args.mode, extra)
         print(current())
         return 0
     if len(args.command) < 2 or args.command[0] != '--':
         parser.error('Use -- followed by the test command')
-    return run(args.command[1:], args.final)
+    if args.mode not in ('candidate', 'test'):
+        parser.error('Use --mode test or candidate to start a session')
+    return run(args.command[1:], args.final, args.mode, extra)
 
 
 if __name__ == '__main__':
