@@ -17,7 +17,7 @@ fi
 compiler=(swiftc)
 cache_mode=development
 for option in "$@"; do
-  if [[ "$option" == --candidate ]]; then cache_mode=test; fi
+  if [[ "$option" == --candidate ]]; then cache_mode=candidate; fi
 done
 source scripts/test-workspace.sh
 hanq_compiler_session "$cache_mode" "$@"

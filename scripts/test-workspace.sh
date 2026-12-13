@@ -20,7 +20,9 @@ hanq_compiler_session() {
         HANQ_MODULE_CACHE="$PWD/.build/hanq/module-cache"
         mkdir -p "$HANQ_MODULE_CACHE"
     else
-        exec python3 -B scripts/compiler_session.py -- bash "scripts/${0##*/}" "$@"
+        local disposition=--keep
+        if [[ "$mode" == candidate ]]; then disposition=--final; fi
+        exec python3 -B scripts/compiler_session.py "$disposition" -- bash "scripts/${0##*/}" "$@"
     fi
     export HANQ_MODULE_CACHE
 }

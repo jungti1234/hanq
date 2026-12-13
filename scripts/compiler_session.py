@@ -1,10 +1,15 @@
 #!/usr/bin/env python3
 """Run one test command and its compilers in a private, non-relocatable workspace."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -63,7 +68,176 @@ def current():
     return cache
 
 
-def run(command):
+def capture(source, target, path):
+    digest = hashlib.sha256()
+    with path.open('xb') as log, source:
+        while True:
+            block = source.read1(65536)
+            if not block:
+                break
+            log.write(block)
+            digest.update(block)
+            target.write(block)
+            target.flush()
+        log.flush()
+        os.fsync(log.fileno())
+    if fingerprint(path) != digest.hexdigest():
+        raise OSError('Could not verify ' + path.name)
+    return digest.hexdigest()
+
+
+def fingerprint(path):
+    info = path.lstat()
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_nlink != 1:
+        raise ValueError('Changed receipt or log')
+    result = hashlib.sha256()
+    with path.open('rb') as file:
+        for block in iter(lambda: file.read(65536), b''):
+            result.update(block)
+    return result.hexdigest()
+
+
+def command_result(command, env, root, final):
+    if not final:
+        return subprocess.run(command, env=env).returncode, {}, None
+    # Keep stdout and stderr separate for commands returning machine-readable output.
+    with subprocess.Popen(command, env=env, start_new_session=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE) as proc:
+        try:
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                streams = {name: pool.submit(capture, getattr(proc, name), getattr(sys, name).buffer,
+                                             root / name) for name in ('stdout', 'stderr')}
+
+                def interrupt(signum, frame):
+                    try:
+                        os.killpg(proc.pid, signum)
+                    except ProcessLookupError:
+                        pass
+                    raise KeyboardInterrupt
+
+                with ExitStack() as handlers:
+                    for sig in (signal.SIGINT, signal.SIGHUP, signal.SIGTERM):
+                        handlers.callback(signal.signal, sig, signal.signal(sig, interrupt))
+                    code = proc.wait()
+                return code, {name: job.result() for name, job in streams.items()}, proc.pid
+        except BaseException:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            raise
+
+
+def signature(info):
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_nlink, info.st_mode,
+            info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_blocks)
+
+
+def inventory(cache):
+    entries = {}
+
+    def visit(folder, depth):
+        for path in folder.iterdir():
+            s = path.lstat()
+            key = path.relative_to(cache)
+            if s.st_uid != os.getuid() or s.st_dev != cache.stat().st_dev:
+                raise ValueError('Foreign owner or volume')
+            if stat.S_ISDIR(s.st_mode):
+                if depth or not re.fullmatch('[A-Z0-9]+', path.name):
+                    raise ValueError('Unexpected cache directory')
+                visit(path, depth + 1)
+            elif stat.S_ISREG(s.st_mode) and s.st_nlink == 1:
+                with path.open('rb') as file:
+                    header = file.read(4)
+                if not ((depth == 1 and path.suffix == '.pcm' and header == b'\xcf\xfa\xed\xfe')
+                        or (depth == 0 and path.suffix == '.swiftmodule' and header == b'\xe2\x9c\xa8\x0e')
+                        or (depth == 0 and path.name == 'modules.timestamp' and not header)):
+                    raise ValueError('Unknown cache file')
+            else:
+                raise ValueError('Unexpected link or special file')
+            entries[key] = signature(s)
+    visit(cache, 0)
+    return entries
+
+
+def idle(cache, group):
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        pass
+    else:
+        raise ValueError('Child process still running')
+    opened = subprocess.run(['/usr/sbin/lsof', '-nP', '+D', cache], capture_output=True, timeout=20)
+    if opened.returncode != 1 or opened.stdout or opened.stderr:
+        raise ValueError('Cache in use or open-file check incomplete')
+    running = subprocess.run(['/bin/ps', '-axww', '-o', 'command='], capture_output=True, timeout=10)
+    if running.returncode or not running.stdout or running.stderr or os.fsencode(cache) in running.stdout:
+        raise ValueError('Cache referenced or process check incomplete')
+
+
+def clean_owned(root, info, logs, group):
+    # No CLI accepts a path to remove. Only a successful live owner can enter here.
+    cache = root / 'modules'
+
+    def check():
+        fingerprint(root / 'start.json')
+        if (identity(root) != info['root'] or identity(cache) != info['cache']
+                or info['pid'] != os.getpid() or os.path.lexists(root / 'KEEP')
+                or json.loads((root / 'start.json').read_text()) != info
+                or any(fingerprint(root / k) != v for k, v in logs.items())):
+            raise ValueError('Session, evidence or keep request changed')
+    check()
+    files = inventory(cache)
+    idle(cache, group)
+    check()
+    if inventory(cache) != files:
+        raise ValueError('Cache changed during inspection')
+    # Resolve each component relative to an open directory, without following links.
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    with ExitStack() as stack:
+        def directory(path, parent=None):
+            fd = os.open(path, flags, dir_fd=parent)
+            stack.callback(os.close, fd)
+            return fd
+        home = directory(root)
+        top = directory('modules', home)
+        fds = {Path('.'): top}
+        for fd, key in [(home, 'root'), (top, 'cache')]:
+            s = os.fstat(fd)
+            if [s.st_dev, s.st_ino] != info[key]:
+                raise ValueError('Cache replaced')
+        for path, expected in files.items():
+            if stat.S_ISDIR(expected[4]):
+                fd = directory(path.name, top)
+                if signature(os.fstat(fd)) != expected:
+                    raise ValueError('Changed cache directory')
+                fds[path] = fd
+        for path, expected in files.items():
+            if stat.S_ISREG(expected[4]):
+                fd = fds[path.parent]
+                if signature(os.stat(path.name, dir_fd=fd, follow_symlinks=False)) != expected:
+                    raise ValueError('Changed cache file')
+                os.unlink(path.name, dir_fd=fd)
+        for path in fds:
+            if path != Path('.'):
+                os.rmdir(path.name, dir_fd=top)
+        os.rmdir('modules', dir_fd=home)
+    return dict(entries=len(files), allocatedBytes=sum(item[-1] * 512 for item in files.values()))
+
+
+def status(root):
+    if root.parent != TMP or not root.name.startswith('hanq-session-'):
+        raise ValueError('Expected a test session under /private/tmp')
+    identity(root)
+    for name in ('start.json', 'result.json', 'cleanup.json'):
+        path = root / name
+        if path.exists():
+            fingerprint(path)
+            print(name, path.read_text().strip())
+    print('modules present:', (root / 'modules').exists())
+
+
+def run(command, final=False):
     if SESSION in os.environ:
         raise ValueError('Nested commands already inherit the test session')
     root = Path(tempfile.mkdtemp(prefix='hanq-session-', dir=TMP))
@@ -77,23 +251,45 @@ def run(command):
     env.pop(BUILD_ROOT, None)
     env[SESSION] = str(root)
     env[MODULES] = str(cache)
-    result = subprocess.run(command, env=env)
-    code = result.returncode
-    record(root, 'result.json', dict(exitCode=code, ended=time.time(), cache='retained'))
+    try:
+        code, logs, group = command_result(command, env, root, final)
+    except BaseException:
+        record(root, 'result.json', dict(cache='retained', ended=time.time(), interrupted=True))
+        raise
+    record(root, 'result.json', dict(exitCode=code, ended=time.time(), logs=logs,
+                                    final=final, eligible=bool(final and code == 0)))
+    if final and code == 0:
+        proof = dict(logs, **{'result.json': fingerprint(root / 'result.json')})
+        before = shutil.disk_usage(root).free
+        try:
+            stats = clean_owned(root, info, proof, group)
+            decision = dict(cache='removed', **stats)
+        except (ValueError, OSError, subprocess.TimeoutExpired) as error:
+            decision = dict(cache='retained', reason=str(error))
+            print('HanQ cache retained:', error, file=sys.stderr)
+        decision.update(freeBefore=before, freeAfter=shutil.disk_usage(root).free)
+        record(root, 'cleanup.json', decision)
     return code if code >= 0 else 128 - code
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--check', action='store_true')
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument('--check', action='store_true')
+    actions.add_argument('--status', type=Path)
+    actions.add_argument('--final', action='store_true', help='save logs and clean after verified success')
+    actions.add_argument('--keep', action='store_true', help='retain cache for follow-up (default)')
     parser.add_argument('command', nargs=argparse.REMAINDER)
     args = parser.parse_args()
+    if args.status:
+        status(args.status)
+        return 0
     if args.check:
         print(current())
         return 0
     if len(args.command) < 2 or args.command[0] != '--':
         parser.error('Use -- followed by the test command')
-    return run(args.command[1:])
+    return run(args.command[1:], args.final)
 
 
 if __name__ == '__main__':
