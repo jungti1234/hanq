@@ -9,7 +9,8 @@ sed '/^\/\/ MARK: Executable entry/,$d' Sources/HanQ/main.swift > "$stage/AppDel
 sparkle=$(bash scripts/prepare-sparkle.sh)
 ditto "$sparkle/Sparkle.framework" "$stage/Sparkle.framework"
 link=(-F "$stage" -framework Sparkle -Xlinker -rpath -Xlinker "$stage")
-sources=()
+clang -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations -c Sources/HanQ/InputMenuActivation.m -o "$stage/InputMenuActivation.o"
+sources=("$stage/InputMenuActivation.o" -framework Carbon -framework AppKit)
 for source in Sources/HanQ/*.swift; do
   [[ "$source" == Sources/HanQ/main.swift ]] || sources+=("$source")
 done

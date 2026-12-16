@@ -1227,8 +1227,11 @@ final class InputIncidentTrace {
         case snapshotWait,textWait,caretWait,repairWait,repairReceiptWait,onsetReceiptWait,replayReceiptWait,focusWait,selectionCommitWait,sourceCommitWait
         case inputResumed,editorStyleMatched,terminalLFMatched,terminalLFStyleMatched,pendingTextPrefix,sourceInitialBodyRemoved
         case manualEditStarted,manualEditVerified,manualEditUnverified
+        case menuSwitchStarted,menuSwitchConfirmed
         static func event(_ stage:String)->BoundaryStage? {
             switch stage {
+            case "menu_switch_started":return .menuSwitchStarted
+            case "menu_switch_confirmed":return .menuSwitchConfirmed
             case "manual_edit_started":return .manualEditStarted
             case "manual_edit_verified":return .manualEditVerified
             case "manual_edit_unverified":return .manualEditUnverified

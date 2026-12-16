@@ -1,6 +1,15 @@
 import AppKit
 import Carbon
 
+protocol FocusedSourceSwitching: AnyObject {
+    var pending: Bool { get }
+    func bind(_ target: String) -> AXUIElement?
+    func invoke(_ target: String, field: AXUIElement) -> OSStatus
+    func sameTarget(_ field: AXUIElement) -> Bool
+    func focusedSince(_ offer: UInt64) -> Bool
+    func finish()
+}
+
 /// Keep a user source boundary behind text already submitted to the editor.
 /// The ledger is evidence for ordering, never a replacement for editor text.
 final class SourceSwitchBarrier {
@@ -556,8 +565,94 @@ final class SourceSwitchBarrier {
         let releaseDelivered = type == .keyUp && deliveredHeld.remove(code) != nil
         if releaseDelivered && !queued.contains(where:{$0.type == .keyDown && $0.getIntegerValueField(.keyboardEventKeycode)==code}) {return false}
         guard queued.count<256,let copy=event.copy() else{fail("buffer_limit");return false}
-        queued.append(copy);trace("key_queued");schedule();return !releaseDelivered
+        if focusedSwitchActive {
+            if type == .keyDown, firstOffer == 0 { firstOffer = DispatchTime.now().uptimeNanoseconds }
+            if releaseDelivered { deliveredHeld.insert(code) }
+        }
+        queued.append(copy);trace("key_queued");schedule()
+        return focusedSwitchActive || !releaseDelivered
     }
+    var focusedSwitch: FocusedSourceSwitching?
+    private(set) var focusedSwitchActive = false
+    private var confirmedTarget: String?
+    private var firstOffer: UInt64 = 0
+    private var beganTyping = false
+
+    // Fall through only before accepting a transaction. The activation may
+    // already have changed the input manager even if confirmation times out.
+    private func beginFocusedSwitch(_ id: String, at timestamp: CGEventTimestamp) -> Bool {
+        guard let route = focusedSwitch, !busy || focusedSwitchActive,
+              target == nil, !route.pending, isReady(), !externalEditPending,
+              !waitingForRepairBoundary, repairInFlight.isEmpty, onsetInFlight.isEmpty,
+              !pendingSelectAll, !awaitingSelection, !selectionCommitPending, !selectionPending(),
+              let pinned = route.bind(id) else { return false }
+        if let transactionField, !CFEqual(pinned, transactionField) {
+            fail("focus_changed")
+            return true
+        }
+        resetObservation()
+        generation += 1
+        scheduled = false
+        transactionField = pinned
+        busy = true
+        focusedSwitchActive = true
+        target = id
+        targetTimestamp = timestamp
+        confirmedTarget = nil
+        firstOffer = queued.first(where: { $0.type == .keyDown })?.timestamp ?? 0
+        beganTyping = false
+        waitReason = nil
+        deadline = now() + 1
+        trace("menu_switch_started")
+        schedule()
+        return true
+    }
+
+    private func finishFocusedSwitch() {
+        focusedSwitch?.finish()
+        focusedSwitchActive = false
+        confirmedTarget = nil
+        firstOffer = 0
+        beganTyping = false
+    }
+
+    private func stepFocusedSwitch() {
+        guard let route = focusedSwitch, let pinned = transactionField else { fail("focus_changed"); return }
+        if let target {
+            guard route.invoke(target, field: pinned) == noErr else { fail("switch_failed"); return }
+            if route.pending { wait("waiting_for_source_commit"); return }
+            guard source() == target else { fail("switch_failed"); return }
+            confirmedTarget = target
+            self.target = nil
+            didConfirmSource(target, targetTimestamp)
+            didSelect(targetTimestamp)
+            targetTimestamp = 0
+            waitReason = nil
+            trace("menu_switch_confirmed")
+            if target == "com.apple.inputmethod.Korean.2SetKorean", !route.sameTarget(pinned) {
+                fail("focus_changed")
+                return
+            }
+        }
+        guard let expected = confirmedTarget else { fail("switch_failed"); return }
+        guard let next = queued.first else {
+            busy = false
+            transactionField = nil
+            finishFocusedSwitch()
+            trace("finished")
+            return
+        }
+        let code = next.getIntegerValueField(.keyboardEventKeycode)
+        if next.type == .keyUp, deliveredHeld.contains(code) { replayNext(); return }
+        guard route.sameTarget(pinned), source() == expected else { fail("recipient_changed"); return }
+        if expected == "com.apple.inputmethod.Korean.2SetKorean", !beganTyping, route.focusedSince(firstOffer) {
+            fail("focus_changed")
+            return
+        }
+        if next.type == .keyDown { beganTyping = true }
+        replayNext()
+    }
+
     func matchesWebActivationContext(_ field: AXUIElement) -> Bool {
         guard rightCommandRequest, let original = switchSnapshot, let current = read() else { return false }
         return CFEqual(original.field, field) && CFEqual(original.field, current.field) &&
@@ -565,6 +660,11 @@ final class SourceSwitchBarrier {
     }
     @discardableResult func request(_ id:String,at timestamp:CGEventTimestamp=0,rightCommand:Bool=false)->Bool {
         rightCommandRequest = rightCommand
+        if rightCommand, beginFocusedSwitch(id, at: timestamp) { return true }
+        if focusedSwitchActive {
+            fail("recipient_changed")
+            return true
+        }
         discardInvalidDeferredHistory()
         refreshIdleField()
         if let edit=manualEdit {
@@ -589,7 +689,8 @@ final class SourceSwitchBarrier {
     private func schedule(){
         guard busy,!scheduled else{return};scheduled=true
         let token=generation
-        DispatchQueue.main.asyncAfter(deadline:.now()+0.002){[weak self] in
+        let interval = focusedSwitchActive ? (awaitingReplay ? 0.0005 : 0.00025) : 0.002
+        DispatchQueue.main.asyncAfter(deadline:.now()+interval){[weak self] in
             guard let self,self.generation==token else{return}
             self.scheduled=false;self.step()
         }
@@ -610,6 +711,15 @@ final class SourceSwitchBarrier {
         // The next replay cannot advance until the previous event reaches the
         // main tap. AX work here only delays that acknowledgment.
         guard !awaitingReplay else{wait("waiting_for_replay_receipt");return}
+        if focusedSwitchActive {
+            if pendingSelectAll || awaitingSelection || selectionCommitPending {
+                // A replayed Command-A owns the subsequent editing boundary.
+                finishFocusedSwitch()
+            } else {
+                stepFocusedSwitch()
+                return
+            }
+        }
         if waitingForRepairBoundary {
             guard !externalEditPending,let field,ledger != nil else{fail("repair_not_verified");return}
             if transactionField == nil {transactionField=field}
@@ -740,6 +850,7 @@ final class SourceSwitchBarrier {
         awaitingReplay=true;deadline=now()+1.0;send(event);schedule()
     }
     func fail(_ reason:String){
+        if focusedSwitchActive { finishFocusedSwitch() }
         manualEdit=nil;manualEditSequence+=1
 
         cancelWebActivation(reason);cancelSelection();switchSnapshot=nil;selectionCommitSnapshot=nil

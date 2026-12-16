@@ -80,7 +80,8 @@ for resource in "${runtime_resources[@]}"; do
   fi
 done
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-"${compiler[@]}" -target "$swift_target" -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/*.swift -o "$app/Contents/MacOS/HanQ"
+clang -target "$swift_target" -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations -c Sources/HanQ/InputMenuActivation.m -o "$test_stage/InputMenuActivation.o"
+"${compiler[@]}" -target "$swift_target" -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/*.swift "$test_stage/InputMenuActivation.o" -framework Carbon -framework AppKit -o "$app/Contents/MacOS/HanQ"
 mkdir -p "$app/Contents/Frameworks"
 ditto "$sparkle/Sparkle.framework" "$app/Contents/Frameworks/Sparkle.framework"
 cp "$sparkle/LICENSE" "$app/Contents/Resources/Sparkle-LICENSE.txt"

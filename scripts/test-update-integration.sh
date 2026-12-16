@@ -11,7 +11,8 @@ mkdir -p "$root"
 app="$root/HanQ Update Tests.app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources" "$app/Contents/Frameworks"
 sed '/^\/\/ MARK: Executable entry/,$d' Sources/HanQ/main.swift > "$root/AppDelegate.swift"
-sources=()
+clang -fobjc-arc -fblocks -O2 -Wno-deprecated-declarations -c Sources/HanQ/InputMenuActivation.m -o "$stage/InputMenuActivation.o"
+sources=("$stage/InputMenuActivation.o" -framework Carbon -framework AppKit)
 for source in Sources/HanQ/*.swift; do
   [[ "$source" == Sources/HanQ/main.swift ]] || sources+=("$source")
 done

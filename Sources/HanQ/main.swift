@@ -204,7 +204,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         controller.engine.canBeginRepair = { [weak self] in
             guard let self else{return false}
-            return !self.jamoRepair.isEditing && !self.externalKeyboards.isCapturing && self.onsetRecovery.prepareManualEdit()
+            return !self.sourceSwitchBarrier.focusedSwitchActive && !self.jamoRepair.isEditing &&
+                !self.externalKeyboards.isCapturing && self.onsetRecovery.prepareManualEdit()
         }
         controller.engine.willBeginRepair = { [weak self] in
             self?.sourceSwitchBarrier.noteExternalEdit()
@@ -252,6 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
     lazy var sourceSwitchBarrier: SourceSwitchBarrier = {
         let barrier=SourceSwitchBarrier()
+        barrier.focusedSwitch = FocusedSourceSwitch()
         barrier.sourceEvidence=self.inputSourceEvidence
         barrier.didConfirmSource = { [weak self] id,timestamp in
             guard let self else{return}

@@ -800,6 +800,7 @@ do {
  b.fail("test_cleanup")
 }
 
+runFocusedSwitchTests()
 print("Source switch barrier:",checks,"checks passed")
 
 runSafariActivationTests()
