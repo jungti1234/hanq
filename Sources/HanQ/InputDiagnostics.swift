@@ -1228,6 +1228,16 @@ final class InputIncidentTrace {
         case inputResumed,editorStyleMatched,terminalLFMatched,terminalLFStyleMatched,pendingTextPrefix,sourceInitialBodyRemoved
         case manualEditStarted,manualEditVerified,manualEditUnverified
         case menuSwitchStarted,menuSwitchConfirmed
+
+        // Delivery counters allocate five bits to the detail. Keep the full
+        // category in the frame and account for each route under its phase.
+        var deliveryDetail: Int {
+            switch self {
+            case .menuSwitchStarted: return Self.waiting.rawValue
+            case .menuSwitchConfirmed: return Self.sourceCommitted.rawValue
+            default: return rawValue
+            }
+        }
         static func event(_ stage:String)->BoundaryStage? {
             switch stage {
             case "menu_switch_started":return .menuSwitchStarted
@@ -2351,7 +2361,7 @@ final class InputIncidentTrace {
     }
     func sourceBoundary(_ stage:BoundaryStage,queued:Int,awaitingOnset:Int){
         guard enabled else{return};let time=clock()
-        _ = submit(.boundary,.sourceBoundary,stage.rawValue,observedAt:time){[self] timing in
+        _ = submit(.boundary,.sourceBoundary,stage.deliveryDetail,observedAt:time){[self] timing in
             append(.sourceBoundary,.sourceBoundary,observedAt:time,observationTiming:timing,event:awaitingOnset,category:stage.rawValue,count:queued)
         }
         if stage == .retained || stage == .deadline || stage == .focusChanged || stage == .failed || stage == .manualEditUnverified || stage == .inputResumed {requestCapture(.boundaryInterrupted,lane:.sourceBoundary,detail:stage.rawValue)}
