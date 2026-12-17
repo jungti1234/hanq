@@ -976,10 +976,10 @@ final class DiagnosticCriticalJournal {
         lock.lock();sequence+=1;let id=sequence;lock.unlock()
         record(Event(run:run,sequence:id,milliseconds:Int64(wallClock()*1000),failure:failure,context:context),observation:observation)
     }
-    func record(_ event:Event,observation:Bool=false) {
-        if event.failure.stage == .termination{terminal.record(event)}
-        else if observation{observations.record(event,observation:true)}
-        else{errors.record(event)}
+    @discardableResult func record(_ event:Event,observation:Bool=false)->Bool {
+        if event.failure.stage == .termination{return terminal.record(event)}
+        else if observation{return observations.record(event,observation:true)}
+        else{return errors.record(event)}
     }
     @discardableResult func flush(timeout:Double=0.25,retryNow:Bool=false)->Bool {
         let deadline=ProcessInfo.processInfo.systemUptime+max(0,timeout)

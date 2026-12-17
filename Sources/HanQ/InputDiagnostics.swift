@@ -351,9 +351,11 @@ final class OperationalDiagnostics {
     // Every failure occurrence reaches OSLog and the compact journal with a
     // unique event ID. The 64-entry summary is not the event retention policy.
     // No disk write, arbitrary string, or logging of a logger failure here.
-    func record(_ failure:OperationalFailure,elapsedMilliseconds:Int=0,context:DiagnosticCriticalJournal.Context?=nil,observation:Bool=false) {
+    @discardableResult func record(_ failure:OperationalFailure,elapsedMilliseconds:Int=0,context:DiagnosticCriticalJournal.Context?=nil,observation:Bool=false)->Bool {
         let now=clock()
         lock.lock()
+        // Never buffer a tentative summary and then record the same read in full.
+        if journal==nil && context?.detailPolicy==2{lock.unlock();return false}
         eventSequence+=1
         let event=DiagnosticCriticalJournal.Event(run:run,sequence:eventSequence,milliseconds:Int64(Date().timeIntervalSince1970*1000),failure:failure,context:context)
         let index:Int
@@ -378,8 +380,9 @@ final class OperationalDiagnostics {
             else if observation{earlyObservationOverflow+=1}else{earlyOverflow+=1}
         }
         lock.unlock()
-        journal?.record(event,observation:observation)
+        let admitted=journal?.record(event,observation:observation) ?? false
         if emit{sink(value)}
+        return admitted
     }
     func snapshot()->(entries:[Entry],evicted:Int) {
         lock.lock();defer{lock.unlock()};return(entries,evicted)
@@ -497,20 +500,21 @@ final class DiagnosticCriticalLane {
         lock.lock();nextSequence+=1;let sequence=nextSequence;lock.unlock()
         record(Event(run:run,sequence:sequence,milliseconds:Int64(wallClock()*1000),failure:failure,context:context),observation:observation)
     }
-    func record(_ event:Event,observation:Bool=false) {
-        guard space?.blocksAdmission != true else { return }
+    @discardableResult func record(_ event:Event,observation:Bool=false)->Bool {
+        guard space?.blocksAdmission != true else { return false }
         lock.lock()
         let count=pending.reduce(0){$0+($1.1==observation ? 1:0)}
         if count >= (observation ? 256:2048) {
             if observation{droppedObservations=min(Int.max-1,droppedObservations)+1}
             else{droppedErrors=min(Int.max-1,droppedErrors)+1}
-            lock.unlock();return
+            lock.unlock();return false
         }
         pending.append((event,observation))
         let start = !scheduled
         if start{scheduled=true}
         lock.unlock()
         if start{queue.async{[self] in drain(all:false)}}
+        return true
     }
     // Only the waiting caller is bounded. The writer may still be blocked in
     // the kernel; a safety exit must never wait for it indefinitely.
@@ -1600,6 +1604,9 @@ final class InputIncidentTrace {
     private var reads:[UUID:(id:Int,began:Double)]=[:]
     private var readSequence=0
     private var overdueReads=Set<Int>()
+    // Owned by decisionQueue. Only a successfully admitted detail can start a series.
+    private var onsetDetail:(generation:Int32,activity:Int64,time:Double)?
+    private var lastOnsetEnd = -Double.infinity
     private var readActivity:Int64=0
     private var activityEpoch:Int64 {OSAtomicAdd64Barrier(0,&readActivity)}
     private func noteActivity(){OSAtomicIncrement64Barrier(&readActivity)}
@@ -1985,15 +1992,43 @@ final class InputIncidentTrace {
             }
         }
         if let duration,duration.isFinite,duration>=0{requestContext.durationMicros=Int(min(duration,60)*1_000_000);requestContext.durationClipped=duration>60}
-        OperationalDiagnostics.shared.record(.policy(.incidentTrigger,reason.rawValue),context:requestContext,observation:true)
+        // The read endpoint is queued before this request. Only the synchronous
+        // onset reader can supply all of the evidence before admission.
+        let maySummarize = reason == .axDelay && lane == .onsetAX && readSpan?.normalOnset == true
+        let triggerContext=requestContext
+        @Sendable func recordTrigger(){
+            OperationalDiagnostics.shared.record(.policy(.incidentTrigger,reason.rawValue),context:triggerContext,observation:true)
+        }
+        if !maySummarize{recordTrigger()}
         // Bounded admission only. The input caller never copies
         // a ring, encodes JSON, or performs file I/O.
         guard captureCredits[reason.rawValue-1].wait(timeout:.now()) == .success else{
+            if maySummarize{recordTrigger();noteActivity()}
             captureOverflowSignals[reason.rawValue-1].signal();OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:requestContext,observation:true);manual?.finish(.incomplete);return
         }
         let enqueued=observationClock()
         decisionQueue.async{[self] in
             defer{captureCredits[reason.rawValue-1].signal()}
+            var newDetail:(generation:Int32,activity:Int64,time:Double)?
+            if maySummarize {
+                if let span=readSpan,let start=span.start,gate.generation==generation,
+                   generation==span.generation,!secureInput(),activityEpoch==start.activity,
+                   var value=span.audit,value.readFlags==0 {
+                    if let last=onsetDetail,last.generation==generation,last.activity==start.activity,
+                       time>=last.time,time-last.time<10 {
+                        value.requestID=requestID
+                        value.detailPolicy=2
+                        value.activityUnchanged=true
+                        if OperationalDiagnostics.shared.record(.policy(.slowRead,2),context:value,observation:true) {
+                            span.audit=nil
+                            return
+                        }
+                    }
+                    newDetail=(generation,start.activity,time)
+                }
+                onsetDetail=nil
+                recordTrigger()
+            }
             guard gate.generation==generation else{manual?.finish(.incomplete);return}
             collectDecisionOverflow();collectCaptureOverflow();let counters=collectObservationCounters()
             withObservation(.capture,.main,reason.rawValue%8,observedAt:time,enqueuedAt:enqueued){timing in
@@ -2059,6 +2094,7 @@ final class InputIncidentTrace {
                 window.manualResult=manual
                 window.postLease=postLease
                 windows[captures]=window
+                if let newDetail{onsetDetail=newDetail}
                 if !deferred {
                     var value=before;value.capturePreservation=preservation(window);value.captureBacklog=backlogSnapshot()
                     queue.async{[self, preLease] in if gate.generation==generation || finishingGeneration==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
@@ -2250,7 +2286,7 @@ final class InputIncidentTrace {
     }
     struct ReadEvaluation {
         let success:Bool,failed:Bool,fallback:Bool,code:Int?,unsupported:Int
-        // Independent blockers. Zero is a candidate for review, never a storage policy.
+        // Zero still requires independent composition and continuity checks.
         func flags(periodic:Bool,idle:Bool,unchanged:Bool,watchdog:Bool,stable:Bool?,duration:Double)->Int {
             var flags=0
             if !periodic{flags |= 1}
@@ -2269,7 +2305,7 @@ final class InputIncidentTrace {
     final class ReadSpan {
         fileprivate let start:ReadStart?
         // Written once on the reader before the completion is sent to main.
-        fileprivate var redacted=false,awaitingConfirmation=false
+        fileprivate var redacted=false,awaitingConfirmation=false,normalOnset=false
         // Used only on decisionQueue. A discarded result cannot become eligible.
         fileprivate var audit:DiagnosticCriticalJournal.Context?
         // Only the serial decisions queue reads or writes the completed lookup.
@@ -2291,6 +2327,7 @@ final class InputIncidentTrace {
     func beginRead(_ lane:Lane,start:ReadStart?=nil)->ReadSpan? {
         let generation=gate.generation;guard generation>0 else{return nil}
         guard readCredits.wait(timeout:.now()) == .success else {
+            if lane == .onsetAX{noteActivity()}
             observationOverflowSignals[observationCode(.readStart,lane)].signal();return nil
         }
         let span=ReadSpan(began:clock(),credits:readCredits,generation:generation,start:start)
@@ -2311,7 +2348,8 @@ final class InputIncidentTrace {
         return span
     }
     func endRead(_ lane:Lane,_ span:ReadSpan?,secureField:Bool=false,applications:DiagnosticApplicationPIDs?=nil,
-                 evaluation:ReadEvaluation?=nil){
+                 evaluation:ReadEvaluation?=nil,onsetStable:Bool?=nil,unmarked:Bool=false,
+                 sourceMatches:@autoclosure ()->Bool=false){
         guard let span else{if enabled{observationOmittedSignals[observationCode(.readEnd,lane)].signal()};return}
         guard span.reserveEnd() else{if gate.generation==span.generation{observationOmittedSignals[observationCode(.readEnd,lane)].signal()};return}
         let ended=clock(),duration=ended-span.began
@@ -2323,15 +2361,32 @@ final class InputIncidentTrace {
         let slow=duration>=0.05 && !protected
         let periodic=span.start?.purpose == .periodic
         span.awaitingConfirmation=slow && periodic
+        let onset=lane == .onsetAX && Thread.isMainThread
+        // Fast reads also break a series. Their existing pre-read source and
+        // exact snapshot comparison suffice; no new AX or TIS calls here.
+        let stable=onsetStable.map{$0 && (!span.awaitingConfirmation || sourceMatches())}
+        let finalIdle=onset && stable != nil && span.awaitingConfirmation ? readIdle():nil
+        let clean=onset && periodic && !protected && unmarked && stable==true &&
+            span.start?.idle==true && span.start?.activity==activityEpoch &&
+            evaluation?.success==true && evaluation?.failed==false && evaluation?.fallback==false &&
+            evaluation?.code==nil && duration>=0 && duration<0.1 && (!slow || finalIdle==true)
+        span.normalOnset=clean && slow
         decisionQueue.async{[self,span] in
             defer{span.finish()}
+            if lane == .onsetAX {
+                if !clean || span.began<lastOnsetEnd || span.began-lastOnsetEnd>=1{onsetDetail=nil}
+                lastOnsetEnd=ended
+            }
             guard gate.generation==span.generation else{reads.removeValue(forKey:span.token);return}
             withObservation(.readEnd,lane,observedAt:ended,enqueuedAt:enqueued){timing in
             guard let read=reads.removeValue(forKey:span.token) else {
+                if lane == .onsetAX{onsetDetail=nil}
                 observationOmitted[observationCode(.readEnd,lane),default:0]+=1;return
             }
             let watched=overdueReads.remove(read.id) != nil
-            let applicationRefs = secureInput() ? nil : applicationRegistry.references(applicationPIDs)
+            let secure=secureInput()
+            if lane == .onsetAX && (watched || secure){onsetDetail=nil}
+            let applicationRefs = secure ? nil : applicationRegistry.references(applicationPIDs)
             span.applications = applicationRefs
             append(lane,.read,observedAt:ended,observationTiming:timing,event:read.id,category:2,duration:duration)
             ring[(position-1+capacity)%capacity]?.applications=applicationRefs
@@ -2357,13 +2412,14 @@ final class InputIncidentTrace {
             }
         }
         if gate.generation==span.generation,duration>=0.05{requestCapture(.axDelay,lane:lane,readSpan:span)}
+        if onset && onsetStable != nil{confirmRead(span,stable:stable,confirmedIdle:finalIdle)}
     }
     // Main validates the existing snapshot before classifying the read. This
     // never delays the original capture or retains an editor object on a queue.
-    func confirmRead(_ span:ReadSpan?,stable:@autoclosure ()->Bool?){
+    func confirmRead(_ span:ReadSpan?,stable:@autoclosure ()->Bool?,confirmedIdle:Bool?=nil){
         guard let span,span.awaitingConfirmation,let start=span.start,Thread.isMainThread,
               gate.generation==span.generation,!secureInput() else{return}
-        let stable=stable(),idle=readIdle(),unchanged=start.activity==activityEpoch
+        let stable=stable(),idle=confirmedIdle ?? readIdle(),unchanged=start.activity==activityEpoch
         decisionQueue.async{[self,span] in
             guard gate.generation==span.generation,!secureInput(),var value=span.audit,var flags=value.readFlags else{return}
             span.audit=nil

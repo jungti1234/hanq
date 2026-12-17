@@ -374,8 +374,7 @@ do {
           "only the growth is charged when capacity remains")
 }
 
-// A slow AX occurrence is always captured. Only its separate, non-authoritative
-// review flag can become eligible, and only after a matching main-thread reply.
+// Without a confirmed composition state, a slow AX occurrence keeps full detail.
 do {
     let target=folder.appendingPathComponent("slow-read-audit")
     try! FileManager.default.createDirectory(at:target,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
@@ -438,6 +437,55 @@ do {
     check(Set(requests.compactMap{$0.requestID}).isSubset(of:receiptIDs),"all triggers including candidates retain detailed capture receipts")
     let disabled=InputIncidentTrace(destination:nil,initiallyEnabled:false,writer:{_ in})
     check(disabled.readStart(.periodic)==nil && disabled.beginRead(.onsetAX)==nil,"disabled audit has no span")
+}
+
+// This uses the production journal and shared store. A healthy ending alone
+// is insufficient: a fast intervening error also invalidates the earlier detail.
+do {
+    let target=folder.appendingPathComponent("repeated-onset")
+    try! FileManager.default.createDirectory(at:target,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+    let journal=DiagnosticCriticalJournal(directory:target)
+    OperationalDiagnostics.shared.installJournal(journal)
+    var now=8000.0,idle=true
+    let trace=InputIncidentTrace(destination:target,clock:{now})
+    trace.readIdle={idle}
+    let ok=InputIncidentTrace.ReadEvaluation(success:true,failed:false,fallback:false,code:nil,unsupported:1)
+    var expected:[Int]=[]
+    func read(_ policy:Int,stable:Bool=true,unmarked:Bool=true,source:Bool=true,
+              outcome:InputIncidentTrace.ReadEvaluation?=nil,elapsed:Double=0.060){
+        let span=trace.beginRead(.onsetAX,start:trace.readStart(.periodic))
+        now+=elapsed
+        trace.endRead(.onsetAX,span,evaluation:outcome ?? ok,onsetStable:stable,unmarked:unmarked,sourceMatches:source)
+        if elapsed>=0.05{expected.append(policy)}
+        trace.flush()
+    }
+    read(1);read(0,elapsed:0.005);read(2)
+    read(0,outcome:.init(success:true,failed:true,fallback:true,code:-25204,unsupported:0),elapsed:0.005)
+    read(1);read(2)
+    read(0,stable:false,elapsed:0.005);read(1)
+    read(1,unmarked:false);read(1);read(2)
+    trace.context();read(1);read(2)
+    idle=false;read(1);idle=true;read(1)
+    read(1,source:false);read(1);read(2)
+    read(1,elapsed:0.102);read(1)
+    now+=1.2;read(1)
+    for _ in 0..<20{now+=0.49;read(0,elapsed:0.01)}
+    read(1);read(2)
+    trace.stopAndFlush()
+    check(journal.flush(timeout:5),"summary journal drains")
+    let fd=open(target.path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);defer{close(fd)}
+    let rows=try! DiagnosticCriticalJournal.readFiles(fd).flatMap{DiagnosticCriticalJournal.decode($0.1)?.events ?? []}
+    let decisions=rows.filter{$0.failure.stage == .slowRead}.compactMap{$0.context}.sorted{($0.operationID ?? 0)<($1.operationID ?? 0)}
+    let triggers=rows.filter{$0.failure.stage == .incidentTrigger && $0.failure.code==3}.compactMap{$0.context}
+    let compact=decisions.filter{$0.detailPolicy==2}
+    check(decisions.compactMap{$0.detailPolicy}==expected,"only confirmed normal repeats after admission compact")
+    check(compact.allSatisfy{$0.activityUnchanged==true && $0.readFlags==0 && $0.durationMicros != nil &&
+          $0.observedMilliseconds != nil && $0.readPurpose==1 && $0.outcome==1},"each summary has independent timing and outcome")
+    check(Set((triggers+compact).compactMap{$0.requestID}).count==expected.count,"unique request ID per occurrence")
+    check(Set(triggers.compactMap{$0.readToken})==Set(decisions.filter{$0.detailPolicy==1}.compactMap{$0.readToken}),
+          "summary has no orphaned detail trigger")
+    let receipts=Set(rows.filter{$0.failure.stage == .captureDisposition && $0.failure.code==1}.compactMap{$0.context?.requestID})
+    check(Set(triggers.compactMap{$0.requestID}).isSubset(of:receipts),"every full trigger has admission evidence")
 }
 
 // Strict metadata rejects arbitrary strings and unknown nested fields.

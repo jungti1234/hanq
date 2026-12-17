@@ -152,7 +152,10 @@ final class OnsetRecoveryEngine:NSObject {
     var cachedLayout:OnsetKeyboardLayout?
     func currentLayout()->OnsetKeyboardLayout? {
         let id=currentSource()
-        if id != cachedLayoutID{cachedLayoutID=id;cachedLayout=OnsetKeyboardLayout.load(sourceID:id)}
+        if id != cachedLayoutID {
+            priorEntireLayout=nil
+            cachedLayoutID=id;cachedLayout=OnsetKeyboardLayout.load(sourceID:id)
+        }
         return cachedLayout
     }
     var earlyBaseline:OnsetSnapshot?
@@ -458,6 +461,7 @@ final class OnsetRecoveryEngine:NSObject {
     }
     func automaticTick(periodic:Bool=false){
         defer{flushReentryTrace()}
+        if !periodic || !enabled || waitingForContext || recovering{priorEntireLayout=nil}
         guard enabled else{return}
         guard AXIsProcessTrusted() else{emergencyStop("permission_revoked");return}
         gate?.beat();collectHeld()
@@ -484,13 +488,14 @@ final class OnsetRecoveryEngine:NSObject {
         let trace=InputIncidentTrace.shared
         let incidentRead=trace.beginRead(.onsetAX,start:trace.readStart(purpose))
         let audit=incidentRead == nil ? nil : AXReadAudit()
-        var stable:Bool?,success=false,secure=false
+        var stable:Bool?,success=false,secure=false,unmarked=false
         defer{
             trace.endRead(.onsetAX,incidentRead,secureField:secure,applications:applications,
                           evaluation:.init(success:success,failed:audit?.failed ?? true,
                                            fallback:audit?.fallback == true,code:audit?.errorCode,
-                                           unsupported:audit?.optionalUnavailable ?? 0))
-            trace.confirmRead(incidentRead,stable:stable.map{$0 && currentSource()==cachedLayoutID})
+                                           unsupported:audit?.optionalUnavailable ?? 0),
+                          onsetStable:stable,unmarked:unmarked,sourceMatches:currentSource()==cachedLayoutID)
+            if stable == nil{trace.confirmRead(incidentRead,stable:nil)}
         }
         if let testSnapshot{return testSnapshot()}
         unavailableReason=""
@@ -511,8 +516,12 @@ final class OnsetRecoveryEngine:NSObject {
         // remain unknown, as in the original compatibility probe.
         if !recovering,let markedValue=context[2],CFGetTypeID(markedValue)==AXValueGetTypeID() {
             var marked=CFRange()
-            if AXValueGetValue(markedValue as! AXValue,.cfRange,&marked),marked.location>=0,marked.length>0 {
-                unavailableReason="active_composition";return nil
+            if AXValueGetValue(markedValue as! AXValue,.cfRange,&marked) {
+                if marked.location>=0,marked.length>0 {
+                    unavailableReason="active_composition";return nil
+                }
+                // An absent or malformed AX attribute cannot prove composition ended.
+                unmarked=marked.length==0 && (marked.location==NSNotFound || marked.location==kCFNotFound)
             }
         }
         let content=InputFocusAccess.attributes(element,[local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute],audit:audit)
@@ -573,6 +582,7 @@ final class OnsetRecoveryEngine:NSObject {
     @objc func start(){
         guard !enabled else{return}
         guard AXIsProcessTrusted(),!IsSecureEventInputEnabled() else{return}
+        priorEntireLayout=nil
         target=focusAccess.currentApplication()
         guard let target,OnsetRecoveryController.supports(pid:target.processIdentifier) else{return}
         ax=AXUIElementCreateApplication(target.processIdentifier);AXUIElementSetMessagingTimeout(ax!,0.05)
@@ -615,6 +625,7 @@ final class OnsetRecoveryEngine:NSObject {
     func sample(purpose:InputIncidentTrace.ReadPurpose = .active){
         guard enabled,!recovering else{return}
         if currentLayout() == nil,gate?.reservation() == nil {
+            priorEntireLayout=nil
             cancelDeferredObservation()
             gate?.configurePassedBaseline(nil)
             gate?.configureEarly(false);onset.cancel();planElement=nil
