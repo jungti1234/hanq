@@ -186,6 +186,7 @@ final class MismatchRecoveryEngine:NSObject {
     }
     var currentPlan:MismatchRecoveryPlan?
     private var incidentShapeProbe=InputIncidentShapeProbe()
+    private var incidentEntireSource:String?
     var lastText:String?
     var observationWindow = EditorTextWindow.entire
     var lastSampleSnapshot:MismatchSnapshot?
@@ -347,7 +348,7 @@ final class MismatchRecoveryEngine:NSObject {
 
     func attr(_ element:AXUIElement,_ name:String)->CFTypeRef?{var value:CFTypeRef?;guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else{return nil};return value}
     func focusedElement(_ application:AXUIElement,pid:pid_t)->AXUIElement? {
-        focusAccess.read=testFocusedRead ?? InputFocusAccess.readFocused
+        focusAccess.injectedRead=testFocusedRead
         return focusAccess.focusedElement(application:application,pid:pid)
     }
     // Combo editors are admitted only by the explicit selection/source boundary.
@@ -358,7 +359,10 @@ final class MismatchRecoveryEngine:NSObject {
     func snapshot(includeContent:Bool=true,allowComboBox:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil)->MismatchSnapshot?{
         var applications: DiagnosticApplicationPIDs?
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
-        defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead,applications:applications)}
+        defer{
+            let secure=unavailableReason=="secure_text_field" || unavailableReason=="secure_input"
+            InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead,secureField:secure,applications:applications)
+        }
         let queryStart=ProcessInfo.processInfo.systemUptime,previousID=activeSnapshotID
         traceSequence+=1;let id=traceSequence;activeSnapshotID=id
         if traceLatency{log("snapshot_started",["id":id,"stage":snapshotStage,"includeContent":includeContent,"uptime":queryStart])}
@@ -662,7 +666,8 @@ final class MismatchRecoveryEngine:NSObject {
         }
         consumeIdleSnapshot(snapshot(local:true,preferred:observationWindow),allowPrior:beforeKey)
     }
-    func consumeIdleSnapshot(_ observed:MismatchSnapshot?,allowPrior:Bool=false) {
+    func consumeIdleSnapshot(_ observed:MismatchSnapshot?,allowPrior:Bool=false,verifiedRead:Bool=false,
+                             onShape:((InputIncidentTrace.ShapeChange,String?)->Void)?=nil) {
         // A queued AX reply can arrive after the source changed. Apply the same
         // preservation/safety gate before it can clear a deferred candidate.
         if enabled,!suspended,!recovering,skipRomanObservation(){return}
@@ -672,14 +677,20 @@ final class MismatchRecoveryEngine:NSObject {
         if observationWindow != coordinates { plan=nil }
         observationWindow=coordinates
         lastSampleSnapshot=snap
-        sourceChanged(currentSource(),snap)
+        let source=currentSource()
+        sourceChanged(source,snap)
         if incidentTrace.enabled {
             let (identity,owner,window,epoch)=incidentTrace.fieldRegistry.identify(snap.element,owner:target?.processIdentifier ?? 0,window:snap.incidentGeneration==incidentTrace.collectionGeneration ? snap.incidentWindow:nil,generation:incidentTrace.collectionGeneration)
             var evidence=snap.incidentGeneration==incidentTrace.collectionGeneration ? (snap.incidentAX ?? InputIncidentAXEvidence()):InputIncidentAXEvidence()
             evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch
             let change=incidentShapeProbe.observe(identity:identity,text:snap.text,selection:snap.selection,generation:incidentTrace.collectionGeneration,ax:evidence)
             incidentTrace.shape(.mismatchAX,identity:identity,count:snap.text.utf16.count,selected:snap.selection.length>0,editing:recovering,change:change,applications:snap.diagnosticApplications)
-        } else {incidentShapeProbe.reset()}
+            // Equal slices cannot establish that the entire document was
+            // unchanged. Reuse the source already read by sourceChanged.
+            let entireSource=verifiedRead && coordinates == .entire && !source.isEmpty && source != "unknown" ? source : nil
+            onShape?(change,incidentEntireSource == entireSource ? entireSource : nil)
+            incidentEntireSource=entireSource
+        } else {incidentShapeProbe.reset();incidentEntireSource=nil}
         if let known=verifiedDeliveryHistory?(snap,allowPrior),known.plan.sourceID==currentSource(),
            known.plan.codes.count>(plan?.codes.count ?? 0),
            ProcessInfo.processInfo.systemUptime-known.lastKeyAt>=0,

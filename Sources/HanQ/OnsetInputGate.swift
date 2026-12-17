@@ -152,6 +152,17 @@ final class OnsetInputGate {
     var replaySeen=0
     func seenCount()->Int{lock.lock();defer{lock.unlock()};return replaySeen}
     private var diagnosticFailure="none"
+    // Observation must neither expire histories nor wait behind an input callback.
+    func idleForReadAudit()->Bool {
+        guard lock.try() else{return false}
+        defer{lock.unlock()}
+        guard !stopped,held.isEmpty,holdUntil==0,!expiredEarly,early==nil else{return false}
+        // Release bits belong to their reservation. They can outlive it.
+        // Match the existing two-second validity check without consuming it.
+        let now=ProcessInfo.processInfo.systemUptime
+        return (deferred.map{now-$0.time>=2} ?? true) &&
+            (passedInput.map{now-$0.first.time>=2} ?? true)
+    }
     func diagnosticState()->String {
         lock.lock();defer{lock.unlock()}
         let now=ProcessInfo.processInfo.systemUptime

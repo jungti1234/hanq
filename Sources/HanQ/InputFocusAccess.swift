@@ -1,6 +1,53 @@
 import AppKit
 import Darwin
 
+/// One synchronous read only. Never keep AX objects, attribute values or text.
+final class AXReadAudit {
+    var failed = false
+    var fallback = false
+    private(set) var errorCode: Int?
+    private(set) var cannotComplete = false
+    private(set) var optionalUnavailable = 0
+
+    // Missing optional metadata is common. A transport failure on the same
+    // attribute is still a failed read, even when a later fallback succeeds.
+    func record(_ error: AXError, name: String? = nil) {
+        guard error != .success else { return }
+        if let name, error == .attributeUnsupported || error == .noValue {
+            switch name {
+            case kAXSubroleAttribute, "AXMarkedTextRange", "AXPlaceholderValue",
+                 kAXTitleAttribute, kAXDescriptionAttribute, kAXWindowAttribute:
+                optionalUnavailable += 1
+                return
+            default: break
+            }
+        }
+        failed = true
+        if errorCode == nil { errorCode = Int(error.rawValue) }
+        if error == .cannotComplete { cannotComplete = true }
+    }
+
+    @discardableResult
+    func recordBatch(_ status: AXError, values: CFTypeRef?, names: [String]) -> [AnyObject]? {
+        guard status == .success else { record(status); return nil }
+        guard let rows = InputFocusAccess.attributeRows(values) else { failed = true; return nil }
+        if rows.count != names.count { failed = true }
+        for (name, value) in zip(names, rows) {
+            if CFGetTypeID(value) == CFNullGetTypeID() {
+                failed = true
+            } else if CFGetTypeID(value) == AXValueGetTypeID(), AXValueGetType(value as! AXValue) == .axError {
+                var error = AXError.success
+                guard AXValueGetValue(value as! AXValue, .axError, &error), error != .success else {
+                    failed = true
+                    continue
+                }
+                record(error, name: name)
+            }
+        }
+        return rows
+    }
+}
+
 /// Keyboard focus can belong to a non-activating panel (for example Spotlight),
 /// while NSWorkspace still reports the application underneath it as frontmost.
 /// Never fall back to that application's remembered field when system focus
@@ -102,31 +149,51 @@ final class InputFocusAccess {
     var observeForeignElement: ((AXUIElement, pid_t) -> Void)?
     private(set) var lastRoute=0
     private(set) var lastOwner:pid_t?
-    var read: (AXUIElement) -> AXUIElement? = InputFocusAccess.readFocused
+    var injectedRead: ((AXUIElement) -> AXUIElement?)?
+    var read: (AXUIElement) -> AXUIElement? {
+        get { injectedRead ?? InputFocusAccess.readFocused }
+        set { injectedRead = newValue }
+    }
     var frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
 
     init() { AXUIElementSetMessagingTimeout(system, 0.05) }
 
     static func readFocused(_ root: AXUIElement) -> AXUIElement? {
+        readFocused(root, audit: nil)
+    }
+
+    private static func readFocused(_ root: AXUIElement, audit: AXReadAudit?) -> AXUIElement? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value) == .success,
-              let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
+        let error = AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value)
+        audit?.record(error)
+        guard error == .success, let value, CFGetTypeID(value) == AXUIElementGetTypeID() else {
+            audit?.failed = true
+            return nil
+        }
         return (value as! AXUIElement)
     }
 
-    static func owner(of element: AXUIElement) -> pid_t? {
+    private func focusedRead(_ root: AXUIElement, audit: AXReadAudit?) -> AXUIElement? {
+        if let injectedRead { return injectedRead(root) }
+        return Self.readFocused(root, audit: audit)
+    }
+
+    static func owner(of element: AXUIElement, audit: AXReadAudit? = nil) -> pid_t? {
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return nil }
+        let error = AXUIElementGetPid(element, &pid)
+        audit?.record(error)
+        guard error == .success, pid > 0 else { audit?.failed = true; return nil }
         return pid
     }
 
-    func currentPID() -> pid_t? {
-        if let element = read(system) { return Self.owner(of: element) }
+    func currentPID(audit: AXReadAudit? = nil) -> pid_t? {
+        if let element = focusedRead(system, audit: audit) { return Self.owner(of: element, audit: audit) }
+        audit?.fallback = true
         return frontmostPID()
     }
 
-    func currentApplication(reusing previous:NSRunningApplication?=nil) -> NSRunningApplication? {
-        guard let pid=currentPID() else{return nil}
+    func currentApplication(reusing previous:NSRunningApplication?=nil, audit: AXReadAudit? = nil) -> NSRunningApplication? {
+        guard let pid=currentPID(audit: audit) else{return nil}
         return Self.application(pid:pid,reusing:previous)
     }
 
@@ -144,14 +211,20 @@ final class InputFocusAccess {
         return response as? [AnyObject]
     }
 
-    static func attributes(_ element:AXUIElement,_ names:[String])->[CFTypeRef?] {
+    static func attributes(_ element:AXUIElement,_ names:[String], audit: AXReadAudit? = nil)->[CFTypeRef?] {
         resolveAttributes(names,batch:{
             var values:CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values) == .success else{return nil}
+            let status = AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values)
+            if let audit { return audit.recordBatch(status, values: values, names: names) }
+            guard status == .success else{return nil}
             return Self.attributeRows(values)
         },single:{ name in
+            audit?.fallback = true
             var value:CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else{return nil}
+            let status = AXUIElementCopyAttributeValue(element,name as CFString,&value)
+            audit?.record(status, name: name)
+            guard status == .success else{return nil}
+            if value == nil { audit?.failed = true }
             return value
         })
     }
@@ -169,28 +242,31 @@ final class InputFocusAccess {
         return names.map(single)
     }
 
-    func focusedElement(application: AXUIElement, pid: pid_t) -> AXUIElement? {
+    func focusedElement(application: AXUIElement, pid: pid_t, audit: AXReadAudit? = nil) -> AXUIElement? {
         lastRoute=0;lastOwner=nil
-        if let element = read(system) {
-            lastOwner=Self.owner(of:element)
+        if let element = focusedRead(system, audit: audit) {
+            lastOwner=Self.owner(of:element, audit: audit)
             guard lastOwner == pid else {
                 if let lastOwner { observeForeignElement?(element, lastOwner) }
                 return nil
             }
-            AXUIElementSetMessagingTimeout(element, 0.05)
+            let status = AXUIElementSetMessagingTimeout(element, 0.05)
+            audit?.record(status)
             lastRoute=1
             return element
         }
         // Some editors expose focus only on the application AX root. This
         // fallback is valid only for the actual frontmost application.
+        audit?.fallback = true
         lastOwner=frontmostPID()
-        guard lastOwner == pid, let element = read(application) else { return nil }
-        let owner = Self.owner(of: element)
+        guard lastOwner == pid, let element = focusedRead(application, audit: audit) else { return nil }
+        let owner = Self.owner(of: element, audit: audit)
         guard owner == pid else {
             if let owner { observeForeignElement?(element, owner) }
             return nil
         }
-        AXUIElementSetMessagingTimeout(element, 0.05)
+        let status = AXUIElementSetMessagingTimeout(element, 0.05)
+        audit?.record(status)
         lastRoute=2
         return element
     }
@@ -258,15 +334,23 @@ struct EditorTextWindow: Equatable {
         return (error, raw as? String)
     }
 
-    static func read(_ field: AXUIElement, count: CFTypeRef?, selected: CFTypeRef?, preferred: Self? = nil) -> Observation? {
-        guard let caret = selection(selected), caret.length == 0 else { return nil }
-        guard let view = resolve(count: count.flatMap { CFGetTypeID($0)==CFBooleanGetTypeID() ? nil:($0 as? NSNumber)?.intValue }, selection: caret, preferred: preferred, read: { string(field, range: $0) }) else { return nil }
-        let after = InputFocusAccess.attributes(field, [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute])
-        guard selection(after[0]) == caret, (count as? NSNumber)?.intValue == (after[1] as? NSNumber)?.intValue else { return nil }
+    static func read(_ field: AXUIElement, count: CFTypeRef?, selected: CFTypeRef?, preferred: Self? = nil, audit: AXReadAudit? = nil) -> Observation? {
+        guard let caret = selection(selected), caret.length == 0 else { audit?.fallback = true; return nil }
+        let length = count.flatMap { CFGetTypeID($0)==CFBooleanGetTypeID() ? nil:($0 as? NSNumber)?.intValue }
+        if length == nil { audit?.failed = true }
+        guard let view = resolve(count: length, selection: caret, preferred: preferred, audit: audit, read: { string(field, range: $0) }) else {
+            audit?.fallback = true
+            return nil
+        }
+        let after = InputFocusAccess.attributes(field, [kAXSelectedTextRangeAttribute, kAXNumberOfCharactersAttribute], audit: audit)
+        guard selection(after[0]) == caret, (count as? NSNumber)?.intValue == (after[1] as? NSNumber)?.intValue else {
+            audit?.fallback = true
+            return nil
+        }
         return view
     }
 
-    static func resolve(count: Int?, selection: NSRange, preferred: Self? = nil, read: (NSRange) -> (AXError, String?)) -> Observation? {
+    static func resolve(count: Int?, selection: NSRange, preferred: Self? = nil, audit: AXReadAudit? = nil, read: (NSRange) -> (AXError, String?)) -> Observation? {
         let at = selection.location, length = selection.length
         guard at >= 0, length >= 0, length <= maximumSelection,
               at <= Int.max - length - afterCaret * 2 else { return nil }
@@ -283,7 +367,10 @@ struct EditorTextWindow: Equatable {
         let local = NSRange(location: at - leading, length: length)
         let minimum = end - leading
         func fetch(_ right: Int) -> (AXError, String?) {
-            read(NSRange(location: leading, length: minimum + right))
+            let response = read(NSRange(location: leading, length: minimum + right))
+            audit?.record(response.0)
+            if response.1 == nil { audit?.failed = true }
+            return response
         }
         let (error, value) = fetch(right)
         func observation(_ value: String, _ omitted: Int?) -> Observation? {
@@ -292,6 +379,9 @@ struct EditorTextWindow: Equatable {
         }
         if error == .success, let value {
             let exact = value.utf16.count == minimum + right
+            // Keep compatibility with editors exposing a display-only newline.
+            // A short response still cannot prove the document was unchanged.
+            if !exact { audit?.failed = true }
             guard exact || trailing == nil || trailing == 0 else { return nil }
             return observation(value, exact ? trailing : 0)
         }
@@ -299,6 +389,7 @@ struct EditorTextWindow: Equatable {
         // newline in it. Only an out-of-range reply can shorten this probe.
         func boundary(_ result: AXError) -> Bool { result == .illegalArgument || result == .noValue }
         guard right > 0, boundary(error), trailing == nil || trailing == 0 else { return nil }
+        audit?.fallback = true
         var lo = 0, hi = right - 1
         let first = fetch(0)
         guard first.0 == .success, var best = first.1, best.utf16.count == minimum else { return nil }

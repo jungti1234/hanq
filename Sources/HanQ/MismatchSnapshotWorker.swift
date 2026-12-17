@@ -8,6 +8,8 @@ struct MismatchSnapshotResult {
     var durationMs:Double=0
     var focusMs:Double=0
     var attributesMs:Double=0
+    var diagnosticRead:InputIncidentTrace.ReadSpan?=nil
+    var verifiedRead=false
 }
 
 // This worker owns its AX roots. It never reads or mutates MismatchRecoveryEngine state,
@@ -16,15 +18,20 @@ final class MismatchSnapshotWorker {
     private let queue=DispatchQueue(label:"hanq.mismatch.snapshot",qos:.userInitiated)
     private let readOperation:((pid_t)->MismatchSnapshotResult)?
     init(read:((pid_t)->MismatchSnapshotResult)?=nil){readOperation=read}
-    func request(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,completion:@escaping (MismatchSnapshotResult)->Void){
+    func request(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,
+                 start:InputIncidentTrace.ReadStart?=nil,completion:@escaping (MismatchSnapshotResult)->Void){
         queue.async {
-            let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics,local:local,preferred:preferred)
+            let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics,local:local,preferred:preferred,start:start)
             DispatchQueue.main.async{completion(result)}
         }
     }
-    static func read(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil)->MismatchSnapshotResult {
+    static func read(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,
+                     start:InputIncidentTrace.ReadStart?=nil)->MismatchSnapshotResult {
         let began=ProcessInfo.processInfo.systemUptime
-        let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
+        let trace=InputIncidentTrace.shared
+        let incidentRead=trace.beginRead(.mismatchAX,start:start)
+        let audit=incidentRead == nil ? nil : AXReadAudit()
+        var success=false,fallback=false,secure=false
         let focusAccess=InputFocusAccess()
         var applications: DiagnosticApplicationPIDs?
         if incidentRead != nil {
@@ -34,49 +41,74 @@ final class MismatchSnapshotWorker {
                 guard applications == nil, InputIncidentTrace.shared.enabled, !IsSecureEventInputEnabled() else { return }
                 AXUIElementSetMessagingTimeout(element, 0.05)
                 var values: CFArray?
-                let names = [kAXRoleAttribute, kAXSubroleAttribute] as CFArray
-                guard AXUIElementCopyMultipleAttributeValues(element, names, [], &values) == .success,
+                let names = [kAXRoleAttribute, kAXSubroleAttribute]
+                let error=AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values)
+                audit?.recordBatch(error,values:values,names:names)
+                guard error == .success,
                       let rows = InputFocusAccess.attributeRows(values), rows.count == 2 else { return }
+                if rows[1] as? String == "AXSecureTextField" {secure=true}
                 applications = .observed(target: pid, owner: owner, role: rows[0], subrole: rows[1])
             }
         }
-        defer {InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead,applications:applications)}
+        defer {
+            trace.endRead(.mismatchAX,incidentRead,secureField:secure,applications:applications,
+                          evaluation:.init(success:success,failed:audit?.failed ?? true,
+                                           fallback:fallback || audit?.fallback == true,
+                                           code:audit?.errorCode,unsupported:audit?.optionalUnavailable ?? 0))
+        }
         let application=AXUIElementCreateApplication(pid)
-        AXUIElementSetMessagingTimeout(application,0.05)
+        let timeoutStatus=AXUIElementSetMessagingTimeout(application,0.05)
+        audit?.record(timeoutStatus)
         var focusMs=0.0,attributesMs=0.0
         let diagnosticGeneration=InputIncidentTrace.shared.collectionGeneration
         let collectSemantics=semantics && InputIncidentTrace.shared.enabled
         var route=0
         func result(_ snapshot:MismatchSnapshot?=nil,_ reason:String="")->MismatchSnapshotResult {
-            MismatchSnapshotResult(snapshot:snapshot,reason:reason,durationMs:(ProcessInfo.processInfo.systemUptime-began)*1000,focusMs:focusMs,attributesMs:attributesMs)
+            success=snapshot != nil
+            return MismatchSnapshotResult(snapshot:snapshot,reason:reason,durationMs:(ProcessInfo.processInfo.systemUptime-began)*1000,focusMs:focusMs,attributesMs:attributesMs,diagnosticRead:start == nil ? nil : incidentRead,
+                verifiedRead:start != nil && success && !secure && !fallback &&
+                    audit?.failed==false && audit?.fallback==false)
         }
         func focused()->AXUIElement? {
             let start=ProcessInfo.processInfo.systemUptime
             defer{focusMs+=(ProcessInfo.processInfo.systemUptime-start)*1000}
-            let element=focusAccess.focusedElement(application:application,pid:pid)
+            let element=focusAccess.focusedElement(application:application,pid:pid,audit:audit)
             let current=focusAccess.lastRoute
             if current != 0{route=route==0 || route==current ? current:3}
             return element
         }
         guard let element=focused() else{return result(nil,"focused_element_unreadable")}
-        let start=ProcessInfo.processInfo.systemUptime
+        let attributesBegan=ProcessInfo.processInfo.systemUptime
         var values:CFArray?
         let baseNames=[kAXRoleAttribute,kAXSubroleAttribute,local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute]
         // One optional attribute batch on the existing bounded idle worker;
         // input callbacks never perform these supplemental IPCs or await it.
-        let names=(baseNames + (collectSemantics ? ["AXPlaceholderValue",kAXTitleAttribute,kAXDescriptionAttribute,kAXNumberOfCharactersAttribute,kAXWindowAttribute]:[])) as CFArray
-        var error=AXUIElementCopyMultipleAttributeValues(element,names,[],&values)
+        let names=baseNames + (collectSemantics ? ["AXPlaceholderValue",kAXTitleAttribute,kAXDescriptionAttribute,kAXNumberOfCharactersAttribute,kAXWindowAttribute]:[])
+        var error=AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values)
+        audit?.recordBatch(error,values:values,names:names)
         if error != .success,collectSemantics {
+            fallback=true
             values=nil
             error=AXUIElementCopyMultipleAttributeValues(element,baseNames as CFArray,[],&values)
+            audit?.recordBatch(error,values:values,names:baseNames)
         }
-        attributesMs=(ProcessInfo.processInfo.systemUptime-start)*1000
+        attributesMs=(ProcessInfo.processInfo.systemUptime-attributesBegan)*1000
         guard error == .success,let list=InputFocusAccess.attributeRows(values),list.count>=4 else{return result(nil,"attribute_batch_unreadable")}
         guard let role=list[0] as? String,["AXTextArea","AXTextField"].contains(role) else{return result(nil,"not_supported_text_field")}
-        guard list[1] as? String != "AXSecureTextField" else{applications=nil;return result(nil,"secure_text_field")}
+        guard list[1] as? String != "AXSecureTextField" else{secure=true;applications=nil;return result(nil,"secure_text_field")}
         if incidentRead != nil { applications = .observed(target: pid, owner: focusAccess.lastOwner, role: role, subrole: list[1]) }
         if local {
-            guard let view=EditorTextWindow.read(element,count:list[2],selected:list[3],preferred:preferred) else{return Self.read(pid:pid,semantics:semantics)}
+            guard let view=EditorTextWindow.read(element,count:list[2],selected:list[3],preferred:preferred,audit:audit) else{
+                // Keep the full read independent. Only the original periodic
+                // request can be confirmed by the main-queue callback.
+                fallback=true
+                var full=Self.read(pid:pid,semantics:semantics)
+                success=full.snapshot != nil
+                if full.reason=="secure_text_field" {secure=true;applications=nil}
+                full.diagnosticRead=start == nil ? nil : incidentRead
+                full.verifiedRead=false
+                return full
+            }
             guard let final=focused(),CFEqual(element,final) else{return result(nil,"focus_changed_during_snapshot")}
             var evidence:InputIncidentAXEvidence?,window:AXUIElement?
             if collectSemantics,list.count>=9 {

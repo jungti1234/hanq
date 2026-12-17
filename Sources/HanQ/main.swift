@@ -340,6 +340,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if reason == "permission-denied" { self?.permissionRecovery.exitAfterPermissionLoss() }
         _exit(72)
     }
+    private func diagnosticBackgroundIsIdle()->Bool {
+        guard permissionGranted,enabled,!updateRestricted,!sourceSwitchBarrier.busy,
+              !selectionSourceSwitch.isPending,!safariActivation.pending,
+              !jamoRepair.isEditing,!externalKeyboards.isCapturing,let onset=onsetRecovery.engine else{return false}
+        let mismatch=mismatchRecovery.engine
+        return !mismatch.recovering && !mismatch.sourceWorkPaused && mismatch.pending.isEmpty &&
+            mismatch.retained.isEmpty && mismatch.plan==nil && !onset.recovering && !onset.waitingForContext &&
+            onset.pending.isEmpty && onset.retainedInput.isEmpty && onset.prefixRemainder.isEmpty &&
+            onset.currentPlan==nil && onset.gate?.idleForReadAudit()==true
+    }
     var permissionGranted = false
     var pendingActivation = true
     private(set) var inputInterruption: InputMonitoringInterruption?
@@ -423,6 +433,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menuStatus = NSMenuItem(title: "준비 중", action: nil, keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        InputIncidentTrace.shared.readIdle = { [weak self] in self?.diagnosticBackgroundIsIdle() ?? false }
         InputDiagnostics.shared.start()
         InputIncidentTrace.shared.start()
         InputIncidentTrace.shared.observeStorage { [weak self] in

@@ -47,6 +47,7 @@ final class OnsetRecoveryEngine:NSObject {
     var pending:[CGEvent]=[]
     var currentPlan:OnsetRecoveryPlan?
     private var incidentShapeProbe=InputIncidentShapeProbe()
+    private var priorEntireLayout:String?
     var lastText:String?
     var unavailableReason=""
     var lastAvailability=""
@@ -230,7 +231,7 @@ final class OnsetRecoveryEngine:NSObject {
         if gate?.reservation()==nil,gate?.deferredReservation()==nil,gate?.passedObservation()?.baselineRevision != nil {
             requestImmediateObservation();return
         }
-        sample()
+        sample(purpose:.beforeInput)
     }
     func sampleDeferred(_ snap:OnsetSnapshot?)->Bool {
         guard let gate,let first=gate.deferredReservation() else{return false}
@@ -393,8 +394,8 @@ final class OnsetRecoveryEngine:NSObject {
     var lastFocusRoute=""
     let focusAccess=InputFocusAccess()
     var systemAX:AXUIElement { focusAccess.system }
-    func focusedElement(_ app:AXUIElement, pid:pid_t)->AXUIElement? {
-        if let element=focusAccess.focusedElement(application:app,pid:pid){return element}
+    func focusedElement(_ app:AXUIElement, pid:pid_t, audit:AXReadAudit?=nil)->AXUIElement? {
+        if let element=focusAccess.focusedElement(application:app,pid:pid,audit:audit){return element}
         if !accessibilityRequested,focusAccess.currentPID()==pid {
             accessibilityRequested=true
             for name in ["AXManualAccessibility","AXEnhancedUserInterface"] {
@@ -455,7 +456,7 @@ final class OnsetRecoveryEngine:NSObject {
         guard state != lastReentryObservation else{return};lastReentryObservation=state
         InputDiagnostics.shared.record("onset.reentry_engine decisionMonoNs=\(DispatchTime.now().uptimeNanoseconds) \(state)")
     }
-    func automaticTick(){
+    func automaticTick(periodic:Bool=false){
         defer{flushReentryTrace()}
         guard enabled else{return}
         guard AXIsProcessTrusted() else{emergencyStop("permission_revoked");return}
@@ -476,12 +477,21 @@ final class OnsetRecoveryEngine:NSObject {
             }
             gate?.beat();return
         }
-        sample();gate?.beat()
+        sample(purpose:periodic ? .periodic:.immediate);gate?.beat()
     }
-    func snapshot(local:Bool=false)->OnsetSnapshot?{
+    func snapshot(local:Bool=false,purpose:InputIncidentTrace.ReadPurpose = .active)->OnsetSnapshot?{
         var applications: DiagnosticApplicationPIDs?
-        let incidentRead=InputIncidentTrace.shared.beginRead(.onsetAX)
-        defer{InputIncidentTrace.shared.endRead(.onsetAX,incidentRead,applications:applications)}
+        let trace=InputIncidentTrace.shared
+        let incidentRead=trace.beginRead(.onsetAX,start:trace.readStart(purpose))
+        let audit=incidentRead == nil ? nil : AXReadAudit()
+        var stable:Bool?,success=false,secure=false
+        defer{
+            trace.endRead(.onsetAX,incidentRead,secureField:secure,applications:applications,
+                          evaluation:.init(success:success,failed:audit?.failed ?? true,
+                                           fallback:audit?.fallback == true,code:audit?.errorCode,
+                                           unsupported:audit?.optionalUnavailable ?? 0))
+            trace.confirmRead(incidentRead,stable:stable.map{$0 && currentSource()==cachedLayoutID})
+        }
         if let testSnapshot{return testSnapshot()}
         unavailableReason=""
         guard AXIsProcessTrusted() else{unavailableReason="accessibility_permission";return nil}
@@ -489,11 +499,11 @@ final class OnsetRecoveryEngine:NSObject {
         guard let target,!target.isTerminated else{unavailableReason="target_not_frontmost";return nil}
         // focusedElement proves the owner itself. A separate currentPID read
         // immediately before it duplicated the same system-wide AX request.
-        guard let ax,let element=focusedElement(ax,pid:target.processIdentifier) else{
+        guard let ax,let element=focusedElement(ax,pid:target.processIdentifier,audit:audit) else{
             unavailableReason=focusAccess.lastOwner==target.processIdentifier ? "focused_element_unreadable":"target_not_frontmost";return nil
         }
-        let context=InputFocusAccess.attributes(element,[kAXSubroleAttribute,kAXRoleAttribute]+(recovering ? []:["AXMarkedTextRange"]))
-        guard context[0] as? String != "AXSecureTextField" else{unavailableReason="secure_field";return nil}
+        let context=InputFocusAccess.attributes(element,[kAXSubroleAttribute,kAXRoleAttribute]+(recovering ? []:["AXMarkedTextRange"]),audit:audit)
+        guard context[0] as? String != "AXSecureTextField" else{secure=true;unavailableReason="secure_field";return nil}
         guard let role=context[1] as? String else{unavailableReason="role_unreadable";return nil}
         guard OnsetEditableRole.supports(role) else{unavailableReason="not_supported_text_field";return nil}
         if incidentRead != nil { applications = .observed(target: target.processIdentifier, owner: focusAccess.lastOwner, role: role, subrole: context[0]) }
@@ -505,24 +515,36 @@ final class OnsetRecoveryEngine:NSObject {
                 unavailableReason="active_composition";return nil
             }
         }
-        let content=InputFocusAccess.attributes(element,[local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute])
+        let content=InputFocusAccess.attributes(element,[local ? kAXNumberOfCharactersAttribute:kAXValueAttribute,kAXSelectedTextRangeAttribute],audit:audit)
         guard let selected=EditorTextWindow.selection(content[1]) else{unavailableReason="selection_unreadable";return nil}
         let text:String, range:NSRange, observation:EditorTextWindow?
         if local {
-            guard let view=EditorTextWindow.read(element,count:content[0],selected:content[1]) else{return snapshot()}
+            guard let view=EditorTextWindow.read(element,count:content[0],selected:content[1],audit:audit) else{
+                audit?.fallback=true
+                let full=snapshot()
+                secure=unavailableReason=="secure_field" || unavailableReason=="secure_input"
+                if secure{applications=nil}
+                success=full != nil
+                return full
+            }
             text=view.text;range=view.selection;observation=view.window
         } else {
             guard let value=content[0] as? String, NSMaxRange(selected)<=value.utf16.count else{unavailableReason="selection_invalid";return nil}
             text=value;range=selected;observation=nil
         }
-        guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
+        guard let after=focusedElement(ax,pid:target.processIdentifier,audit:audit),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
         if InputIncidentTrace.shared.enabled {
-            let trace=InputIncidentTrace.shared
             let (identity,owner,window,epoch)=trace.fieldRegistry.identify(element,owner:target.processIdentifier,window:nil,generation:trace.collectionGeneration)
             var evidence=InputIncidentAXEvidence();evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch;evidence.route=focusAccess.lastRoute
             let change=incidentShapeProbe.observe(identity:identity,text:text,selection:NSRange(location:range.location,length:range.length),generation:trace.collectionGeneration,ax:evidence)
+            let entire=(observation ?? .entire) == .entire
+            stable=entire && !cachedLayoutID.isEmpty && cachedLayoutID != "unknown" && priorEntireLayout==cachedLayoutID &&
+                change.known && !change.content && !change.selection
+            priorEntireLayout=entire && purpose == .periodic && audit?.failed==false &&
+                audit?.fallback==false ? cachedLayoutID:nil
             trace.shape(.onsetAX,identity:identity,count:text.utf16.count,selected:range.length>0,editing:recovering,change:change,applications:applications)
-        } else {incidentShapeProbe.reset()}
+        } else {incidentShapeProbe.reset();priorEntireLayout=nil}
+        success=true
         return OnsetSnapshot(element:element,text:text,selection:NSRange(location:range.location,length:range.length),observation:observation)
     }
     func observeAvailability(_ snap:OnsetSnapshot?){
@@ -569,7 +591,7 @@ final class OnsetRecoveryEngine:NSObject {
         gate.beat();gateThread=OnsetGateThread(gate)
         enabled=true;recovering=false;lastEditable=nil;pending=[];locked=nil;lastText=nil;lastSource=InputSourceAccess.currentID()
         log("session_start",["toolVersion":"0.1.19","build":20,"mode":"first_consonant","targetPID":target.processIdentifier,"source":lastSource])
-        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in self?.automaticTick()}
+        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in self?.automaticTick(periodic:true)}
         gateThread?.start()
         var observer:AXObserver?
         let observerResult=AXObserverCreate(target.processIdentifier,{_,_,_,ref in
@@ -590,7 +612,7 @@ final class OnsetRecoveryEngine:NSObject {
         requestImmediateObservation()
         return Unmanaged.passUnretained(event)
     }
-    func sample(){
+    func sample(purpose:InputIncidentTrace.ReadPurpose = .active){
         guard enabled,!recovering else{return}
         if currentLayout() == nil,gate?.reservation() == nil {
             cancelDeferredObservation()
@@ -599,7 +621,7 @@ final class OnsetRecoveryEngine:NSObject {
             lastEditable=nil;earlyBaseline=nil;lastText=nil;outsideObservation.reset()
             return
         }
-        let observed=snapshot(local:true);traceReentryObservation(observed == nil ? unavailableReason:"tracking",hasSnapshot:observed != nil);observeAvailability(observed)
+        let observed=snapshot(local:true,purpose:purpose);traceReentryObservation(observed == nil ? unavailableReason:"tracking",hasSnapshot:observed != nil);observeAvailability(observed)
         sampleEarly(observed)
     }
 

@@ -374,6 +374,72 @@ do {
           "only the growth is charged when capacity remains")
 }
 
+// A slow AX occurrence is always captured. Only its separate, non-authoritative
+// review flag can become eligible, and only after a matching main-thread reply.
+do {
+    let target=folder.appendingPathComponent("slow-read-audit")
+    try! FileManager.default.createDirectory(at:target,withIntermediateDirectories:true,attributes:[.posixPermissions:0o700])
+    let journal=DiagnosticCriticalJournal(directory:target)
+    OperationalDiagnostics.shared.installJournal(journal)
+    var now=5000.0,idle=true,secure=false
+    let audit=InputIncidentTrace(secureInput:{secure},destination:target,clock:{now})
+    audit.readIdle={idle}
+    let normal=InputIncidentTrace.ReadEvaluation(success:true,failed:false,fallback:false,code:nil,unsupported:2)
+    var expected:[Int]=[]
+    func run(_ flags:Int, _ purpose:InputIncidentTrace.ReadPurpose = .periodic,
+             outcome:InputIncidentTrace.ReadEvaluation?=nil, accepted:Bool?=true, activity:Bool=false){
+        let start=audit.readStart(purpose)
+        if activity{audit.context()}
+        let span=audit.beginRead(.onsetAX,start:start)
+        now+=0.06
+        audit.endRead(.onsetAX,span,evaluation:outcome ?? normal)
+        audit.confirmRead(span,stable:accepted)
+        audit.confirmRead(span,stable:true)
+        audit.flush()
+        expected.append(flags)
+    }
+    run(0)
+    run(4|8,outcome:.init(success:true,failed:true,fallback:true,code:-25204,unsupported:0))
+    run(2|128,outcome:.init(success:false,failed:false,fallback:false,code:nil,unsupported:0),accepted:nil)
+    run(128,accepted:nil)
+    run(256,accepted:false)
+    idle=false;run(16);idle=true
+    run(32,activity:true)
+    run(1|16|128,.immediate)
+    run(1|16|128,.beforeInput)
+    let first=audit.beginRead(.onsetAX,start:audit.readStart(.periodic))
+    let second=audit.beginRead(.mismatchAX,start:audit.readStart(.periodic))
+    audit.flush();now+=0.11
+    audit.checkOverdueReadsForTest();now+=0.10;audit.checkOverdueReadsForTest()
+    for (lane,span) in [(InputIncidentTrace.Lane.onsetAX,first),(.mismatchAX,second)] {
+        audit.endRead(lane,span,evaluation:normal);audit.confirmRead(span,stable:true);expected.append(64|512)
+    }
+    audit.flush()
+    let privateSpan=audit.beginRead(.onsetAX,start:audit.readStart(.periodic))
+    now+=0.06
+    audit.endRead(.onsetAX,privateSpan,secureField:true,evaluation:normal)
+    audit.confirmRead(privateSpan,stable:true)
+    audit.flush()
+    audit.stopAndFlush()
+    check(journal.flush(timeout:5),"read audit flushes")
+    let fd=open(target.path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW);defer{close(fd)}
+    let rows=try! DiagnosticCriticalJournal.readFiles(fd).flatMap{DiagnosticCriticalJournal.decode($0.1)?.events ?? []}
+    let decisions=rows.filter{$0.failure.stage == .slowRead}.compactMap{$0.context}.sorted{($0.operationID ?? 0)<($1.operationID ?? 0)}
+    let requests=rows.filter{$0.failure.stage == .incidentTrigger && $0.failure.code==3}.compactMap{$0.context}.filter{$0.trace==decisions.first?.trace}
+    let linked=requests.filter{$0.readToken != nil}
+    let timers=requests.compactMap{$0.watchdogReads}
+    check(decisions.compactMap{$0.readFlags}==expected,"only one accepted, unchanged, clean periodic read qualifies")
+    check(decisions.allSatisfy{$0.detailPolicy==1} && decisions[1].readError == -25204,"fallback errors survive and actual policy remains detailed")
+    check(linked.count==expected.count && Set(linked.compactMap{$0.readToken}).count==expected.count &&
+          Set(linked.compactMap{$0.readToken})==Set(decisions.compactMap{$0.readToken}),"unique token per slow completion")
+    check(timers.count==2 && timers.allSatisfy{$0==decisions.suffix(2).compactMap{$0.operationID}},"one request per watchdog tick with both overdue reads")
+    check(requests.count==expected.count+3 && requests.filter{$0.readGeneration==nil}.count==1,"secure field adds no audit details")
+    let receiptIDs=Set(rows.filter{$0.failure.stage == .captureDisposition && $0.failure.code==1}.compactMap{$0.context?.requestID})
+    check(Set(requests.compactMap{$0.requestID}).isSubset(of:receiptIDs),"all triggers including candidates retain detailed capture receipts")
+    let disabled=InputIncidentTrace(destination:nil,initiallyEnabled:false,writer:{_ in})
+    check(disabled.readStart(.periodic)==nil && disabled.beginRead(.onsetAX)==nil,"disabled audit has no span")
+}
+
 // Strict metadata rejects arbitrary strings and unknown nested fields.
 var object=(try! JSONSerialization.jsonObject(with:encoded(post))) as! [String:Any]
 var preserved=object["capturePreservation"] as! [String:Any];preserved["text"]="PRIVATE";object["capturePreservation"]=preserved
