@@ -85,7 +85,9 @@ GitHub의 Pre-release 표시는 Sparkle 채널을 분리하지 않는다. 베타
 - 정책 형식: `schemaVersion`, `bundleIdentifier`, UTC `issuedAt`·`expiresAt`, `rules` 목록. 각 규칙은 `channel`, `architecture`, `minimumOS`, 선택적 `maximumOS`, `minimumBuild`, `effectiveAt`, `reason`, `targetBuild`, `targetVersion`, `downloadURL`을 포함한다. OS 범위는 양끝 포함이며 버전 숫자 순서로 비교한다.
 - 서명: 원본 JSON 바이트를 Ed25519로 서명해 base64 `payload`·`signature` 봉투로 게시한다. 현재는 beta/stable, arm64와 해당 GitHub 저장소의 HTTPS Release dmg/zip 주소만 허용한다.
 
-정책 변경은 원본 수정 → 공개 설치 경로·지원 범위 검증 → `bash scripts/policy-tool.sh sign updates/policy-source.json updates/site/policy.json` → 서명 검증 → `gh-pages` 게시 → 실제 HTTPS 응답 검증 순으로 수행한다. 서명 명령은 게시하지 않는다. 규칙을 비운 새 정책으로 제한을 철회할 수 있다. 정책에는 유효 기간이 있으므로 만료되기 전에 갱신하며, 앱은 만료된 정책으로 사용을 제한하지 않는다.
+정책 변경은 원본 수정 → 공개 설치 경로·지원 범위 검증 → `bash scripts/policy-tool.sh sign updates/policy-source.json updates/site/policy.json` → 서명 검증 → `gh-pages` 게시 → 실제 HTTPS 응답 검증 순으로 수행한다. 서명 명령은 게시하지 않는다. 규칙을 비운 새 정책으로 제한을 철회할 수 있다.
+
+제한 규칙이 없는 빈 정책은 발행일로부터 1년을 기본 유효기간으로 두고 만료 전에 갱신한다. 새 규칙이나 제한 철회가 필요하면 만료를 기다리지 않고 다시 서명해 게시한다. 실제 제한이 있는 정책은 적용 기간과 철회 계획에 맞춰 만료일을 별도로 정한다. 앱은 만료된 정책으로 사용을 제한하지 않는다.
 
 정책 키는 키체인의 서비스 `taek.in.hanq.update-policy` / 계정 `ed25519`, Sparkle 키는 `generate_keys --account taek.in.hanq`로 관리한다. `bash scripts/policy-tool.sh public-key`는 공개키만 출력한다. 키체인을 삭제하거나 Mac을 이전하기 전에 개인키의 안전한 백업·복구를 별도로 준비해야 한다. 개인키를 저장소·로그·릴리스 첨부 파일에 넣지 않는다.
 
