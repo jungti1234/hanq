@@ -195,6 +195,62 @@ cancel.mark();cancel.flush()
 check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[3]==1,"queued original post cancellation counted by trigger")
 check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[5]==1,"deferred window cancellation counted independently")
 
+// Shared data must survive until every owner is done. Each window still
+// reserves its own metadata and its own slot for each post-trigger frame.
+do {
+    let budget = DiagnosticCaptureMemory()
+    let other = DiagnosticCaptureMemory()
+    let header = DiagnosticCaptureMemory.minimumMetadata
+    let packet = post.frames.packets[0]
+    var changed = packet
+    changed.applicationReferences ^= 1
+    var first: DiagnosticCaptureLease? = budget.lease(header, manual: false)
+    var second: DiagnosticCaptureLease? = budget.lease(header, manual: false)
+    var third: DiagnosticCaptureLease? = budget.lease(header, manual: false)
+    var original = DiagnosticFrameSelection([packet])
+    var different = DiagnosticFrameSelection([changed])
+    weak var cached: DiagnosticPrePayload?
+    cached = first!.preservePre(&original, reusing: nil)
+    check(cached != nil && second!.preservePre(&original, reusing: cached) === cached, "identical automatic pre selections share one reservation")
+    check(budget.status.automatic == header * 3 + packet.accountedBytes, "each pre phase has a separate header")
+    check(third!.preservePre(&different, reusing: cached) !== cached && budget.status.automatic == header * 3 + 2 * packet.accountedBytes, "metadata changes cannot alias a cached frame")
+    check(first!.coversAutomaticPhase([packet], phase: 0) && !first!.coversAutomaticPhase([packet], phase: 1)
+          && !first!.coversAutomaticPhase([changed], phase: 0), "phase and full packet identity matter")
+    let outside = other.lease(header, manual: false)!
+    check(outside.preservePre(&original, reusing: cached) !== cached, "other traces reserve independently")
+    first = nil
+    third = nil
+    check(cached != nil && budget.status.automatic == header + packet.accountedBytes, "last pre consumer keeps its selection alive")
+    second = nil
+    check(cached == nil && budget.status.automatic == 0, "discarding a selection leaves no cache charge")
+
+    var shared: DiagnosticPostPayload?
+    first = budget.lease(header, manual: false)
+    second = budget.lease(header, manual: false)
+    check(first!.preserve(packet, replacing: nil, shared: &shared), "initial automatic post")
+    let afterFirst = budget.status.automatic
+    check(second!.preserve(packet, replacing: nil, shared: &shared), "same observation inside overlapping captures")
+    let slot = budget.status.automatic - afterFirst
+    check(slot > 0 && slot < packet.accountedBytes, "automatic reference has a nonzero independent cost")
+    check(!second!.preserve(changed, replacing: packet, shared: &shared), "mismatched identity fails closed")
+    let foreign = other.lease(header, manual: false)!
+    check(!foreign.preserve(packet, replacing: nil, shared: &shared), "foreign reservation rejected")
+    let manual = budget.lease(header, manual: true)!
+    check(manual.preserve(packet, replacing: nil, shared: &shared) && budget.status.manual == header + packet.accountedBytes
+          && !manual.coversAutomaticPhase([packet], phase: 1), "manual bytes never depend on the automatic pool")
+    shared = nil
+    check(first!.preserve(changed, replacing: packet, shared: &shared)
+          && first!.coversAutomaticPhase([changed], phase: 1) && second!.coversAutomaticPhase([packet], phase: 1), "metadata update leaves previous immutable payload intact")
+    check(!first!.coversAutomaticPhase([packet], phase: 1) && !second!.coversAutomaticPhase([], phase: 1), "same-size replacement or truncation cannot reuse an allowance")
+    shared = nil
+    first = nil
+    check(budget.status.automatic == afterFirst - header, "last post consumer pays for the retained bytes")
+    second = nil
+    check(budget.status.automatic == 0, "all automatic charges released")
+    let full = budget.lease(DiagnosticCaptureMemory.automaticBudget, manual: false)!
+    check(!full.preserve(packet, replacing: nil, shared: &shared) && shared == nil, "full pool never promises unfunded data")
+}
+
 // No second reservation for an already funded post. A growing aggregate
 // must not cost an accepted window its observed packets or identity.
 do {

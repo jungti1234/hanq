@@ -11,6 +11,10 @@ struct DiagnosticPackedFrame:Codable {
     private enum CodingKeys:String,CodingKey{case sequence,milliseconds,data}
     init(_ frame:InputIncidentTrace.Frame)throws{sequence=frame.sequence;milliseconds=frame.milliseconds;data=try DiagnosticPackedCodec.shared.encode(frame);applicationReferences=(frame.applications ?? frame.shapeEvidence?.applications)?.packed ?? 0}
     func unpack()throws->InputIncidentTrace.Frame{try DiagnosticPackedCodec.shared.decode(InputIncidentTrace.Frame.self,from:data)}
+    func matches(_ other: Self) -> Bool {
+        sequence == other.sequence && milliseconds == other.milliseconds &&
+            applicationReferences == other.applicationReferences && data == other.data
+    }
     var accountedBytes:Int{data.count+MemoryLayout<Self?>.stride+32}
 }
 
@@ -156,14 +160,90 @@ final class DiagnosticCaptureMemory {
     }
     var status:Status {lock.lock();defer{lock.unlock()};return Status(automatic:automatic,manual:manual,peakAutomatic:peakAutomatic,peakManual:peakManual)}
 }
+// One invocation hands the same immutable packet to all overlapping
+// automatic windows. Each lease still pays for its own array slot.
+// A second encoding, even for the same sequence, gets a different charge.
+final class DiagnosticPostPayload {
+    let owner: DiagnosticCaptureMemory
+    let charge: Int
+    let packet: DiagnosticPackedFrame
+
+    init?(_ packet: DiagnosticPackedFrame, owner: DiagnosticCaptureMemory) {
+        let charge = packet.data.count + 128
+        guard owner.reserve(charge, manual: false) else { return nil }
+        self.owner = owner
+        self.charge = charge
+        self.packet = packet
+    }
+    deinit { owner.release(charge, manual: false) }
+}
+
+// The pre-trigger range can be shared only when the complete immutable
+// selection matches. Keep no strong cache after the last retry or write.
+final class DiagnosticPrePayload {
+    let owner: DiagnosticCaptureMemory
+    let frames: DiagnosticFrameSelection
+    let bytes: Int
+
+    init?(_ frames: DiagnosticFrameSelection, owner: DiagnosticCaptureMemory) {
+        let size = frames.packets.reduce(0) { $0 + $1.accountedBytes }
+        guard owner.reserve(size, manual: false) else { return nil }
+        self.owner = owner
+        self.frames = frames
+        bytes = size
+    }
+    func matches(_ other: DiagnosticFrameSelection) -> Bool {
+        frames.packets.elementsEqual(other.packets) { $0.matches($1) }
+    }
+    deinit { owner.release(bytes, manual: false) }
+}
+
 final class DiagnosticCaptureLease {
     private let owner:DiagnosticCaptureMemory,manual:Bool
     private var bytes:Int
     fileprivate init(_ owner:DiagnosticCaptureMemory,manual:Bool,bytes:Int){self.owner=owner;self.manual=manual;self.bytes=bytes}
     func grow(_ amount:Int)->Bool{guard owner.reserve(amount,manual:manual) else{return false};bytes+=amount;return true}
+    // Mutated on the observation queue only. Once frozen, the payloads
+    // follow the phase into the pending writer until its last reference dies.
+    private var payloads: [DiagnosticPostPayload] = []
+    private var pre: DiagnosticPrePayload?
+    func preservePre(_ frameSet: inout DiagnosticFrameSelection, reusing last: DiagnosticPrePayload?) -> DiagnosticPrePayload? {
+        guard !manual, pre == nil, payloads.isEmpty else { return nil }
+        if let last, last.owner === owner, last.matches(frameSet) {
+            pre = last
+            frameSet = last.frames
+        } else {
+            pre = DiagnosticPrePayload(frameSet, owner: owner)
+        }
+        return pre
+    }
+    fileprivate func samePool(as other: DiagnosticCaptureLease) -> Bool {
+        !manual && !other.manual && other.owner === owner
+    }
+    private static let slot = MemoryLayout<DiagnosticPackedFrame?>.stride + 16
+
+    func preserve(_ packet: DiagnosticPackedFrame, replacing old: DiagnosticPackedFrame?,
+                  shared: inout DiagnosticPostPayload?) -> Bool {
+        if manual { return grow(max(0, packet.accountedBytes - (old?.accountedBytes ?? 0))) }
+        if shared == nil { shared = DiagnosticPostPayload(packet, owner: owner) }
+        guard pre == nil, let shared, shared.owner === owner, shared.packet.matches(packet) else { return false }
+        if let old {
+            guard old.sequence == packet.sequence, payloads.last?.packet.matches(old) == true else { return false }
+            payloads[payloads.count - 1] = shared
+        } else {
+            guard grow(Self.slot) else { return false }
+            payloads.append(shared)
+        }
+        return true
+    }
     // Called only after the capture has handed the frozen phase to the writer.
-    fileprivate func coversAutomaticPhase(frameBytes: Int) -> Bool {
-        !manual && bytes >= DiagnosticCaptureMemory.minimumMetadata + frameBytes
+    func coversAutomaticPhase(_ frames: [DiagnosticPackedFrame], phase: Int) -> Bool {
+        guard !manual, bytes >= DiagnosticCaptureMemory.minimumMetadata else { return false }
+        if let pre {
+            return phase == 0 && pre.matches(DiagnosticFrameSelection(frames))
+        }
+        return phase == 1 && bytes >= DiagnosticCaptureMemory.minimumMetadata + payloads.count * Self.slot
+            && frames.elementsEqual(payloads) { $0.matches($1.packet) }
     }
     deinit{owner.release(bytes,manual:manual)}
 }
@@ -185,7 +265,12 @@ final class DiagnosticSharedStore {
     typealias FrameRange=DiagnosticArchiveReader.FrameRange
     typealias Header=DiagnosticArchiveReader.Header
     struct Payload:Codable {let fields:[String],frames:[DiagnosticPackedFrame],changes:[DiagnosticJSON.Change]}
-    struct Input {let metadata:DiagnosticJSON,frames:[DiagnosticPackedFrame],run:String,incident:Int,phase:Int,trigger:Int,milliseconds:Int64;var lease:DiagnosticCaptureLease?=nil;var completion:((Bool)->Void)?=nil;var journalApplications:DiagnosticApplicationReferences?=nil;var journalInfo:DiagnosticApplicationSnapshot?=nil}
+    struct Input {let metadata:DiagnosticJSON,frames:[DiagnosticPackedFrame],run:String,incident:Int,phase:Int,trigger:Int,milliseconds:Int64;var lease:DiagnosticCaptureLease?=nil;var completion:((Bool)->Void)?=nil;var journalApplications:DiagnosticApplicationReferences?=nil;var journalInfo:DiagnosticApplicationSnapshot?=nil
+        // Set by submit only. Logical bytes still describe the complete
+        // pending export, regardless of the in-memory sharing ratio.
+        var queuedCost = 0
+        var fullyReserved = false
+    }
     struct Stats:Codable {
         var submitted=0,saved=0,failures=0,rejected=0,writtenBytes=0,writeCalls=0,fsyncCalls=0
         var suppliedFrames=0,storedFrames=0,reusedFrames=0,retiredFiles=0,pendingBytes=0,incompleteFiles=0,cachedFrameBytes=0
@@ -372,7 +457,8 @@ final class DiagnosticSharedStore {
         let cost = frameBytes + 32768
         let manual = input.trigger == 1
         let kind = waiting.filter { ($0.trigger == 1) == manual }
-        let sameKind = kind.reduce(0) { $0 + $1.frames.reduce(0) { $0 + $1.accountedBytes } + 32768 }
+        let sameKind = kind.reduce(0) { $0 + $1.queuedCost }
+        let reserved = !manual && input.lease?.coversAutomaticPhase(input.frames, phase: input.phase) == true
 
         // Automatic captures already own both phase reservations. A second,
         // smaller count limit could discard a post even when it was fully funded.
@@ -380,18 +466,37 @@ final class DiagnosticSharedStore {
         let phaseLimit: Int
         if manual {
             phaseLimit = 4
-        } else if input.lease?.coversAutomaticPhase(frameBytes: frameBytes) == true {
+        } else if reserved {
             phaseLimit = DiagnosticCaptureMemory.automaticBudget / DiagnosticCaptureMemory.minimumMetadata
         } else {
             phaseLimit = 64
         }
-        guard kind.count < phaseLimit, sameKind + cost <= DiagnosticCaptureMemory.budget(manual: manual) else {
+        // When all waiting automatic phases carry their own reservations in
+        // the very same pool, their logical byte count can exceed the pool.
+        // No manual or unleased input qualifies for this path.
+        func reservedQueue() -> Bool {
+            guard reserved, let incoming = input.lease else { return false }
+            return kind.allSatisfy { item in
+                item.fullyReserved && item.run == input.run && item.lease?.samePool(as: incoming) == true
+            }
+        }
+        if let lease = input.lease, pending?.input.lease === lease || waiting.contains(where: { $0.lease === lease }) {
             counters.rejected += 1
             disposition(input, 6)
             input.completion?(false)
             return false
         }
-        waiting.append(input);waitingBytes+=cost
+        guard kind.count < phaseLimit, sameKind + cost <= DiagnosticCaptureMemory.budget(manual: manual) || reservedQueue() else {
+            counters.rejected += 1
+            disposition(input, 6)
+            input.completion?(false)
+            return false
+        }
+        var queued = input
+        queued.queuedCost = cost
+        queued.fullyReserved = reserved
+        waiting.append(queued)
+        waitingBytes += cost
         _ = drain()
         let completed=pending==nil && waiting.isEmpty && counters.lastFailure==nil
         if !completed{disposition(input,8)}
@@ -406,7 +511,10 @@ final class DiagnosticSharedStore {
             if counters.lastFailure != nil,pending==nil,waiting.isEmpty{try verifyRecoveryWrite(dir)}
             while pending != nil || !waiting.isEmpty {
                 guard space?.blocksWrites != true else { return false }
-                if pending==nil {pending=try plan(waiting[0]);waiting.removeFirst();waitingBytes=waiting.reduce(0){$0+$1.frames.reduce(0){$0+$1.accountedBytes}+32768}}
+                if pending == nil {
+                    pending = try plan(waiting[0])
+                    waitingBytes -= waiting.removeFirst().queuedCost
+                }
                 guard let p=pending else{break}
                 try publish(p,dir:dir)
                 disposition(p.input,1)

@@ -1542,6 +1542,7 @@ final class InputIncidentTrace {
     }
     private var windows:[Int:CaptureWindow]=[:]
     private let captureMemory=DiagnosticCaptureMemory()
+    private weak var latestAutomaticPre: DiagnosticPrePayload?
     private var drainScheduled=false
     private var captureRequested:[Int:Int]=[:],captureMerged:[Int:Int]=[:],captureDeferred:[Int:Int]=[:]
     private var captureRequestOverflow:[Int:Int]=[:],captureWindowOverflow:[Int:Int]=[:],capturePostOverflow:[Int:Int]=[:],captureDiscarded:[Int:Int]=[:]
@@ -1786,17 +1787,18 @@ final class InputIncidentTrace {
     }
     private func preservePreviousFrame(){
         guard let frame=ring[(position-1+capacity)%capacity],let packet=ring.packet(at:(position-1+capacity)%capacity) else{return}
+        var sharedPayload: DiagnosticPostPayload?
         for window in windows.values where !window.closed {
             let after=window.requests.first?.afterSequence ?? 0
             guard frame.sequence>after,frame.milliseconds<=(window.requests.last?.milliseconds ?? 0)+3000 else{continue}
             if let previous=window.post.last,previous.sequence==frame.sequence {
-                if previous.data != packet.data {
-                    if sharedStore==nil || window.postLease?.grow(max(0,packet.accountedBytes-previous.accountedBytes))==true{window.post[window.post.count-1]=packet}
+                if !previous.matches(packet) {
+                    if sharedStore==nil || window.postLease?.preserve(packet, replacing: previous, shared: &sharedPayload)==true{window.post[window.post.count-1]=packet}
                     else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
                 }
                 continue
             }
-            if window.post.count<capacity,(sharedStore==nil || window.postLease?.grow(packet.accountedBytes)==true){window.post.append(packet)}else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
+            if window.post.count<capacity,(sharedStore==nil || window.postLease?.preserve(packet, replacing: nil, shared: &sharedPayload)==true){window.post.append(packet)}else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
         }
     }
     private func updatePreservedLastFrame(){preservePreviousFrame()}
@@ -1977,9 +1979,18 @@ final class InputIncidentTrace {
                     captureDeferred[reason.rawValue,default:0]+=1
                     observationOmitted[observationCode(.capture,.main,reason.rawValue%8+8),default:0]+=1
                 }else if reason != .manual{lastTrigger=clock()}
-                let before=snapshot(reason,timing:timing,incident:captures,applications:request.journalApplications)
+                var before=snapshot(reason,timing:timing,incident:captures,applications:request.journalApplications)
                 let metadata = sharedStore == nil ? 0 : before.metadataMemoryCharge
-                let preLease=sharedStore==nil ? nil:captureMemory.lease(before.frames.packets.reduce(metadata){$0+$1.accountedBytes},manual:reason == .manual)
+                var preLease: DiagnosticCaptureLease?
+                if sharedStore != nil {
+                    if reason == .manual {
+                        preLease = captureMemory.lease(before.frames.packets.reduce(metadata) { $0 + $1.accountedBytes }, manual: true)
+                    } else if let lease = captureMemory.lease(metadata, manual: false),
+                              let frozen = lease.preservePre(&before.frames, reusing: latestAutomaticPre) {
+                        latestAutomaticPre = frozen
+                        preLease = lease
+                    }
+                }
                 let postLease=sharedStore==nil ? nil:captureMemory.lease(metadata,manual:reason == .manual)
                 guard sharedStore==nil || (preLease != nil && postLease != nil) else {
                     captureWindowOverflow[reason.rawValue,default:0]+=1
@@ -1991,7 +2002,7 @@ final class InputIncidentTrace {
                 windows[captures]=window
                 if !deferred {
                     var value=before;value.capturePreservation=preservation(window);value.captureBacklog=backlogSnapshot()
-                    queue.async{[self] in if gate.generation==generation || finishingGeneration==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
+                    queue.async{[self, preLease] in if gate.generation==generation || finishingGeneration==generation{write(value,lease:preLease,manual:manual)}else{manual?.finish(.incomplete)}}
                 }
                 scheduleClose(window)
             }
