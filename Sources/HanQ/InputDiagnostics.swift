@@ -1792,35 +1792,50 @@ final class InputIncidentTrace {
         }}
     }
     private func append(_ lane:Lane,_ kind:Kind,observedAt:Double?=nil,decisionTiming:DecisionTiming?=nil,observationTiming:DecisionTiming?=nil,event:Int=0,edge:Int=0,category:Int=0,inputOrigin:Int=0,consumed:Bool=false,duration:Double=0,count:Int=0,selected:Bool=false,field:Int=0){
-        preservePreviousFrame()
+        preservePreviousFrame(.advance)
         ring.trim(now:Int(max(0,(clock()-origin)*1000)))
         sequence+=1
         ring[position]=Frame(sequence:sequence,milliseconds:Int(max(0,(observedAt ?? clock())-origin)*1000),lane:lane,kind:kind,event:event,edge:edge,category:category,inputOrigin:inputOrigin,consumed:consumed,durationMicros:Int(max(0,min(duration,60))*1_000_000),count:count,selected:selected,field:field,decisionTiming:decisionTiming,observationTiming:observationTiming)
         position=(position+1)%capacity
         if stored<capacity{stored+=1}else{overwritten+=1}
     }
-    private func preservePreviousFrame(){
-        guard let frame=ring[(position-1+capacity)%capacity],let packet=ring.packet(at:(position-1+capacity)%capacity) else{return}
+    // Closing one window also tries to save the latest frame for its peers.
+    // Only the last attempt for a window and sequence can establish a loss.
+    private enum PostFramePass {
+        case update, advance, closing(CaptureWindow)
+
+        func isFinal(for window: CaptureWindow) -> Bool {
+            switch self {
+            case .update: return false
+            case .advance: return true
+            case .closing(let target): return window === target
+            }
+        }
+    }
+
+    private func preservePreviousFrame(_ pass: PostFramePass) {
+        let index = (position - 1 + capacity) % capacity
+        guard let packet = ring.packet(at: index) else { return }
         var sharedPayload: DiagnosticPostPayload?
         for window in windows.values where !window.closed {
-            let after=window.requests.first?.afterSequence ?? 0
-            guard frame.sequence>after,frame.milliseconds<=(window.requests.last?.milliseconds ?? 0)+3000 else{continue}
-            if let previous=window.post.last,previous.sequence==frame.sequence {
-                if !previous.matches(packet) {
-                    if !window.preserve(packet, replacing: previous, shared: &sharedPayload) {
-                        window.postOmitted += 1
-                        capturePostOverflow[window.trigger.rawValue, default: 0] += 1
-                    }
+            let after = window.requests.first?.afterSequence ?? 0
+            guard packet.sequence > after,
+                  packet.milliseconds <= (window.requests.last?.milliseconds ?? 0) + 3000 else { continue }
+
+            if let previous = window.post.last, previous.sequence == packet.sequence {
+                guard !previous.matches(packet) else { continue }
+                if !window.preserve(packet, replacing: previous, shared: &sharedPayload), pass.isFinal(for: window) {
+                    // The packet survived. Only the subsequent detail was unavailable.
+                    window.postMetadataLimited = true
                 }
-                continue
-            }
-            if window.post.count >= capacity || !window.preserve(packet, replacing: nil, shared: &sharedPayload) {
+            } else if window.post.count >= capacity || !window.preserve(packet, replacing: nil, shared: &sharedPayload) {
+                guard pass.isFinal(for: window) else { continue }
                 window.postOmitted += 1
                 capturePostOverflow[window.trigger.rawValue, default: 0] += 1
             }
         }
     }
-    private func updatePreservedLastFrame(){preservePreviousFrame()}
+    private func updatePreservedLastFrame() { preservePreviousFrame(.update) }
     private func snapshot(_ reason:Trigger,timing:DecisionTiming,incident:Int,phase:Int=0,frames:DiagnosticPackets?=nil,requestedFrom:Int?=nil,requestedThrough:Int?=nil,applications:DiagnosticApplicationReferences?=nil)->Capture {
         let now=Int(max(0,(clock()-origin)*1000))
         ring.trim(now:now)
@@ -2033,7 +2048,7 @@ final class InputIncidentTrace {
         }
     }
     private func preservation(_ window:CaptureWindow)->CapturePreservation {
-        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown,endedForLowSpace:window.endedForLowSpace,endedForStorageAccess:window.endedForStorageAccess)
+        CapturePreservation(deferred:window.deferred,requests:window.requests,postCapacity:capacity,postOmittedFrames:window.postOmitted,closed:window.closed,closedMilliseconds:window.closedMilliseconds,endedOnShutdown:window.endedOnShutdown,endedForLowSpace:window.endedForLowSpace,endedForStorageAccess:window.endedForStorageAccess,postMetadataLimited:window.postMetadataLimited ? true : nil)
     }
     private func scheduleClose(_ window:CaptureWindow){
         window.revision+=1
@@ -2048,7 +2063,7 @@ final class InputIncidentTrace {
         let time=clock(),enqueued=observationClock()
         withObservation(.capture,.main,window.trigger.rawValue+24,observedAt:time,enqueuedAt:enqueued){timing in
             guard gate.generation==window.generation,windows[window.incident] === window else{return}
-            mergeObservationCounters(counters);preservePreviousFrame();window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000)
+            mergeObservationCounters(counters);preservePreviousFrame(.closing(window));window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000)
             window.after=snapshot(window.trigger,timing:timing,incident:window.incident,phase:1,frames:window.post,requestedFrom:window.requests.first?.milliseconds,requestedThrough:window.requests.last.map{$0.milliseconds+3000},applications:window.requests.first?.journalApplications)
             if window.deferred{drainDeferred()}else{submitWindow(window)}
         }
@@ -2541,7 +2556,7 @@ final class InputIncidentTrace {
     }
     #if HANQ_DIAGNOSTIC_TESTING
     func replayFrameForTest(_ frame:Frame){decisionQueue.sync{
-        preservePreviousFrame();ring.trim(now:frame.milliseconds);ring[position]=frame
+        preservePreviousFrame(.advance);ring.trim(now:frame.milliseconds);ring[position]=frame
         position=(position+1)%capacity;sequence=frame.sequence;stored=min(capacity,stored+1)
     }}
     func sharedStatsForTest()->DiagnosticSharedStore.Stats?{queue.sync{sharedStore?.stats}}
@@ -2586,7 +2601,7 @@ final class InputIncidentTrace {
     }
     private func finishCaptureWindowsForQuit(lowSpace:Bool=false, storageAccess:Bool=false){
         lock.lock();defer{lock.unlock()}
-        preservePreviousFrame()
+        preservePreviousFrame(.advance)
         for window in windows.values.sorted(by:{$0.incident<$1.incident}) where !window.submitted {
             if !window.closed {
                 window.closed=true;window.closedMilliseconds=Int(max(0,clock()-origin)*1000);window.endedOnShutdown = !lowSpace && !storageAccess

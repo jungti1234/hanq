@@ -80,7 +80,7 @@ func originals(_ files: [DiagnosticReviewFile]) -> [DiagnosticReviewFile] {
 let rawFiles = originals(files)
 check(rawFiles.count == 2, "whole original pre and post pair included")
 let text = projection.readableText + files.map(\.readableText).joined()
-check(text.contains("부가 정보 제한") && text.contains("일부 상태 기준값, 앱 정보 또는 누적 통계"), "post metadata warning survives review")
+check(text.contains("부가 정보 제한") && text.contains("일부 관측 세부 정보, 상태 기준값, 앱 정보 또는 누적 통계"), "post metadata warning survives review")
 for secret in ["SECRET_INPUT", "SECRET_CLIPBOARD", "SECRET_PASSWORD", "SECRET_UNKNOWN", "SECRET/PATH", "keyClass", "timestampMicros", "incomingFlags", "998877", "123456789"] {
     check(!text.contains(secret), "preview does not display arbitrary strings or raw event metadata: \(secret)")
 }

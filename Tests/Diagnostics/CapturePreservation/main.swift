@@ -70,6 +70,20 @@ check(smallCaptures.last?.frames.count==8,"post has independent fixed capacity")
 check(smallCaptures.last?.capturePreservation?.postOmittedFrames==12,"post tail overflow is explicit")
 check(smallCaptures.last?.captureBacklog?.postOverflow[3]==12,"post overflow is counted by window trigger")
 
+// Closing one window may revisit the same last frame for all open windows.
+// Every post is short by one frame, regardless of close order.
+var overlaps:[InputIncidentTrace.Capture]=[]
+let concurrentTrace = InputIncidentTrace(destination:nil,capacity:8,clock:{100},writer:{overlaps.append($0)})
+for _ in 0..<3 { concurrentTrace.captureForTest(.manual); concurrentTrace.flush() }
+for _ in 0..<9 { concurrentTrace.context(); concurrentTrace.flush() }
+concurrentTrace.finishCaptureWindowsForTest()
+concurrentTrace.flush()
+let closedPosts = overlaps.filter { $0.phase == 1 }
+check(closedPosts.count == 3 && closedPosts.allSatisfy { $0.frames.count == 8 }, "all overlapping posts retain their first eight frames")
+check(closedPosts.allSatisfy { $0.frames.map(\.sequence) == Array(1...8) }, "preserve the same sequences for each open post")
+check(closedPosts.allSatisfy { $0.capturePreservation?.postOmittedFrames == 1 }, "count a missed sequence once per window")
+check(closedPosts.last?.captureBacklog?.postOverflow[InputIncidentTrace.Trigger.manual.rawValue] == 3, "count only finalized omissions in trigger totals")
+
 // A request list is bounded independently of frame and window capacity.
 var listTime=300.0,listCaptures:[InputIncidentTrace.Capture]=[]
 let list=InputIncidentTrace(destination:nil,clock:{listTime},writer:{listCaptures.append($0)})
