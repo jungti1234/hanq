@@ -1651,7 +1651,7 @@ final class InputIncidentTrace {
         self.preservesDiagnostics=preserve
         self.sharedStore=writer==nil ? destination.map {
             DiagnosticSharedStore(directory:$0,preserve:preserve,
-                                  space:diskSpace,writer:sharedWriter ?? {Darwin.write($0,$1,$2)})
+                                  space:diskSpace,writer:sharedWriter)
         } : nil
         self.storage=destination.map{DiagnosticLogStore(directory:$0,persistentOwnership:persistentOwnership)}
         self.configured=destination != nil || writer != nil;self.gate=DiagnosticCollectionGate(self.configured && initiallyEnabled)

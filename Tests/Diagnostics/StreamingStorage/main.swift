@@ -62,6 +62,74 @@ try! DiagnosticCriticalJournal.forEachFile(liveFD){name,data in
     try fm.setAttributes([.posixPermissions:0o600],ofItemAtPath:file.path)
 }
 close(liveFD)
+// Interrupt each segment of a real metadata or frame file. Check the published
+// bytes against the original vectors, including the suffix after a short write.
+func checkVectorRetry(fileIndex: Int, cut: Int) {
+    var now = 10.0, stalled = false, attempt = 0, written = 0, completeFiles = 0
+    var target = Data()
+    let candidate = DiagnosticSharedStore(directory: directory("batch-\(fileIndex)-\(cut)"),
+        preserve: true, retryClock: { now }, vectorWriter: { fd, vec, count in
+            if stalled { errno = ENOSPC; return -1 }
+            if completeFiles != fileIndex || attempt >= 2 {
+                completeFiles += 1
+                return Darwin.writev(fd, vec, count)
+            }
+            attempt += 1
+            if attempt == 1 { errno = EINTR; return -1 }
+            check(count == 3, "prefix, header and body share one batch")
+            var parts = Array(UnsafeBufferPointer(start: vec, count: Int(count)))
+            for part in parts { target.append(Data(bytes: part.iov_base!, count: part.iov_len)) }
+            let first = parts[0].iov_len, headerEnd = first + parts[1].iov_len
+            written = [1, first, first + 1, headerEnd, headerEnd + 1, target.count - 1][cut]
+            var left = written
+            for i in parts.indices {
+                parts[i].iov_len = min(parts[i].iov_len, left)
+                left -= parts[i].iov_len
+            }
+            stalled = true
+            return parts.withUnsafeBufferPointer { Darwin.writev(fd, $0.baseAddress!, count) }
+        }, writer: { fd, bytes, size in
+            if stalled { errno = ENOSPC; return -1 }
+            return Darwin.write(fd, bytes, size)
+        })
+    check(candidate.prepare(), "prepare vector retry")
+    check(!candidate.submit(input(small, 0)) && attempt == 2, "EINTR retries then short write stalls")
+    let stats = candidate.stats
+    check(stats.lastFailure?.underlyingPOSIX == Int(ENOSPC) && stats.pendingBytes > 0, "retryable vector failure")
+    let files = try! fm.contentsOfDirectory(atPath: candidate.directory.path)
+    let temporary = files.filter { $0.hasPrefix(".shared-partial-") }
+    check(temporary.count == 1 && files.filter(DiagnosticSharedStore.validName).count == fileIndex, "partial stays private")
+    check(try Data(contentsOf: candidate.directory.appendingPathComponent(temporary[0])) == target.prefix(written), "short prefix")
+    check(!candidate.drain() && candidate.stats.writeCalls == stats.writeCalls, "backoff after short vector write")
+    stalled = false
+    now += 61
+    check(candidate.drain() && candidate.stats.saved == 1 && candidate.stats.pendingBytes == 0, "complete after storage recovers")
+    let saved = try! fm.contentsOfDirectory(atPath: candidate.directory.path).filter(DiagnosticSharedStore.validName)
+    let urls = saved.map { candidate.directory.appendingPathComponent($0) }
+    check(urls.count == 2 && urls.contains { (try? Data(contentsOf: $0)) == target }, "exact resumed bytes")
+    let actual = urls.reduce(0) { $0 + (try! Data(contentsOf: $1)).count }
+    check(candidate.stats.writtenBytes - stats.writtenBytes == (fileIndex == 0 ? actual : target.count) - written, "only the remaining bytes written")
+}
+for fileIndex in 0...1 {
+    for cut in 0..<6 { checkVectorRetry(fileIndex: fileIndex, cut: cut) }
+}
+for excessive in [false, true] {
+    let broken = DiagnosticSharedStore(directory: directory("bad-vector-\(excessive)"), vectorWriter: { _, vec, count in
+        excessive ? UnsafeBufferPointer(start: vec, count: Int(count)).reduce(1) { $0 + $1.iov_len } : 0
+    })
+    check(broken.prepare(), "prepare invalid vector result")
+    let before = broken.stats
+    check(!broken.submit(input(small, 0)), "invalid batch length fails")
+    check(broken.stats.writtenBytes == before.writtenBytes && broken.stats.writeCalls == before.writeCalls + 1 &&
+          broken.stats.saved == 0 && broken.stats.pendingBytes > 0, "no false progress or publication")
+}
+let compact = DiagnosticSharedStore(directory: directory("compact"))
+check(compact.prepare(), "prepare default vector writer")
+let initialStats = compact.stats
+check(compact.submit(input(small, 0)), "compact store")
+check(compact.stats.writeCalls - initialStats.writeCalls == 2 && compact.stats.fsyncCalls - initialStats.fsyncCalls == 4,
+      "two files use two writes and keep both file and directory syncs")
+
 var blocked=true,total=0,retry=100.0
 let partial=DiagnosticSharedStore(directory:directory("partial"),preserve:true,retryClock:{retry},writer:{fd,p,n in
     if blocked,total>=100000{errno=ENOSPC;return -1}

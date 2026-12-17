@@ -445,6 +445,8 @@ final class DiagnosticSharedStore {
     let directory:URL
     private let space:DiagnosticSpaceGuard?
     private let preserve:Bool,clock:()->Double,retryClock:()->Double,writer:OperationalIO.Write
+    typealias VectorWrite = (Int32, UnsafePointer<iovec>, Int32) -> Int
+    private let vectorWriter: VectorWrite?
     private let lock=NSRecursiveLock()
     private var directoryIdentity:stat?,owner:String?,ownerIdentity:stat?,lockFD:Int32 = -1,lockIdentity:stat?
     private var records:[String:Record]=[:],cache:[Int:Cached]=[:],cacheRun=""
@@ -476,10 +478,16 @@ final class DiagnosticSharedStore {
         return manual.count+awaitingPosts+2<=Self.manualWaitingLimit && bytes+awaitingPostBytes+frameBytes+2*32768<=DiagnosticCaptureMemory.manualBudget
     }
     init(directory:URL,preserve:Bool=false,clock:@escaping ()->Double={Date().timeIntervalSince1970},
-         retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}){
+         retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},space:DiagnosticSpaceGuard?=nil,
+         vectorWriter: VectorWrite? = nil, writer: OperationalIO.Write? = nil) {
         self.space=space
         self.directory=directory.appendingPathComponent(Self.directoryName,isDirectory:true);self.preserve=preserve
-        self.clock=clock;self.retryClock=retryClock;self.writer=writer
+        self.clock=clock;self.retryClock=retryClock
+        self.writer = writer ?? { Darwin.write($0, $1, $2) }
+        // An injected scalar writer controls every write unless its caller supplies both.
+        if let vectorWriter { self.vectorWriter = vectorWriter }
+        else if writer == nil { self.vectorWriter = { Darwin.writev($0, $1, $2) } }
+        else { self.vectorWriter = nil }
     }
     deinit{if lockFD>=0{close(lockFD)}}
     var stats:Stats {lock.lock();defer{lock.unlock()};var s=counters;s.pendingBytes=(pending?.bytes ?? 0)+(pending?.metadataPending?.bytes ?? 0)+waitingBytes;s.cachedFrameBytes=cache.values.reduce(0){$0+$1.packet.accountedBytes+128};return s}
@@ -773,6 +781,41 @@ final class DiagnosticSharedStore {
         metadata=p.input.metadata;metadataFile=p.metadataName;metadataDepth=p.metadataCheckpoint ? 1:metadataDepth+1;lastSavedAt=clock()
         counters.suppliedFrames+=p.input.frames.count;counters.storedFrames+=p.newFrames.count;counters.reusedFrames+=p.input.frames.count-p.newFrames.count
     }
+    // Pin at most three buffers for one syscall. The prefix, header and first
+    // body chunk normally fit in one batch. Never concatenate the payload.
+    private func writeBatch(_ p: Pending) throws -> Int {
+        let i = p.chunkIndex
+        func checked(_ result: Int, requested: Int) throws -> Int {
+            let code = errno
+            counters.writeCalls += 1
+            if result < 0 {
+                if code == EINTR { return 0 }
+                throw OperationalFailure.posix(.storageWrite, code)
+            }
+            guard result > 0, result <= requested else { throw OperationalFailure.policy(.storageWrite, 1) }
+            return result
+        }
+        return try p.chunks[i].withUnsafeBytes { first in
+            let start = first.baseAddress!.advanced(by: p.chunkOffset)
+            let remaining = first.count - p.chunkOffset
+            guard let vectorWriter, i + 1 < p.chunks.count else {
+                return try checked(writer(p.fd, start, remaining), requested: remaining)
+            }
+            let third = i + 2 < p.chunks.count ? p.chunks[i + 2] : Data()
+            return try p.chunks[i + 1].withUnsafeBytes { second in
+                try third.withUnsafeBytes { last in
+                    try withUnsafeTemporaryAllocation(of: iovec.self, capacity: 3) { v in
+                        v[0] = iovec(iov_base: UnsafeMutableRawPointer(mutating: start), iov_len: remaining)
+                        v[1] = iovec(iov_base: UnsafeMutableRawPointer(mutating: second.baseAddress), iov_len: second.count)
+                        v[2] = iovec(iov_base: UnsafeMutableRawPointer(mutating: last.baseAddress), iov_len: last.count)
+                        let size = remaining + second.count + last.count
+                        return try checked(vectorWriter(p.fd, v.baseAddress!, last.isEmpty ? 2 : 3), requested: size)
+                    }
+                }
+            }
+        }
+    }
+
     private func publishBytes(_ p:Pending,dir:Int32)throws {
         if p.fd<0 {
             p.fd=openat(dir,p.temporary,O_WRONLY|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0o600)
@@ -786,14 +829,22 @@ final class DiagnosticSharedStore {
         guard fstatat(dir,p.temporaryRemoved ? p.name:p.temporary,&named,AT_SYMLINK_NOFOLLOW)==0,DiagnosticOwnedIO.same(actual,named) else{throw OperationalFailure.policy(.storageOwnership,10)}
         if p.linked{guard fstatat(dir,p.name,&named,AT_SYMLINK_NOFOLLOW)==0,DiagnosticOwnedIO.same(actual,named) else{throw OperationalFailure.policy(.storageOwnership,10)}}
         defer{var state=stat();if fstat(p.fd,&state)==0{p.identity=state}}
-        while p.chunkIndex<p.chunks.count {
-            let chunk=p.chunks[p.chunkIndex]
-            let result=chunk.withUnsafeBytes{b in writer(p.fd,b.baseAddress!.advanced(by:p.chunkOffset),b.count-p.chunkOffset)}
-            counters.writeCalls+=1
-            if result<0{if errno==EINTR{continue};throw OperationalFailure.posix(.storageWrite,errno)}
-            guard result>0,result<=chunk.count-p.chunkOffset else{throw OperationalFailure.policy(.storageWrite,1)}
-            p.offset+=result;p.chunkOffset+=result;counters.writtenBytes+=result
-            if p.chunkOffset==chunk.count{p.chunkIndex+=1;p.chunkOffset=0}
+        while p.chunkIndex < p.chunks.count {
+            // A short write can stop inside any vector, including the header.
+            // Persist exactly the completed prefix across backoff and recovery.
+            var written = try writeBatch(p)
+            p.offset += written
+            counters.writtenBytes += written
+            while written > 0 {
+                let remaining = p.chunks[p.chunkIndex].count - p.chunkOffset
+                if written < remaining {
+                    p.chunkOffset += written
+                    break
+                }
+                written -= remaining
+                p.chunkIndex += 1
+                p.chunkOffset = 0
+            }
         }
         counters.fsyncCalls+=1;guard fsync(p.fd)==0 else{throw OperationalFailure.posix(.storageWrite,errno)}
         if !p.linked {guard linkat(dir,p.temporary,dir,p.name,0)==0 else{throw OperationalFailure.posix(.storagePublish,errno)};p.linked=true}
