@@ -1524,7 +1524,21 @@ final class InputIncidentTrace {
         let postMetadataReservation: Int
         var after: Capture?
         var requests:[CaptureRequest];let deferred:Bool;let generation:Int32
-        var post:[DiagnosticPackedFrame]=[];var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
+        private var localPost: [DiagnosticPackedFrame] = []
+        var post: DiagnosticPackets { postLease?.automaticFrames ?? .packed(localPost) }
+
+        func preserve(_ packet: DiagnosticPackedFrame, replacing old: DiagnosticPackedFrame?,
+                      shared: inout DiagnosticPostPayload?) -> Bool {
+            if let lease = postLease {
+                guard lease.preserve(packet, replacing: old, shared: &shared) else { return false }
+                if lease.automaticFrames != nil { return true }
+            }
+            if old == nil { localPost.append(packet) }
+            else { localPost[localPost.count - 1] = packet }
+            return true
+        }
+
+        var postLease:DiagnosticCaptureLease?;var postOmitted=0;var revision=0;var closed=false;var submitted=false
         var closedMilliseconds:Int?;var endedOnShutdown=false
         var endedForLowSpace: Bool?
         var endedForStorageAccess: Bool?
@@ -1793,19 +1807,24 @@ final class InputIncidentTrace {
             guard frame.sequence>after,frame.milliseconds<=(window.requests.last?.milliseconds ?? 0)+3000 else{continue}
             if let previous=window.post.last,previous.sequence==frame.sequence {
                 if !previous.matches(packet) {
-                    if sharedStore==nil || window.postLease?.preserve(packet, replacing: previous, shared: &sharedPayload)==true{window.post[window.post.count-1]=packet}
-                    else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
+                    if !window.preserve(packet, replacing: previous, shared: &sharedPayload) {
+                        window.postOmitted += 1
+                        capturePostOverflow[window.trigger.rawValue, default: 0] += 1
+                    }
                 }
                 continue
             }
-            if window.post.count<capacity,(sharedStore==nil || window.postLease?.preserve(packet, replacing: nil, shared: &sharedPayload)==true){window.post.append(packet)}else{window.postOmitted+=1;capturePostOverflow[window.trigger.rawValue,default:0]+=1}
+            if window.post.count >= capacity || !window.preserve(packet, replacing: nil, shared: &sharedPayload) {
+                window.postOmitted += 1
+                capturePostOverflow[window.trigger.rawValue, default: 0] += 1
+            }
         }
     }
     private func updatePreservedLastFrame(){preservePreviousFrame()}
-    private func snapshot(_ reason:Trigger,timing:DecisionTiming,incident:Int,phase:Int=0,frames:[DiagnosticPackedFrame]?=nil,requestedFrom:Int?=nil,requestedThrough:Int?=nil,applications:DiagnosticApplicationReferences?=nil)->Capture {
+    private func snapshot(_ reason:Trigger,timing:DecisionTiming,incident:Int,phase:Int=0,frames:DiagnosticPackets?=nil,requestedFrom:Int?=nil,requestedThrough:Int?=nil,applications:DiagnosticApplicationReferences?=nil)->Capture {
         let now=Int(max(0,(clock()-origin)*1000))
         ring.trim(now:now)
-        let selected=frames.map(DiagnosticFrameSelection.init) ?? ring.selection(from:max(0,now-(reason == .manual ? 60000:10000)),through:now)
+        let selected=frames.map(DiagnosticFrameSelection.init(stored:)) ?? ring.selection(from:max(0,now-(reason == .manual ? 60000:10000)),through:now)
         var value=Capture(runID:runID,skippedEvents:skippedEvents,skippedAuxiliary:skippedAuxiliary,decisionDelivery:DecisionDelivery(capacity:decisionCapacity,overflow:decisionOverflow,waits:decisionWaits,coalesced:decisionCoalesced),observationDelivery:observationSnapshot(),captureTiming:timing,trigger:reason,incident:incident,phase:phase,discardedOldFrames:ring.dropped,frames:selected,shapeBaselines:shapeSnapshot(),captureBacklog:backlogSnapshot())
         var applicationIDs=DiagnosticApplicationReferences.ids(applications?.packed ?? 0)
         for packet in selected.packets{applicationIDs.formUnion(DiagnosticApplicationReferences.ids(packet.applicationReferences))}
@@ -1982,20 +2001,25 @@ final class InputIncidentTrace {
                 var before=snapshot(reason,timing:timing,incident:captures,applications:request.journalApplications)
                 let metadata = sharedStore == nil ? 0 : before.metadataMemoryCharge
                 var preLease: DiagnosticCaptureLease?
+                var acceptedPre: DiagnosticPrePayload?
                 if sharedStore != nil {
                     if reason == .manual {
                         preLease = captureMemory.lease(before.frames.packets.reduce(metadata) { $0 + $1.accountedBytes }, manual: true)
                     } else if let lease = captureMemory.lease(metadata, manual: false),
                               let frozen = lease.preservePre(&before.frames, reusing: latestAutomaticPre) {
-                        latestAutomaticPre = frozen
+                        acceptedPre = frozen
                         preLease = lease
                     }
                 }
-                let postLease=sharedStore==nil ? nil:captureMemory.lease(metadata,manual:reason == .manual)
+                let postLease: DiagnosticCaptureLease?
+                if preLease == nil { postLease = nil }
+                else if reason == .manual { postLease = captureMemory.lease(metadata, manual: true) }
+                else { postLease = captureMemory.automaticPost(metadata: metadata, historyCount: before.frames.count) }
                 guard sharedStore==nil || (preLease != nil && postLease != nil) else {
                     captureWindowOverflow[reason.rawValue,default:0]+=1
                     OperationalDiagnostics.shared.record(.policy(.captureDisposition,6),context:coreContext,observation:true);manual?.finish(.incomplete);return
                 }
+                if let acceptedPre { latestAutomaticPre = acceptedPre }
                 let window=CaptureWindow(before,request,deferred:deferred,generation:generation,postMetadataReservation:metadata)
                 window.manualResult=manual
                 window.postLease=postLease
@@ -2058,6 +2082,7 @@ final class InputIncidentTrace {
         window.after = nil
         let generation=window.generation,incident=window.incident,postLease=window.postLease
         if let postLease {
+            postLease.finishPost()
             after = after.fittingPostMetadata(reserved: window.postMetadataReservation, lease: postLease)
             if after.capturePreservation?.postMetadataLimited == true {
                 window.postMetadataLimited = true
@@ -2401,7 +2426,7 @@ final class InputIncidentTrace {
             let manualWindows=windows.values.filter{$0.trigger == .manual}
             let posts=manualWindows.filter{!$0.submitted}
             let now=Int(max(0,(clock()-origin)*1000))
-            let metadata=snapshot(.manual,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:0,frames:[]).metadataMemoryCharge
+            let metadata=snapshot(.manual,timing:DecisionTiming(queueMicros:0,lockWaitMicros:0,contended:false,clipped:false),incident:0,frames:.packed([])).metadataMemoryCharge
             let frameBytes=ring.selectionMemoryCharge(from:max(0,now-60000),through:now)
             let windowSpace=manualWindows.count<4
             let postCount=posts.count,postBytes=posts.reduce(0){$0+$1.post.reduce(0){$0+$1.accountedBytes}+32768}

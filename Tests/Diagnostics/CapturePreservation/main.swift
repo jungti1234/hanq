@@ -214,8 +214,8 @@ do {
     check(cached != nil && second!.preservePre(&original, reusing: cached) === cached, "identical automatic pre selections share one reservation")
     check(budget.status.automatic == header * 3 + packet.accountedBytes, "each pre phase has a separate header")
     check(third!.preservePre(&different, reusing: cached) !== cached && budget.status.automatic == header * 3 + 2 * packet.accountedBytes, "metadata changes cannot alias a cached frame")
-    check(first!.coversAutomaticPhase([packet], phase: 0) && !first!.coversAutomaticPhase([packet], phase: 1)
-          && !first!.coversAutomaticPhase([changed], phase: 0), "phase and full packet identity matter")
+    check(first!.coversAutomaticPhase(.packed([packet]), phase: 0) && !first!.coversAutomaticPhase(.packed([packet]), phase: 1)
+          && !first!.coversAutomaticPhase(.packed([changed]), phase: 0), "phase and full packet identity matter")
     let outside = other.lease(header, manual: false)!
     check(outside.preservePre(&original, reusing: cached) !== cached, "other traces reserve independently")
     first = nil
@@ -237,11 +237,13 @@ do {
     check(!foreign.preserve(packet, replacing: nil, shared: &shared), "foreign reservation rejected")
     let manual = budget.lease(header, manual: true)!
     check(manual.preserve(packet, replacing: nil, shared: &shared) && budget.status.manual == header + packet.accountedBytes
-          && !manual.coversAutomaticPhase([packet], phase: 1), "manual bytes never depend on the automatic pool")
+          && !manual.coversAutomaticPhase(.packed([packet]), phase: 1), "manual bytes never depend on the automatic pool")
     shared = nil
     check(first!.preserve(changed, replacing: packet, shared: &shared)
-          && first!.coversAutomaticPhase([changed], phase: 1) && second!.coversAutomaticPhase([packet], phase: 1), "metadata update leaves previous immutable payload intact")
-    check(!first!.coversAutomaticPhase([packet], phase: 1) && !second!.coversAutomaticPhase([], phase: 1), "same-size replacement or truncation cannot reuse an allowance")
+          && first!.coversAutomaticPhase(first!.automaticFrames!, phase: 1)
+          && second!.coversAutomaticPhase(second!.automaticFrames!, phase: 1)
+          && first!.automaticFrames![0].matches(changed) && second!.automaticFrames![0].matches(packet), "metadata update leaves previous immutable payload intact")
+    check(!first!.coversAutomaticPhase(second!.automaticFrames!, phase: 1) && !second!.coversAutomaticPhase(.shared([]), phase: 1), "same-size replacement or truncation cannot reuse an allowance")
     shared = nil
     first = nil
     check(budget.status.automatic == afterFirst - header, "last post consumer pays for the retained bytes")
@@ -249,6 +251,78 @@ do {
     check(budget.status.automatic == 0, "all automatic charges released")
     let full = budget.lease(DiagnosticCaptureMemory.automaticBudget, manual: false)!
     check(!full.preserve(packet, replacing: nil, shared: &shared) && shared == nil, "full pool never promises unfunded data")
+}
+
+// The last three seconds of a dense burst must survive the original
+// simultaneous admission load. Do not reduce the number of accepted requests.
+do {
+    let pool = DiagnosticCaptureMemory()
+    let metadata = DiagnosticCaptureMemory.minimumMetadata
+    func packet(_ i: Int) -> DiagnosticPackedFrame {
+        try! DiagnosticPackedFrame(.init(sequence:i, milliseconds:i * 6, lane:.main, kind:.context,
+            event:0, edge:0, category:0, inputOrigin:0, consumed:false, durationMicros:0, count:0,
+            selected:false, field:0, decisionTiming:nil, observationTiming:nil))
+    }
+    var prior = DiagnosticFrameSelection((1...1384).map(packet))
+    var front = [DiagnosticCaptureLease]()
+    var back = [DiagnosticCaptureLease]()
+    weak var sharedPre: DiagnosticPrePayload?
+    for _ in 0..<117 {
+        guard let pre = pool.lease(metadata, manual: false),
+              let frozen = pre.preservePre(&prior, reusing: sharedPre),
+              let tail = pool.automaticPost(metadata: metadata, historyCount: prior.count)
+        else { break }
+        sharedPre = frozen
+        front.append(pre)
+        back.append(tail)
+    }
+    check(back.count == 117, "all overlapping bursts admitted without a higher memory cap")
+    let admitted = pool.status.automatic
+    let suffix = (1385...1595).map(packet)
+    var omitted = 0
+    for item in suffix {
+        var shared: DiagnosticPostPayload?
+        for tail in back where !tail.preserve(item, replacing: nil, shared: &shared) { omitted += 1 }
+    }
+    let after = pool.status.automatic
+    check(omitted == 0 && after > admitted && after - admitted < metadata,
+          "post references prepaid, identical observations stored once")
+    for tail in back { tail.finishPost() }
+    let settled = pool.status.automatic
+    check(settled < after && pool.status.peakAutomatic <= 16 * 1024 * 1024, "return unused slots before saving")
+    check(back.allSatisfy { lease in
+        guard let view = lease.automaticFrames else { return false }
+        return lease.coversAutomaticPhase(view, phase: 1) &&
+            view.elementsEqual(suffix) { $0.matches($1) }
+    }, "117 complete, independently verifiable ordered tails")
+    check(!back[0].coversAutomaticPhase(.packed(suffix), phase: 1), "a second array is not funded by the compact reservation")
+    back[0].finishPost()
+    check(pool.status.automatic == settled, "finishing twice cannot refund the same slots")
+    front.removeAll()
+    back.removeAll()
+    check(pool.status.automatic == 0, "no residual reservation after last capture")
+    let pressure = pool.lease(DiagnosticCaptureMemory.automaticBudget - metadata * 2, manual: false)!
+    check(pool.automaticPost(metadata: metadata, historyCount: 1) == nil,
+          "a nonempty request cannot consume the final shared margin")
+    do {
+        let available = DiagnosticCaptureMemory.automaticBudget - pool.status.automatic
+        let empty = pool.automaticPost(metadata: metadata, historyCount: 0)!
+        check(pool.status.automatic == DiagnosticCaptureMemory.automaticBudget - available + metadata,
+              "an empty window needs only metadata before its first observation")
+        var first: DiagnosticPostPayload?
+        let observed = packet(1)
+        let cost = pool.status.automatic
+        check(empty.preserve(observed, replacing: nil, shared: &first) && pool.status.automatic > cost,
+              "the first observation after an empty history pays for its slot and payload")
+        empty.finishPost()
+        check(empty.coversAutomaticPhase(empty.automaticFrames!, phase: 1),
+              "an on-demand tail still covers all its observations")
+    }
+    check(pool.status.automatic == DiagnosticCaptureMemory.automaticBudget - metadata * 2,
+          "on-demand space returns to the same pool")
+    withExtendedLifetime(pressure) {
+        check(pool.lease(metadata, manual: true) != nil, "manual capture still admissible")
+    }
 }
 
 // No second reservation for an already funded post. A growing aggregate
