@@ -354,15 +354,23 @@ final class DiagnosticReviewSnapshot {
             return $0.id > $1.id
         }
         let pendingURL=directory.appendingPathComponent("pending-export.json")
-        let listedIncidents=incidents
         if FileManager.default.fileExists(atPath:pendingURL.path) {
             let pending=try JSONDecoder().decode(DiagnosticPendingExport.self,from:Self.read(pendingURL))
-            guard pending.schema==1,pending.captures.count<=128,
-                  Set(pending.captures.map(\.file)).count==pending.captures.count,
-                  pending.captures.allSatisfy({ capture in
-                      DiagnosticSharedStore.validName(capture.file) &&
-                      listedIncidents.contains{incident in incident.id==capture.run+":"+String(capture.incident) && incident.originals[capture.phase]?.filename==capture.file}
-                  }),pending.journalFiles.allSatisfy({DiagnosticCriticalJournal.exportedName($0.key) && $0.value>0}),
+            guard pending.schema == 1, pending.captures.count <= DiagnosticSharedStore.maximumPendingPhases,
+                  Set(pending.captures.map(\.file)).count == pending.captures.count else {
+                throw DiagnosticReviewError.invalidCapture
+            }
+            var manual = 0
+            for capture in pending.captures {
+                let id = capture.run + ":" + String(capture.incident)
+                guard DiagnosticSharedStore.validName(capture.file),
+                      let original = groups[id]?.3[capture.phase], original.filename == capture.file else {
+                    throw DiagnosticReviewError.invalidCapture
+                }
+                if original.trigger == 1 { manual += 1 }
+            }
+            guard DiagnosticSharedStore.validPendingCounts(manual: manual, automatic: pending.captures.count - manual),
+                  pending.journalFiles.allSatisfy({DiagnosticCriticalJournal.exportedName($0.key) && $0.value>0}),
                   pending.unavailableSources.allSatisfy({["shared","journal"].contains($0)}) else{throw DiagnosticReviewError.invalidCapture}
             pendingExport=pending
         }else{pendingExport=nil}

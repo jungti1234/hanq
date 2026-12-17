@@ -312,6 +312,19 @@ struct DiagnosticPendingExport:Codable {
 }
 
 final class DiagnosticSharedStore {
+    private static let manualWaitingLimit = 4
+    private static let unreservedWaitingLimit = 64
+    private static let reservedWaitingLimit = DiagnosticCaptureMemory.automaticBudget / DiagnosticCaptureMemory.minimumMetadata
+    private static let automaticWaitingLimit = max(unreservedWaitingLimit, reservedWaitingLimit)
+
+    // The phase being written has already left its queue. It can belong to
+    // either kind, but there is only one such phase across both queues.
+    static let maximumPendingPhases = manualWaitingLimit + automaticWaitingLimit + 1
+    static func validPendingCounts(manual: Int, automatic: Int) -> Bool {
+        manual <= manualWaitingLimit + 1 && automatic <= automaticWaitingLimit + 1
+            && manual + automatic <= maximumPendingPhases
+    }
+
     static let retentionSeconds:Double=72*60*60
     static let directoryName="Shared-v1"
     static let maximumFileBytes=16*1024*1024
@@ -375,7 +388,7 @@ final class DiagnosticSharedStore {
         if counters.lastFailure==nil,pending==nil,waiting.isEmpty{return true}
         let manual=waiting.filter{$0.trigger==1}
         let bytes=manual.reduce(0){$0+$1.frames.reduce(0){$0+$1.accountedBytes}+32768}
-        return manual.count+awaitingPosts+2<=4 && bytes+awaitingPostBytes+frameBytes+2*32768<=DiagnosticCaptureMemory.manualBudget
+        return manual.count+awaitingPosts+2<=Self.manualWaitingLimit && bytes+awaitingPostBytes+frameBytes+2*32768<=DiagnosticCaptureMemory.manualBudget
     }
     init(directory:URL,preserve:Bool=false,clock:@escaping ()->Double={Date().timeIntervalSince1970},
          retryClock:@escaping ()->Double={ProcessInfo.processInfo.systemUptime},space:DiagnosticSpaceGuard?=nil,writer:@escaping OperationalIO.Write={Darwin.write($0,$1,$2)}){
@@ -518,11 +531,11 @@ final class DiagnosticSharedStore {
         // Keep the independent manual and unreserved submission limits.
         let phaseLimit: Int
         if manual {
-            phaseLimit = 4
+            phaseLimit = Self.manualWaitingLimit
         } else if reserved {
-            phaseLimit = DiagnosticCaptureMemory.automaticBudget / DiagnosticCaptureMemory.minimumMetadata
+            phaseLimit = Self.reservedWaitingLimit
         } else {
-            phaseLimit = 64
+            phaseLimit = Self.unreservedWaitingLimit
         }
         // When all waiting automatic phases carry their own reservations in
         // the very same pool, their logical byte count can exceed the pool.

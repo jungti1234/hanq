@@ -302,4 +302,90 @@ do {
     check(try captureNames(pendingFiles) == [memoryPost] && !members.contains(diskPre),
           "pending ZIP contains only the unsaved post when its pre is already on disk")
 }
+// A stalled publish owns a phase outside the two waiting queues. Fill both
+// queues with real reservations so the manifest is produced by the writer.
+do {
+    var stalled = false
+    let store = DiagnosticSharedStore(directory: directory("maximum-pending"), preserve: true,
+        retryClock: { 0 }, writer: { fd, bytes, count in
+            if stalled { errno = EIO; return -1 }
+            return Darwin.write(fd, bytes, count)
+        })
+    check(store.prepare() && store.submit(input(1, 0)), "first manual pre is already on disk")
+    stalled = true
+    _ = store.submit(input(1, 1))
+    for n in 2...3 {
+        _ = store.submit(input(n, 0))
+        _ = store.submit(input(n, 1))
+    }
+    let pool = DiagnosticCaptureMemory()
+    let minimum = DiagnosticCaptureMemory.minimumMetadata
+    for n in 4...131 {
+        var empty = DiagnosticFrameSelection([])
+        let pre = pool.lease(minimum, manual: false)!
+        let post = pool.automaticPost(metadata: minimum, historyCount: 0)!
+        guard pre.preservePre(&empty, reusing: nil) != nil else { fatalError("reserve automatic pre") }
+        post.finishPost()
+        for phase in 0...1 {
+            let frames = phase == 0 ? empty.packets : post.automaticFrames!
+            let request = DiagnosticSharedStore.Input(metadata: .object(["schema": .integer(1)]), frames: frames,
+                run: run, incident: n, phase: phase, trigger: 2, milliseconds: 1000000, lease: phase == 0 ? pre : post)
+            _ = store.submit(request)
+        }
+    }
+    let initial = store.stats
+    check(initial.rejected == 0 && initial.saved == 1 && initial.pendingBytes > 0, "both waiting queues full")
+    let snapshot = try exported(store, "maximum-review")
+    let manifest = snapshot.pendingExport!
+    let pending = Set(manifest.captures.map(\.file))
+    let savedPre = snapshot.incidents.first { $0.number == 1 }!.originals[0]!.filename
+    check(pending.count == 261 && snapshot.pendingIncidentIDs.count == 131 && !pending.contains(savedPre),
+          "include all 256 automatic, four manual and one in-flight phases")
+    let complete = try snapshot.files(selected: snapshot.pendingIncidentIDs, environment: environment, allPending: true)
+    let zip = root.appendingPathComponent("maximum-pending.zip")
+    try DiagnosticReviewArchive(files: complete).save(to: zip)
+    let restored = root.appendingPathComponent("maximum-expanded")
+    let process = Process()
+    process.executableURL = URL(fileURLWithPath: "/usr/bin/ditto")
+    process.arguments = ["-x", "-k", zip.path, restored.path]
+    try process.run()
+    process.waitUntilExit()
+    let folder = restored.appendingPathComponent("HanQ-Diagnostics")
+    check(process.terminationStatus == 0 && Set(names(folder)) == pending, "restore every pending phase, exclude published pre")
+    check(try pending.allSatisfy { file in
+        try Data(contentsOf: folder.appendingPathComponent(file)) == Data(contentsOf: snapshot.directory.appendingPathComponent(file))
+    }, "all 261 phase files match the pending originals")
+    check(store.stats.pendingBytes == initial.pendingBytes && store.stats.saved == 1, "export leaves original queue intact")
+
+    func reject(_ message: String, _ modify: (inout DiagnosticPendingExport) -> Void) throws {
+        var invalid = manifest
+        modify(&invalid)
+        let file = snapshot.directory.appendingPathComponent("pending-export.json")
+        try JSONEncoder().encode(invalid).write(to: file, options: .atomic)
+        do {
+            _ = try DiagnosticReviewSnapshot(directory: snapshot.directory)
+            check(false, message)
+        } catch DiagnosticReviewError.invalidCapture { check(true, message) }
+    }
+    try reject("reject 262 otherwise matching phases") {
+        $0.captures.append(.init(file: savedPre, run: run, incident: 1, phase: 0))
+    }
+    try reject("reject six manual phases even below the combined cap") {
+        $0.captures.removeAll { $0.incident >= 4 }
+        $0.captures.append(.init(file: savedPre, run: run, incident: 1, phase: 0))
+    }
+    try reject("reject duplicate pending files") { $0.captures[1] = $0.captures[0] }
+    try reject("reject mismatched phase") {
+        let first = $0.captures[0]
+        $0.captures[0] = .init(file: first.file, run: first.run, incident: first.incident, phase: 1 - first.phase)
+    }
+    try reject("reject unknown pending schema") { $0.schema = 2 }
+    check(DiagnosticSharedStore.validPendingCounts(manual: 4, automatic: 257), "allow an in-flight automatic phase")
+    check(!DiagnosticSharedStore.validPendingCounts(manual: 5, automatic: 257), "do not count the in-flight slot twice")
+    check(!DiagnosticSharedStore.validPendingCounts(manual: 0, automatic: 258), "reject excessive automatic count")
+    stalled = false
+    check(store.retryForQuit() && store.stats.saved == 262 && store.stats.pendingBytes == 0,
+          "writer can still publish every pending phase after export")
+}
+
 print("Pending recovery checks: \(checks)")
