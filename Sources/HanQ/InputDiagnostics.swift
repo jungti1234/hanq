@@ -1536,11 +1536,21 @@ final class InputIncidentTrace {
         private var localPost: [DiagnosticPackedFrame] = []
         var post: DiagnosticPackets { postLease?.automaticFrames ?? .packed(localPost) }
 
+        // Inspect active tails without taking a snapshot of the block list.
+        var postCount: Int {
+            if let lease = postLease, lease.isAutomatic { return lease.postCount }
+            return localPost.count
+        }
+        var lastPost: DiagnosticPackedFrame? {
+            if let lease = postLease, lease.isAutomatic { return lease.lastPacket }
+            return localPost.last
+        }
+
         func preserve(_ packet: DiagnosticPackedFrame, replacing old: DiagnosticPackedFrame?,
                       shared: inout DiagnosticPostPayload?) -> Bool {
             if let lease = postLease {
                 guard lease.preserve(packet, replacing: old, shared: &shared) else { return false }
-                if lease.automaticFrames != nil { return true }
+                if lease.isAutomatic { return true }
             }
             if old == nil { localPost.append(packet) }
             else { localPost[localPost.count - 1] = packet }
@@ -1840,13 +1850,13 @@ final class InputIncidentTrace {
             guard packet.sequence > after,
                   packet.milliseconds <= (window.requests.last?.milliseconds ?? 0) + 3000 else { continue }
 
-            if let previous = window.post.last, previous.sequence == packet.sequence {
+            if let previous = window.lastPost, previous.sequence == packet.sequence {
                 guard !previous.matches(packet) else { continue }
                 if !window.preserve(packet, replacing: previous, shared: &sharedPayload), pass.isFinal(for: window) {
                     // The packet survived. Only the subsequent detail was unavailable.
                     window.postMetadataLimited = true
                 }
-            } else if window.post.count >= capacity || !window.preserve(packet, replacing: nil, shared: &sharedPayload) {
+            } else if window.postCount >= capacity || !window.preserve(packet, replacing: nil, shared: &sharedPayload) {
                 guard pass.isFinal(for: window) else { continue }
                 window.postOmitted += 1
                 capturePostOverflow[window.trigger.rawValue, default: 0] += 1

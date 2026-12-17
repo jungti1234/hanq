@@ -210,7 +210,7 @@ check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[3]==1,"queued orig
 check(cancelCaptures.last?.captureBacklog?.discardedOnDisable[5]==1,"deferred window cancellation counted independently")
 
 // Shared data must survive until every owner is done. Each window still
-// reserves its own metadata and its own slot for each post-trigger frame.
+// reserves its own metadata and pays for its unshared reference slots.
 do {
     let budget = DiagnosticCaptureMemory()
     let other = DiagnosticCaptureMemory()
@@ -257,7 +257,7 @@ do {
           && first!.coversAutomaticPhase(first!.automaticFrames!, phase: 1)
           && second!.coversAutomaticPhase(second!.automaticFrames!, phase: 1)
           && first!.automaticFrames![0].matches(changed) && second!.automaticFrames![0].matches(packet), "metadata update leaves previous immutable payload intact")
-    check(!first!.coversAutomaticPhase(second!.automaticFrames!, phase: 1) && !second!.coversAutomaticPhase(.shared([]), phase: 1), "same-size replacement or truncation cannot reuse an allowance")
+    check(!first!.coversAutomaticPhase(second!.automaticFrames!, phase: 1) && !second!.coversAutomaticPhase(.shared(DiagnosticPostFrames()), phase: 1), "same-size replacement or truncation cannot reuse an allowance")
     shared = nil
     first = nil
     check(budget.status.automatic == afterFirst - header, "last post consumer pays for the retained bytes")
@@ -315,6 +315,87 @@ do {
     front.removeAll()
     back.removeAll()
     check(pool.status.automatic == 0, "no residual reservation after last capture")
+    // Dense tails must retain all 128,700 observations on the same budget.
+    // The source prefix is independent of a mutable last packet and of
+    // another window closing while the first continues to collect.
+    do {
+        let dense = DiagnosticCaptureMemory()
+        let pre = (0..<117).map { _ in dense.lease(metadata, manual: false)! }
+        var history = DiagnosticFrameSelection((1...1384).map(packet))
+        weak var frozen: DiagnosticPrePayload?
+        for lease in pre {
+            frozen = lease.preservePre(&history, reusing: frozen)
+            check(frozen != nil, "dense prefix admission")
+        }
+        var leases = (0..<117).map { _ in dense.automaticPost(metadata: metadata, historyCount: history.count)! }
+        let expected = (1385...2484).map(packet)
+        for item in expected {
+            var shared: DiagnosticPostPayload?
+            for lease in leases {
+                check(lease.preserve(item, replacing: nil, shared: &shared), "dense suffix admitted")
+            }
+        }
+        for lease in leases.reversed() {
+            lease.finishPost()
+            let view = lease.automaticFrames!
+            check(lease.coversAutomaticPhase(view, phase: 1) && view.elementsEqual(expected) { $0.matches($1) },
+                  "every dense tail survives, including both partial ends")
+        }
+        check(dense.status.peakAutomatic <= DiagnosticCaptureMemory.automaticBudget, "same automatic limit")
+        let survivor = leases.removeLast()
+        leases.removeAll()
+        check(survivor.automaticFrames!.elementsEqual(expected) { $0.matches($1) }, "the last consumer keeps each block")
+        withExtendedLifetime(pre) {}
+    }
+
+    do {
+        let exact = DiagnosticCaptureMemory()
+        let items = (64...129).map(packet)
+        let lease = exact.automaticPost(metadata: metadata, historyCount: 2048)!
+        let payloadCost = items.reduce(0) { $0 + $1.data.count + 128 }
+        let pressure = exact.lease(DiagnosticCaptureMemory.automaticBudget - exact.status.automatic - payloadCost,
+                                   manual: false)!
+        for item in items {
+            var shared: DiagnosticPostPayload?
+            check(lease.preserve(item, replacing: nil, shared: &shared), "no extra charge for a single lease")
+        }
+        check(exact.status.automatic == DiagnosticCaptureMemory.automaticBudget, "exact budget filled")
+        lease.finishPost()
+        check(lease.coversAutomaticPhase(lease.automaticFrames!, phase: 1), "block funding stays valid")
+        withExtendedLifetime(pressure) {}
+    }
+
+    func checkBoundaries(_ pool: DiagnosticCaptureMemory) {
+        let leases = (0..<4).map { _ in pool.automaticPost(metadata: metadata, historyCount: 0)! }
+        var expected = [[DiagnosticPackedFrame]](repeating: [], count: leases.count)
+        for n in 60...334 {
+            var shared: DiagnosticPostPayload?
+            let value = packet(n)
+            for (i, lease) in leases.enumerated() {
+                if (i == 1 && n < 64) || (i == 2 && n == 82) || (i == 3 && n > 192) { continue }
+                check(lease.preserve(value, replacing: nil, shared: &shared), "overlapping, shifted and gapped tails")
+                expected[i].append(value)
+            }
+            if n == 127 || n == 192 {
+                var modified = value
+                modified.applicationReferences ^= 1
+                var update: DiagnosticPostPayload?
+                check(leases[1].preserve(modified, replacing: value, shared: &update), "edit before sealing")
+                expected[1][expected[1].count - 1] = modified
+            }
+            if n == 192 { leases[3].finishPost() }
+        }
+        for (i, lease) in leases.enumerated() {
+            lease.finishPost()
+            let view = lease.automaticFrames!
+            check(lease.coversAutomaticPhase(view, phase: 1) && view.elementsEqual(expected[i]) { $0.matches($1) },
+                  "no cross-window edits or backfilled gaps")
+        }
+        check(!leases[0].coversAutomaticPhase(leases[1].automaticFrames!, phase: 1), "reject a different tail")
+    }
+    checkBoundaries(pool)
+    check(pool.status.automatic == 0, "all block and lease charges returned")
+
     let pressure = pool.lease(DiagnosticCaptureMemory.automaticBudget - metadata * 2, manual: false)!
     check(pool.automaticPost(metadata: metadata, historyCount: 1) == nil,
           "a nonempty request cannot consume the final shared margin")

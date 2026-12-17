@@ -23,7 +23,7 @@ struct DiagnosticPackedFrame:Codable {
 // required on the archive writer's path.
 enum DiagnosticPackets: RandomAccessCollection {
     case packed([DiagnosticPackedFrame])
-    case shared([DiagnosticPostPayload])
+    case shared(DiagnosticPostFrames)
 
     var startIndex: Int { 0 }
     var endIndex: Int {
@@ -194,12 +194,15 @@ final class DiagnosticCaptureMemory {
     var status:Status {lock.lock();defer{lock.unlock()};return Status(automatic:automatic,manual:manual,peakAutomatic:peakAutomatic,peakManual:peakManual)}
 }
 // One invocation hands the same immutable packet to all overlapping
-// automatic windows. Each lease still pays for its own array slot.
+// automatic windows. Sealed runs also share their reference slots.
 // A second encoding, even for the same sequence, gets a different charge.
 final class DiagnosticPostPayload {
     let owner: DiagnosticCaptureMemory
     let charge: Int
     let packet: DiagnosticPackedFrame
+    // Only the observation queue uses this hint. No reverse ownership, and
+    // the packet received by a later window cannot keep earlier data alive.
+    fileprivate weak var precedingBlock: DiagnosticPostBlock?
 
     init?(_ packet: DiagnosticPackedFrame, owner: DiagnosticCaptureMemory) {
         let charge = packet.data.count + 128
@@ -209,6 +212,85 @@ final class DiagnosticPostPayload {
         self.packet = packet
     }
     deinit { owner.release(charge, manual: false) }
+}
+
+// The newest packet is still editable. Once its successor arrives a
+// contiguous, aligned run can be frozen. Different encodings of the same
+// sequence have distinct payloads, so pointer equality is deliberately strict.
+fileprivate final class DiagnosticPostBlock {
+    static let width = 64
+    // Move 63 of the original 64 slot charges here. The remaining slot
+    // pays for the lease's block reference. No temporary double reservation.
+    static let cost = (width - 1) * DiagnosticCaptureLease.slot
+    let frames: [DiagnosticPostPayload]
+    private let owner: DiagnosticCaptureMemory
+
+    init(_ frames: [DiagnosticPostPayload], owner: DiagnosticCaptureMemory) {
+        self.frames = frames
+        self.owner = owner
+    }
+
+    deinit { owner.release(Self.cost, manual: false) }
+}
+
+// Never expand the list at handoff, while retrying writes or during export.
+// A partial head and a mutable tail stay private to each lease.
+struct DiagnosticPostFrames {
+    private var head: [DiagnosticPostPayload] = []
+    private var blocks: [DiagnosticPostBlock] = []
+    private var tail: [DiagnosticPostPayload] = []
+    fileprivate var count: Int { head.count + blocks.count * DiagnosticPostBlock.width + tail.count }
+    fileprivate var slots: Int { head.count + blocks.count + tail.count }
+    fileprivate var last: DiagnosticPostPayload? { tail.last }
+    fileprivate subscript(index: Int) -> DiagnosticPostPayload {
+        if index < head.count { return head[index] }
+        let offset = index - head.count
+        let width = DiagnosticPostBlock.width
+        if offset < blocks.count * width { return blocks[offset / width].frames[offset % width] }
+        return tail[offset - blocks.count * width]
+    }
+
+    fileprivate mutating func replaceLast(_ payload: DiagnosticPostPayload) {
+        tail[tail.count - 1] = payload
+    }
+
+    // Seal only on append, after the next packet and slot have been funded.
+    // A gap stays local. Later runs can still be shared.
+    fileprivate mutating func append(_ payload: DiagnosticPostPayload, bytes: inout Int, prepaid: inout Int) {
+        defer { tail.append(payload) }
+        let width = DiagnosticPostBlock.width
+        if tail.count < width {
+            if !tail.isEmpty, payload.packet.sequence % width == 0, head.isEmpty, blocks.isEmpty {
+                head = tail
+                tail = []
+            }
+            return
+        }
+        guard tail.count == width,
+              tail.capacity * MemoryLayout<DiagnosticPostPayload>.stride + 128 <= DiagnosticPostBlock.cost else { return }
+        if let existing = payload.precedingBlock, existing.frames.elementsEqual(tail, by: { $0 === $1 }) {
+            blocks.append(existing)
+            // This lease did not supply the block. Its unused slots are
+            // available to its next tail and refunded on finish.
+            prepaid += width - 1
+        } else {
+            let block = DiagnosticPostBlock(tail, owner: payload.owner)
+            bytes -= DiagnosticPostBlock.cost
+            blocks.append(block)
+            let start = tail[0].packet.sequence
+            if start <= Int.max - width,
+               tail.enumerated().allSatisfy({ $0.element.packet.sequence == start + $0.offset }) {
+                payload.precedingBlock = block
+            }
+        }
+        tail = []
+    }
+
+    fileprivate func matches(_ other: Self) -> Bool {
+        head.elementsEqual(other.head, by: { $0 === $1 }) &&
+            blocks.elementsEqual(other.blocks, by: { $0 === $1 }) &&
+            tail.elementsEqual(other.tail, by: { $0 === $1 })
+    }
 }
 
 // The pre-trigger range can be shared only when the complete immutable
@@ -244,10 +326,10 @@ final class DiagnosticCaptureLease {
     func grow(_ amount:Int)->Bool{guard owner.reserve(amount,manual:manual) else{return false};bytes+=amount;return true}
     // Mutated on the observation queue only. Once frozen, the payloads
     // follow the phase into the pending writer until its last reference dies.
-    private var payloads: [DiagnosticPostPayload] = []
+    private var payloads = DiagnosticPostFrames()
     private var pre: DiagnosticPrePayload?
     func preservePre(_ frameSet: inout DiagnosticFrameSelection, reusing last: DiagnosticPrePayload?) -> DiagnosticPrePayload? {
-        guard !manual, pre == nil, prepaid == 0, payloads.isEmpty else { return nil }
+        guard !manual, pre == nil, prepaid == 0, payloads.count == 0 else { return nil }
         if let last, last.owner === owner, last.matches(frameSet) {
             pre = last
             frameSet = last.frames
@@ -262,6 +344,9 @@ final class DiagnosticCaptureLease {
     // One strong reference per observation, with room for array growth.
     // The pending writer reads this same immutable array after handoff.
     fileprivate static let slot = 2 * MemoryLayout<DiagnosticPostPayload>.stride
+    var isAutomatic: Bool { !manual }
+    var postCount: Int { payloads.count }
+    var lastPacket: DiagnosticPackedFrame? { payloads.last?.packet }
     var automaticFrames: DiagnosticPackets? { manual ? nil : .shared(payloads) }
 
     func finishPost() {
@@ -279,11 +364,11 @@ final class DiagnosticCaptureLease {
         guard pre == nil, let shared, shared.owner === owner, shared.packet.matches(packet) else { return false }
         if let old {
             guard old.sequence == packet.sequence, payloads.last?.packet.matches(old) == true else { return false }
-            payloads[payloads.count - 1] = shared
+            payloads.replaceLast(shared)
         } else {
             if prepaid > 0 { prepaid -= 1 }
             else if !grow(Self.slot) { return false }
-            payloads.append(shared)
+            payloads.append(shared, bytes: &bytes, prepaid: &prepaid)
         }
         return true
     }
@@ -294,9 +379,9 @@ final class DiagnosticCaptureLease {
             return phase == 0 && pre.matches(DiagnosticFrameSelection(stored: frames))
         }
         guard phase == 1, prepaid == 0,
-              bytes >= DiagnosticCaptureMemory.minimumMetadata + payloads.count * Self.slot,
+              bytes >= DiagnosticCaptureMemory.minimumMetadata + payloads.slots * Self.slot,
               case .shared(let refs) = frames else { return false }
-        return refs.elementsEqual(payloads) { $0 === $1 }
+        return payloads.matches(refs)
     }
     deinit{owner.release(bytes,manual:manual)}
 }
