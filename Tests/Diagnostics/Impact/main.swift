@@ -151,12 +151,12 @@ func stats(_ values:[UInt64])->[String:Double]{
  func p(_ f:Double)->Double{Double(s[min(s.count-1,Int(Double(s.count-1)*f))])/1000}
  return ["count":Double(s.count),"mean_us":Double(s.reduce(UInt64(0),+))/Double(s.count)/1000,"p50_us":p(0.5),"p95_us":p(0.95),"p99_us":p(0.99),"max_us":Double(s.last!)/1000]
 }
-var result:[String:Any]=["profile":profile,"diagnostics":enabled,"keys":count,"gap_us":gap/1000,"callback":stats(latencies),"cadence_lateness":stats(lateness),"held_diagnostic_callback":stats(blockedCaller),"elapsed_ms":Double(elapsed)/1e6,"outcome":["digest":String(digest),"submitted":submitted,"down_passed":downPassed,"up_passed":upPassed,"consumed":consumed,"replayed":replayed,"retained":retained,"failures":failures,"stage_passed":stagePassed,"snapshot_reads":reads,"source_reads":sourceReads,"observer_copies":observerCopies,"gate_replay_seen":gate.seenCount(),"engine_pending":engine.pending.count,"engine_retained":engine.retained.count,"gate_pending":gate.take().count,"gate_healthy":gate.healthy()],"global_posts":0,"real_ax_queries":0,"input_source_changes":0,"product_build_reference":"252","source_mode":sourceMode,"latencies_ns":latencies,"cadence_lateness_ns":lateness,"diagnostic_hold_callback_ns":blockedCaller]
-if profile=="capture",enabled,let directory=trace.destinationDirectory {
- let paths=(try? FileManager.default.contentsOfDirectory(at:directory,includingPropertiesForKeys:nil)) ?? []
- let documents=paths.filter{$0.pathExtension=="json"}.compactMap{try? JSONSerialization.jsonObject(with:Data(contentsOf:$0)) as? [String:Any]}
- let protected=documents.compactMap{$0["capturePreservation"] as? [String:Any]}
- result["capture_pressure"]=["files":documents.count,"deferred_phases":protected.filter{($0["deferred"] as? Bool)==true}.count,"requests":protected.compactMap{$0["requests"] as? [[String:Any]]}.map{$0.count}.reduce(0,+)]
+var result:[String:Any]=["profile":profile,"diagnostics":enabled,"keys":count,"gap_us":gap/1000,"callback":stats(latencies),"cadence_lateness":stats(lateness),"held_diagnostic_callback":stats(blockedCaller),"elapsed_ms":Double(elapsed)/1e6,"outcome":["digest":String(digest),"submitted":submitted,"down_passed":downPassed,"up_passed":upPassed,"consumed":consumed,"replayed":replayed,"retained":retained,"failures":failures,"stage_passed":stagePassed,"snapshot_reads":reads,"source_reads":sourceReads,"observer_copies":observerCopies,"gate_replay_seen":gate.seenCount(),"engine_pending":engine.pending.count,"engine_retained":engine.retained.count,"gate_pending":gate.take().count,"gate_healthy":gate.healthy()],"global_posts":0,"real_ax_queries":0,"input_source_changes":0,"source_mode":sourceMode,"latencies_ns":latencies,"cadence_lateness_ns":lateness,"diagnostic_hold_callback_ns":blockedCaller]
+// Persist raw writer counters after the timed run. The paired driver reads
+// the immutable shared files independently and compares them to these totals.
+if profile=="capture",enabled {
+ guard let stats=trace.sharedStatsForTest() else { fputs("Missing shared writer\n",stderr);exit(9) }
+ result["capture_writer"]=try JSONSerialization.jsonObject(with:JSONEncoder().encode(stats))
 }
 if let pressureStatus{result["pressure_storage"]=try JSONSerialization.jsonObject(with:JSONEncoder().encode(pressureStatus))}
 if profile=="blocked"{result["diagnostic_hold_us"]=Double(contentionEnd-contentionBegin)/1000}

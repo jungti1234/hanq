@@ -109,13 +109,14 @@ def unpack(encoded, fields):
     if offset != len(data): raise ValueError('unused packed bytes')
     return result
 
-def expand(path):
+def expand(path, *, load=read, decode=unpack):
+    """Loaders for immutable snapshots must supply independent metadata for each expansion."""
     path = Path(path)
     seen = set()
     def meta(name):
         if name in seen or len(seen) >= 64: raise ValueError('metadata cycle')
         seen.add(name)
-        header, payload = read(path.parent / name)
+        header, payload = load(path.parent / name)
         result = {}
         if header.get('metadataBase'):
             prior, _, result = meta(header['metadataBase'])
@@ -139,14 +140,14 @@ def expand(path):
         if name == path.name: source = payload
         elif name == previous_name: source = previous
         else:
-            owner, source = read(path.parent/name)
+            owner, source = load(path.parent/name)
             if (owner['owner'], owner['runID']) != (header['owner'], header['runID']): raise ValueError('foreign frames')
             previous_name, previous = name, source
         start, count = ref['first'], ref['count']
         if not 0 <= start <= len(source['frames']) or not 0 < count <= len(source['frames']) - start: raise ValueError('invalid frame range')
         if len(frames) + count > 65536: raise ValueError('too many frames')
         for packet in source['frames'][start:start+count]:
-            frame = unpack(packet['data'], source['fields'])
+            frame = decode(packet['data'], source['fields'])
             if (frame['sequence'], frame['milliseconds']) != (packet['sequence'], packet['milliseconds']): raise ValueError('frame identity mismatch')
             frames.append(frame)
     if len(frames) != header['frameCount']: raise ValueError('frame count mismatch')
