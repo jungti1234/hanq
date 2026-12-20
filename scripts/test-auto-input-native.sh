@@ -11,7 +11,8 @@ hanq_test_run "$stage/tests" "$stage/results.json"
 cp "$stage/results.json" "$destination"
 python3 - "$destination" <<'PY'
 import json,sys
-r=json.load(open(sys.argv[1]));assert r['reason']=='completed' and r['restored'] and len(r['cases'])==100
+r=json.load(open(sys.argv[1]));assert r['reason']=='completed' and r['restored'] and len(r['cases'])==130
 assert all(c['bodyAndCaretMatched'] for c in r['cases'])
-print('PASS: 100 owned local native IME cases; no global keys or ChatGPT control')
+assert all(c['whitespace']['observedCount']==2 and c['whitespace']['observedMaximumRun']==1 for c in r['cases'][100:])
+print('PASS: 130 owned local native IME cases including 30 space cases; no global keys or Codex control')
 PY

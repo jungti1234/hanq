@@ -183,4 +183,14 @@ check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.mer
 for bad in [timerWait.merging(["edge":32]){_,n in n},timerWait.merging(["category":11]){_,n in n},timerWait.merging(["event":1]){_,n in n},observedFrame.merging(["kind":8]){_,n in n}] {
  check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.merging(["frames":[bad]]){_,n in n})))==nil,"invalid wait frame or kind mixing rejected")
 }
-print("PASS: \(checks) recorder metadata/privacy, source identity, bounded files, private modes, lifecycle and result checks; no global input or ChatGPT access")
+let focus: [String: Any] = ["path": 1, "role": 2, "route": 1, "ownerRelation": 1, "elementRelation": 2, "withinRead": 0]
+let completedRead = frame.merging(["kind":2, "lane":6, "category":2, "readOutcome":1, "focusEvidence":focus]) { _, n in n }
+let currentTrace = valid.merging(["build":"318", "frames":[completedRead]]) { _, n in n }
+let currentDecoded = try RecorderTrace.decode(JSONSerialization.data(withJSONObject: currentTrace))
+check(currentDecoded.frames[0].readOutcome == 1 && currentDecoded.frames[0].focusEvidence?.role == 2, "current read/focus evidence collected")
+let currentRestored = try RecorderTrace.decode(JSONEncoder().encode(currentDecoded))
+check(currentRestored.frames[0].focusEvidence?.elementRelation == 2, "focus evidence survives sanitized roundtrip")
+for bad in [completedRead.merging(["readOutcome":0]){_,n in n}, completedRead.merging(["readOutcome":18]){_,n in n}, completedRead.merging(["readOutcome":NSNull()]){_,n in n}, completedRead.merging(["readOutcome":true]){_,n in n}, completedRead.merging(["category":1]){_,n in n}, completedRead.merging(["lane":7]){_,n in n}, completedRead.merging(["focusEvidence":focus.merging(["role":11]){_,n in n}]){_,n in n}, completedRead.merging(["focusEvidence":focus.merging(["text":"PRIVATE"]){_,n in n}]){_,n in n}] {
+ check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.merging(["frames":[bad]]){_,n in n}))) == nil, "invalid focus/outcome or arbitrary content rejected")
+}
+print("PASS: \(checks) recorder metadata/privacy, current read/focus evidence, source identity, bounded files, private modes, lifecycle and result checks; no global input or Codex access")
