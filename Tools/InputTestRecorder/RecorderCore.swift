@@ -130,6 +130,14 @@ struct RecorderShapeBaseline:Codable {
         (previous.map{$0.valid && $0.evidence.phase==3 && $0.evidence.lastMilliseconds<=current.evidence.firstMilliseconds && $0.evidence.baselineSequence<current.evidence.baselineSequence} ?? true)}
 }
 
+struct RecorderFocusEvidence:Codable {
+    let path,role,route,ownerRelation,elementRelation,withinRead:Int
+    var markedRangeState: Int? = nil
+    static let keys=Set(["path","role","route","ownerRelation","elementRelation","withinRead"])
+    var valid:Bool {(markedRangeState.map { path == 1 && (0...3).contains($0) } ?? true) && (1...3).contains(path) && (0...10).contains(role) && (0...2).contains(route) && (0...3).contains(ownerRelation) && (0...3).contains(elementRelation) && (0...3).contains(withinRead)}
+}
+
+
 struct RecorderFrame: Codable {
     var applications:DiagnosticApplicationReferences?=nil
     let sequence, milliseconds, lane, kind, event, edge, category, inputOrigin: Int
@@ -144,6 +152,8 @@ struct RecorderFrame: Codable {
     var controlEvidence:RecorderControlEvidence?=nil
     var eventEvidence:RecorderEventEvidence?=nil
     var workEvidence:RecorderWorkEvidence?=nil
+    var readOutcome:Int?=nil
+    var focusEvidence:RecorderFocusEvidence?=nil
 }
 
 struct RecorderDecisionDelivery: Codable {
@@ -277,6 +287,13 @@ struct RecorderTrace: Codable {
     private static func validFrame(_ row:RecorderFrame)->Bool {
                   guard row.sequence > 0 && row.milliseconds >= 0 && (1...8).contains(row.lane) && (1...12).contains(row.kind) && row.durationMicros >= 0 && row.count >= 0 && row.field >= 0 else{return false}
                   if let refs=row.applications {guard refs.valid,row.kind==2,row.category==2,[6,7].contains(row.lane) else{return false}}
+                  if let focus=row.focusEvidence {
+                      guard focus.valid,row.kind==2,row.category==2,row.readOutcome != nil,
+                            row.lane==(focus.path==1 ? 6:7) else{return false}
+                  }
+                  if let outcome=row.readOutcome {
+                      guard (1...17).contains(outcome),row.kind==2,(6...7).contains(row.lane),row.category==2 else{return false}
+                  }
                   if let work=row.workEvidence {
                       guard work.valid,((row.kind==1 && (1...4).contains(row.lane) && row.edge==1 && work.cpuState != 0) || (row.kind==2 && (6...7).contains(row.lane) && row.category==2 && [0,5].contains(work.cpuState))),(!work.clockValid || work.endedAtMicros/1000<=row.milliseconds) else{return false}
                   }
@@ -357,8 +374,19 @@ struct RecorderTrace: Codable {
         }
         let keys = Set(["sequence", "milliseconds", "lane", "kind", "event", "edge", "category", "inputOrigin", "consumed", "durationMicros", "count", "selected", "field"])
         guard rows.allSatisfy({ row in
-            guard Set(row.keys).subtracting(["decisionTiming","observationTiming","sourceEvidence","shapeEvidence","controlEvidence","eventEvidence","workEvidence","applications"])==keys else{return false}
+            guard Set(row.keys).subtracting(["decisionTiming","observationTiming","sourceEvidence","shapeEvidence","controlEvidence","eventEvidence","workEvidence","applications","readOutcome","focusEvidence"])==keys else{return false}
             if let raw=row["applications"],DiagnosticApplicationReferences.parse(raw)==nil{return false}
+            if row.keys.contains("focusEvidence") {
+                guard let value=row["focusEvidence"] as? [String:Any],Set(value.keys).subtracting(["markedRangeState"])==RecorderFocusEvidence.keys,
+                      value.values.allSatisfy({ raw in
+                          guard let n=raw as? NSNumber else{return false}
+                          return CFGetTypeID(n) != CFBooleanGetTypeID() && n.doubleValue==Double(n.intValue)
+                      }) else{return false}
+            }
+            if row.keys.contains("readOutcome") {
+                guard let number=row["readOutcome"] as? NSNumber,CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let value=row["readOutcome"] as? Int,(1...17).contains(value) else{return false}
+            }
             if row.keys.contains("workEvidence") {
                 guard let value=row["workEvidence"] as? [String:Any],Set(value.keys).subtracting(["cpuMicros"])==RecorderWorkEvidence.keys else{return false}
             }
@@ -451,11 +479,25 @@ final class RecorderSession {
         return fd
     }
 
+    private static let sharedFolder = "Shared-v1"
+    private static func sourceEntries(_ source: URL) throws -> [String] {
+        var names = try FileManager.default.contentsOfDirectory(atPath: source.path)
+        // Check the directory entry itself, including a dangling link.
+        if names.contains(sharedFolder) {
+            let folder = source.appendingPathComponent(sharedFolder)
+            let fd = try directoryFD(folder)
+            defer { close(fd) }
+            names += try FileManager.default.contentsOfDirectory(atPath: folder.path)
+                .filter(DiagnosticArchiveReader.validName).map { sharedFolder + "/" + $0 }
+        }
+        return names
+    }
+
     init(source: URL, outputRoot: URL, product: [String: Any]) throws {
         self.source = source
         sourceFD = try Self.directoryFD(source)
-        baseline = Set((try? FileManager.default.contentsOfDirectory(atPath: source.path)) ?? [])
         do {
+            baseline = Set(try Self.sourceEntries(source))
             try FileManager.default.createDirectory(at: outputRoot, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             let rootFD = try Self.directoryFD(outputRoot); close(rootFD)
             directory = outputRoot.appendingPathComponent("session-" + UUID().uuidString, isDirectory: true)
@@ -497,23 +539,43 @@ final class RecorderSession {
         let verify = try Self.directoryFD(source); defer { close(verify) }
         var old = stat(), current = stat()
         guard fstat(sourceFD, &old) == 0, fstat(verify, &current) == 0, old.st_dev == current.st_dev, old.st_ino == current.st_ino else { throw RecorderError.invalidDirectory }
-        for name in try FileManager.default.contentsOfDirectory(atPath: source.path) {
-            guard name.range(of: "^incident-[0-9]+-[01]-[0-9A-Fa-f-]{36}\\.json$", options: .regularExpression) != nil,
-                  !baseline.contains(name), !seen.contains(name) else { continue }
-            guard copied < 128, bytes < 64 * 1024 * 1024 else { throw RecorderError.limit }
-            let fd = openat(sourceFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard fd >= 0 else { seen.insert(name); rejected += 1; continue }; defer { close(fd) }
-            var info = stat()
-            guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
-                  info.st_size > 0, info.st_size <= 4 * 1024 * 1024 else { seen.insert(name); rejected += 1; continue }
-            let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
-            let data = try handle.read(upToCount: 4 * 1024 * 1024 + 1) ?? Data()
-            let trace: RecorderTrace
-            do { trace = try RecorderTrace.decode(data) }
-            catch { seen.insert(name); rejected += 1; continue }
+        for name in try Self.sourceEntries(source) {
+            guard !baseline.contains(name), !seen.contains(name) else { continue }
+            let shared = name.hasPrefix(Self.sharedFolder + "/")
+            guard shared || name.range(of: "^incident-[0-9]+-[01]-[0-9A-Fa-f-]{36}\\.json$", options: .regularExpression) != nil else { continue }
+            let trace: RecorderTrace, outputName: String
+            do {
+                if shared {
+                    let folder = source.appendingPathComponent(Self.sharedFolder)
+                    let file = String(name.dropFirst(Self.sharedFolder.count + 1))
+                    let fd = try Self.directoryFD(folder)
+                    defer { close(fd) }
+                    var before = stat(), after = stat()
+                    guard fstat(fd, &before) == 0 else { throw RecorderError.invalidDirectory }
+                    let url = folder.appendingPathComponent(file)
+                    let (header, original) = try DiagnosticArchiveReader.readHeader(url)
+                    if header.role == 1 { seen.insert(name); continue }
+                    let data = try DiagnosticArchiveReader.normalized(file, in: folder)
+                    var final = stat()
+                    guard lstat(folder.path, &after) == 0, before.st_dev == after.st_dev, before.st_ino == after.st_ino,
+                          lstat(url.path, &final) == 0, DiagnosticArchiveIO.same(original, final) else { throw RecorderError.invalidDirectory }
+                    trace = try RecorderTrace.decode(data)
+                    outputName = "incident-\(header.incident)-\(header.phase)-" + String(file.dropFirst(7).dropLast(7)) + ".json"
+                } else {
+                    let fd = openat(sourceFD, name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+                    guard fd >= 0 else { throw RecorderError.invalidDirectory }
+                    defer { close(fd) }
+                    let limit = 4 * 1024 * 1024
+                    let info = try DiagnosticArchiveIO.regular(fd, maximum: limit)
+                    let data = try FileHandle(fileDescriptor: fd, closeOnDealloc: false).read(upToCount: limit + 1) ?? Data()
+                    guard data.count == info.st_size, DiagnosticArchiveIO.same(info, try DiagnosticArchiveIO.regular(fd, maximum: limit)) else { throw RecorderError.invalidTrace }
+                    trace = try RecorderTrace.decode(data)
+                    outputName = name
+                }
+            } catch { seen.insert(name); rejected += 1; continue }
             let sanitized = try JSONEncoder().encode(trace)
-            guard bytes + sanitized.count <= 64 * 1024 * 1024 else { throw RecorderError.limit }
-            try Self.write(sanitized, to: directory.appendingPathComponent("incidents").appendingPathComponent(name))
+            guard copied < 128, bytes + sanitized.count <= 64 * 1024 * 1024 else { throw RecorderError.limit }
+            try Self.write(sanitized, to: directory.appendingPathComponent("incidents").appendingPathComponent(outputName))
             seen.insert(name); copied += 1; bytes += sanitized.count
             builds.insert(trace.build)
             if trace.trigger == 1 && trace.phase == 0 { try record("hanq_manual_snapshot", scenario: scenario) }

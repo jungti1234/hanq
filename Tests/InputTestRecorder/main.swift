@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import CryptoKit
 
 var checks = 0
 func check(_ value: @autoclosure () -> Bool, _ message: String) { checks += 1; if !value() { fatalError(message) } }
@@ -158,4 +159,78 @@ check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.mer
 for bad in [timerWait.merging(["edge":32]){_,n in n},timerWait.merging(["category":10]){_,n in n},timerWait.merging(["event":1]){_,n in n},observedFrame.merging(["kind":8]){_,n in n}] {
  check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.merging(["frames":[bad]]){_,n in n})))==nil,"invalid wait frame or kind mixing rejected")
 }
-print("PASS: \(checks) recorder metadata/privacy, source identity, bounded files, private modes, lifecycle and result checks; no global input or ChatGPT access")
+let focus: [String: Any] = ["path": 1, "role": 2, "route": 1, "ownerRelation": 1, "elementRelation": 2, "withinRead": 0]
+let completedRead = frame.merging(["kind":2, "lane":6, "category":2, "readOutcome":1, "focusEvidence":focus]) { _, n in n }
+let currentTrace = valid.merging(["build":"318", "frames":[completedRead]]) { _, n in n }
+let currentDecoded = try RecorderTrace.decode(JSONSerialization.data(withJSONObject: currentTrace))
+check(currentDecoded.frames[0].readOutcome == 1 && currentDecoded.frames[0].focusEvidence?.role == 2, "current read/focus evidence collected")
+let currentRestored = try RecorderTrace.decode(JSONEncoder().encode(currentDecoded))
+check(currentRestored.frames[0].focusEvidence?.elementRelation == 2, "focus evidence survives sanitized roundtrip")
+for bad in [completedRead.merging(["readOutcome":0]){_,n in n}, completedRead.merging(["readOutcome":18]){_,n in n}, completedRead.merging(["readOutcome":NSNull()]){_,n in n}, completedRead.merging(["readOutcome":true]){_,n in n}, completedRead.merging(["category":1]){_,n in n}, completedRead.merging(["lane":7]){_,n in n}, completedRead.merging(["focusEvidence":focus.merging(["role":11]){_,n in n}]){_,n in n}, completedRead.merging(["focusEvidence":focus.merging(["text":"PRIVATE"]){_,n in n}]){_,n in n}] {
+ check((try? RecorderTrace.decode(JSONSerialization.data(withJSONObject:valid.merging(["frames":[bad]]){_,n in n}))) == nil, "invalid focus/outcome or arbitrary content rejected")
+}
+
+// Use the product's codec and reader with synthetic, non-user data.
+let archiveSource = root.appendingPathComponent("archive-source")
+let shared = archiveSource.appendingPathComponent("Shared-v1")
+let owner = UUID().uuidString, requestID = UUID().uuidString
+try FileManager.default.createDirectory(at: archiveSource, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+try FileManager.default.createSymbolicLink(at: shared, withDestinationURL: root.appendingPathComponent("absent"))
+check((try? RecorderSession(source: archiveSource, outputRoot: output, product: [:])) == nil, "dangling shared namespace refused")
+try FileManager.default.removeItem(at: shared)
+try FileManager.default.createDirectory(at: shared, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+
+func archive(_ name: String, reference: String? = nil, extra: [String:Any] = [:], corrupt: Bool = false) throws {
+    let requests: [[String:Any]] = [["trigger":1, "milliseconds":42, "afterSequence":1, "lane":2, "detail":0, "event":0, "inputOrigin":0, "requestID":requestID]]
+    let preservation: [String:Any] = ["requests":requests, "deferred":false, "postCapacity":128, "postOmittedFrames":0,
+                                      "closed":true, "closedMilliseconds":43, "endedOnShutdown":false, "postMetadataLimited":true]
+    var metadata = identified.merging(extra) { _, n in n }
+    metadata.removeValue(forKey: "frames")
+    metadata["build"] = "563"
+    metadata["capturePreservation"] = preservation
+    let json = try JSONDecoder().decode(DiagnosticJSON.self, from: JSONSerialization.data(withJSONObject: metadata))
+    let codec = DiagnosticPackedCodec()
+    let packet = try DiagnosticArchiveReader.Packet(sequence: 1, milliseconds: 42, data: codec.encode(identifiedTrace.frames[0]))
+    let packets = reference == nil ? [packet] : []
+    let payload = DiagnosticArchiveReader.Payload(fields: codec.fields, frames: packets, changes: DiagnosticJSON.changes(from: .object([:]), to: json))
+    let bytes = try JSONEncoder().encode(payload)
+    let hash = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    let header = DiagnosticArchiveReader.Header(schema: 1, owner: owner, runID: runID, incident: 1, phase: 0, trigger: 1, milliseconds: 42,
+        metadataBase: nil, ranges: [.init(file: reference ?? name, first: 0, count: 1)], frameCount: 1, ownFrameCount: packets.count,
+        rawBytes: bytes.count, compressed: false, digest: corrupt ? "" : hash)
+    let encoded = try JSONEncoder().encode(header)
+    var content = Data("HQSHR001".utf8)
+    var length = UInt32(encoded.count).littleEndian
+    withUnsafeBytes(of: &length) { content.append(contentsOf: $0) }
+    content.append(encoded)
+    content.append(bytes)
+    try RecorderSession.write(content, to: shared.appendingPathComponent(name))
+}
+
+func archiveName() -> String { "shared-" + UUID().uuidString + ".hqdiag" }
+let earlier = archiveName(), latest = archiveName()
+try archive(earlier)
+let archiveSession = try RecorderSession(source: archiveSource, outputRoot: output, product: [:])
+try archive(latest, reference: earlier)
+try archive(archiveName(), reference: archiveName())
+try archive(archiveName(), corrupt: true)
+try archive(archiveName(), extra: ["text":"REDACTED"])
+try archiveSession.collect(scenario: "ordinary")
+check(archiveSession.copied == 1 && archiveSession.builds == ["563"], "only new shared capture counted, existing packet dependency resolved")
+check(archiveSession.rejected == 3, "bad reference, digest and private field rejected")
+let captures = try FileManager.default.contentsOfDirectory(at: archiveSession.directory.appendingPathComponent("incidents"), includingPropertiesForKeys: nil)
+check(captures.count == 1 && captures[0].pathExtension == "json", "one normalized capture")
+let capturedTrace = try RecorderTrace.decode(Data(contentsOf: captures[0]))
+check(capturedTrace.frames.count == 1 && capturedTrace.frames.first?.milliseconds == 42, "referenced frame restored")
+check(capturedTrace.capturePreservation?.requests.first?.requestID == requestID && capturedTrace.capturePreservation?.postMetadataLimited == true, "563 metadata preserved")
+try archiveSession.collect(scenario: "ordinary")
+check(archiveSession.copied == 1 && archiveSession.rejected == 3, "repeat scan is stable")
+try archiveSession.finish(scenario: "ordinary")
+// Export only fixed synthetic captures to the private test runner.
+if CommandLine.arguments.dropFirst().elementsEqual(["--write-fixtures"]) {
+    let stage = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+    try RecorderSession.writeJSON(valid, to: stage.appendingPathComponent("legacy.json"))
+    try RecorderSession.writeJSON(currentTrace, to: stage.appendingPathComponent("focus.json"))
+    try RecorderSession.write(JSONEncoder().encode(capturedTrace), to: stage.appendingPathComponent("shared.json"))
+}
+print("PASS: \(checks) recorder metadata/privacy, current read/focus evidence, source identity, bounded files, private modes, lifecycle and result checks; no global input or Codex access")

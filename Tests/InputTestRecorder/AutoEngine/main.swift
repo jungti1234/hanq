@@ -6,7 +6,7 @@ final class VirtualTime { var now = 0.0; func wait(_ seconds: Double) { now += m
 final class FakeEditor: AutoTestEditor {
     var text = "", selection = NSRange(location: 0, length: 0), roman = "", baseline = ""
     var downs = 0, ups = 0, selections = 0, deletions = 0, releaseCalls = 0
-    var dropDown: Int?, cancelAt: Int?, wrongCaret = false, wrongSelection = false
+    var dropDown: Int?, cancelAt: Int?, wrongCaret = false, wrongSelection = false, doubleSpace = false
     var onSend: () -> Void = {}
     var sourceReady: () -> Bool = { true }
     func check() throws { if let cancelAt, downs >= cancelAt { throw AutoTestFailure.cancelled } }
@@ -20,6 +20,7 @@ final class FakeEditor: AutoTestEditor {
         let letter = PhysicalLetterKeys.letters[edge.code]
         let char = letter.map { shifted ? $0.uppercased() : $0 } ?? [UInt16(49): " ", 47: "."][edge.code]!
         roman += char
+        if doubleSpace && char == " " { roman += " " }
         let layout = KoreanKeyboardLayout.resolve(sourceID: KoreanKeyboardLayout.twoSetID)
         text = baseline + JamoComposer.compose(String(roman.map { layout.keys[$0] ?? $0 }))
         selection = NSRange(location: text.utf16.count, length: 0)
@@ -29,9 +30,11 @@ final class FakeEditor: AutoTestEditor {
     func release(_ held: Set<UInt16>) { releaseCalls += 1 }
 }
 let cases = AutoInputPlan.cases()
-check(cases.count == 100 && cases.map { $0.id } == Array(1...100), "100 unique sequential cases")
-check(Dictionary(grouping: cases, by: { $0.expected }).values.allSatisfy { $0.count == 20 }, "five phrases repeated twenty times")
-check([0.04, 0.02, 0.008].map { gap in cases.filter { $0.gap == gap }.count } == [35, 35, 30], "speed coverage 35/35/30")
+check(cases.count == 130 && cases.map { $0.id } == Array(1...130), "130 unique sequential cases")
+check(Dictionary(grouping: cases.prefix(100), by: { $0.expected }).values.allSatisfy { $0.count == 20 }, "five regression phrases repeated twenty times")
+check([0.04, 0.02, 0.008].map { gap in cases.prefix(100).filter { $0.gap == gap }.count } == [35, 35, 30], "original speed coverage 35/35/30")
+check(cases.suffix(30).allSatisfy { $0.expected == "작업 했던거 아닌가" && $0.keys.filter { $0.code == 49 }.count == 2 }, "incident phrase sends exactly two word-boundary spaces")
+check([0.08, 0.04, 0.02].map { gap in cases.suffix(30).filter { $0.gap == gap }.count } == [10,10,10], "space suite covers ordinary and faster timing")
 let legacy = AutoInputPlan.cases(count: 30)
 check(zip(cases, legacy).allSatisfy { $0.id == $1.id && $0.expected == $1.expected && $0.gap == $1.gap && $0.overwrite == $1.overwrite }, "original 30-case prefix retained")
 for item in cases {
@@ -45,8 +48,9 @@ for item in cases {
 }
 let time = VirtualTime(), editor = FakeEditor(); var results = [AutoCaseResult]()
 try AutoInputEngine(editor: editor, scope: "injected-test", clock: { time.now }, pause: time.wait) { results.append($0) }.run(cases)
-check(results.count == 100 && results.allSatisfy { $0.bodyAndCaretMatched && $0.pacingQualified }, "complete automatic engine, nominal overlap timing, clear/overwrite and caret")
-check(editor.selections == 99 && editor.deletions == 49, "edit only verified prior synthetic draft")
+check(results.count == 130 && results.allSatisfy { $0.bodyAndCaretMatched && $0.pacingQualified }, "complete automatic engine, nominal overlap timing, clear/overwrite and caret")
+check(editor.selections == 129 && editor.deletions == 64, "edit only verified prior synthetic draft")
+check(results.suffix(30).allSatisfy { $0.whitespace?.observedCount == 2 && $0.whitespace?.observedMaximumRun == 1 }, "exact phrase and whitespace results")
 check(editor.text == cases.last!.expected, "final test draft remains visible")
 let initial = FakeEditor(); initial.text = "PRIVATE_EXISTING_DRAFT"; initial.selection.location = initial.text.utf16.count
 let initialTime = VirtualTime()
@@ -91,4 +95,9 @@ let encoded = try JSONEncoder().encode(AutoCaseResult(id: 1, expectedSynthetic: 
 check(!String(decoding: encoded, as: UTF8.self).contains("PRIVATE_ACTUAL_INPUT"), "actual body never persisted")
 check(AutoInputPlan.matches(.init(text: "간\n", selection: NSRange(location: 1, length: 0)), "간"), "one AX terminal LF allowed at exact end caret")
 check(!AutoInputPlan.matches(.init(text: "간\n\n", selection: NSRange(location: 1, length: 0)), "간"), "interior/extra LF cannot be normalized away")
-print("PASS: \(checks) automatic input schedule, full 100-case injected run, draft/selection/cancel/privacy and early/late mismatch checks; no global keys, AX or ChatGPT control")
+let duplicate = FakeEditor(), duplicateTime = VirtualTime(); duplicate.doubleSpace = true; var duplicateRows = [AutoCaseResult]()
+do { try AutoInputEngine(editor: duplicate, scope: "injected-test", clock: { duplicateTime.now }, pause: duplicateTime.wait) { duplicateRows.append($0) }.run([cases[100]]); fatalError("double spaces accepted") }
+catch { check(error as? AutoTestFailure == .textMismatch && duplicateRows.count == 1 && duplicateRows[0].whitespace?.observedCount == 4 && duplicateRows[0].whitespace?.observedMaximumRun == 2, "duplicate spaces stop at first failure with content-free count evidence") }
+let nbsp = AutoWhitespaceEvidence.measure(expected: "가 나", actual: "가 \u{00A0}나")
+check(nbsp.observedCount == 2 && nbsp.observedNBSPCount == 1 && nbsp.observedMaximumRun == 2, "NBSP counted without normalizing away added whitespace")
+print("PASS: \(checks) automatic input schedule, full 130-case injected run, space duplication, draft/selection/cancel/privacy and early/late mismatch checks; no global keys, AX or Codex control")

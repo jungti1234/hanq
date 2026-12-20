@@ -4,6 +4,7 @@ import argparse
 import collections
 import json
 import importlib.util
+import re
 from pathlib import Path
 
 
@@ -50,16 +51,18 @@ def summarize(folder):
         unpaced = sum(not case["pacingQualified"] for case in cases)
         planned = plan.get("casesPlanned")
         detailed_plan = plan.get("casePlan", [])
+        detailed_version = ((planned == 100 and plan.get("schema") == 2
+                             and plan.get("planID") == "korean-composer-100-v1") or
+                            (planned == 130 and plan.get("schema") == 3
+                             and plan.get("planID") == "korean-composer-space-130-v2"))
         known_plan = (planned == 30 and plan.get("schema", 1) == 1) or (
-            planned == 100 and plan.get("schema") == 2
-            and plan.get("planID") == "korean-composer-100-v1"
-            and len(detailed_plan) == 100
-            and [item.get("id") for item in detailed_plan] == list(range(1, 101)))
+            detailed_version and len(detailed_plan) == planned
+            and [item.get("id") for item in detailed_plan] == list(range(1, planned + 1)))
         expected = {item["id"]: item for item in detailed_plan}
         plan_mismatches = []
         for case in cases:
             item = expected.get(case["id"])
-            if planned == 100 and (item is None or any(
+            if planned in (100, 130) and (item is None or any(
                 case.get(key) != item.get(key) for key in
                 ("expectedSynthetic", "nominalGapMilliseconds", "overwrite"))
                 or case.get("postedDowns") != item.get("expectedDowns")):
@@ -67,6 +70,26 @@ def summarize(folder):
         source_mismatches = [c["id"] for c in cases if not c.get("inputSourceMatched", planned == 30)]
         pair_mismatches = [c["id"] for c in cases if c.get("postedDowns") != c.get("postedUps")]
         differences = [c["id"] for c in cases if c.get("missingExpectedUTF16Indices") or c.get("unexpectedUTF16Units", 0)]
+        whitespace_mismatches = []
+        invalid_whitespace = []
+        def space_run(text):
+            return max((len(run) for run in re.findall(r'[ \u00a0]+', text)), default=0)
+        for case in cases:
+            evidence = case.get("whitespace")
+            if evidence is None and planned != 130:
+                continue  # legacy evidence remains unmeasured
+            keys = {"expectedCount", "observedCount", "observedNBSPCount", "expectedMaximumRun", "observedMaximumRun"}
+            phrase = expected.get(case["id"], {}).get("expectedSynthetic", "")
+            if (not isinstance(evidence, dict) or set(evidence) != keys
+                or any(type(evidence[k]) is not int or evidence[k] < 0 for k in keys)
+                or evidence["observedNBSPCount"] > evidence["observedCount"]
+                or evidence["observedMaximumRun"] > evidence["observedCount"]
+                or evidence["expectedCount"] != phrase.count(' ') + phrase.count('\u00a0')
+                or evidence["expectedMaximumRun"] != space_run(phrase)):
+                invalid_whitespace.append(case["id"])
+            elif (evidence["observedCount"] != evidence["expectedCount"]
+                  or evidence["observedMaximumRun"] != evidence["expectedMaximumRun"]):
+                whitespace_mismatches.append(case["id"])
         final_counts_match = (planned == 30 or automatic is not None
                               and automatic.get("cases") == len(cases)
                               and automatic.get("bodyAndCaretMatches") == matched
@@ -75,7 +98,8 @@ def summarize(folder):
                     and known_plan and len(cases) == planned
                     and sorted(case["id"] for case in cases) == list(range(1, planned + 1)))
         regression_passed = (complete and matched == planned and not source_mismatches
-                             and not pair_mismatches and not differences and not plan_mismatches)
+                             and not pair_mismatches and not differences and not plan_mismatches
+                             and not whitespace_mismatches and not invalid_whitespace)
         genuine_scope = (not session.get("selfTest", False)
                          and target.get("bundle") == session["target"] == "com.openai.codex"
                          and all(case.get("scope") == "user-started-chatgpt" for case in cases))
@@ -90,6 +114,9 @@ def summarize(folder):
             "event_pair_mismatch_cases": pair_mismatches,
             "synthetic_difference_cases": differences,
             "plan_mismatch_cases": plan_mismatches,
+            "whitespace_mismatch_cases": whitespace_mismatches,
+            "invalid_or_missing_whitespace_cases": invalid_whitespace,
+            "whitespace_evidence_cases": sum("whitespace" in c for c in cases),
             "coverage_by_nominal_gap_ms": dict(collections.Counter(str(c.get("nominalGapMilliseconds")) for c in cases)),
             "coverage_by_edit_mode": dict(collections.Counter(
                 "initial_empty" if c["id"] == 1 else "selection_overwrite" if c.get("overwrite") else "clear_then_type"

@@ -34,6 +34,23 @@ struct AutoCaseResult: Codable {
     let actualDownGapsMilliseconds: [Double]
     let scope: String
     var inputSourceMatched = true
+    var whitespace: AutoWhitespaceEvidence? = nil
+}
+
+struct AutoWhitespaceEvidence: Codable {
+    let expectedCount, observedCount, observedNBSPCount, expectedMaximumRun, observedMaximumRun: Int
+    static func measure(expected: String, actual: String) -> Self {
+        func counts(_ text: String) -> (Int, Int, Int) {
+            var count = 0, nbsp = 0, run = 0, maximum = 0
+            for unit in text.utf16 {
+                if unit == 0x20 || unit == 0xA0 { count += 1; run += 1; maximum = max(maximum, run); if unit == 0xA0 { nbsp += 1 } }
+                else { run = 0 }
+            }
+            return (count, nbsp, maximum)
+        }
+        let e = counts(expected), a = counts(actual)
+        return Self(expectedCount: e.0, observedCount: a.0, observedNBSPCount: a.1, expectedMaximumRun: e.2, observedMaximumRun: a.2)
+    }
 }
 
 enum AutoInputPlan {
@@ -148,7 +165,7 @@ final class AutoInputEngine {
             let diff = AutoInputPlan.difference(expected: item.expected, actual: observed)
             let gaps = zip(downs.dropFirst(), downs).map { ($0 - $1) * 1000 }
             let sorted = gaps.sorted(), p95 = sorted.isEmpty ? 0 : sorted[min(sorted.count - 1, Int(Double(sorted.count - 1) * 0.95))]
-            let result = AutoCaseResult(id: item.id, expectedSynthetic: item.expected, nominalGapMilliseconds: item.gap * 1000, overwrite: item.overwrite, bodyAndCaretMatched: matched, pacingQualified: p95 <= item.gap * 2000 + 4, observedUTF16Length: observed.utf16.count, selectionLocation: state.selection.location, selectionLength: state.selection.length, missingExpectedUTF16Indices: diff.0, unexpectedUTF16Units: diff.1, postedDowns: downs.count, postedUps: upCount, actualDownGapsMilliseconds: gaps, scope: scope, inputSourceMatched: state.sourceMatches)
+            let result = AutoCaseResult(id: item.id, expectedSynthetic: item.expected, nominalGapMilliseconds: item.gap * 1000, overwrite: item.overwrite, bodyAndCaretMatched: matched, pacingQualified: p95 <= item.gap * 2000 + 4, observedUTF16Length: observed.utf16.count, selectionLocation: state.selection.location, selectionLength: state.selection.length, missingExpectedUTF16Indices: diff.0, unexpectedUTF16Units: diff.1, postedDowns: downs.count, postedUps: upCount, actualDownGapsMilliseconds: gaps, scope: scope, inputSourceMatched: state.sourceMatches, whitespace: .measure(expected: item.expected, actual: observed))
             try save(result); completed += 1
             guard state.sourceMatches else { throw AutoTestFailure.sourceChanged }
             guard matched else { throw AutoTestFailure.textMismatch }

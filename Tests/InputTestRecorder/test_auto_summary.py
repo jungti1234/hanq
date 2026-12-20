@@ -10,6 +10,40 @@ spec.loader.exec_module(module)
 
 
 class SummaryTests(unittest.TestCase):
+    def test_space_suite_and_corrupted_whitespace_evidence(self):
+        with tempfile.TemporaryDirectory(prefix="hanq-space130-summary-") as name:
+            root = Path(name)
+            def write(file, value):
+                (root / file).write_text(json.dumps(value))
+            write('session.json', dict(target='com.openai.codex', selfTest=False))
+            write('auto-target.json', dict(bundle='com.openai.codex'))
+            plan = [dict(id=i, expectedSynthetic='작업 했던거 아닌가', expectedDowns=23,
+                         nominalGapMilliseconds=40, overwrite=i % 2 == 0) for i in range(1, 131)]
+            write('auto-run.json', dict(schema=3, casesPlanned=130, planID='korean-composer-space-130-v2', casePlan=plan))
+            write('auto-result.json', dict(outcome='completed', cases=130, bodyAndCaretMatches=130, pacingUnqualified=0))
+            whitespace = dict(expectedCount=2, observedCount=2, observedNBSPCount=0, expectedMaximumRun=1, observedMaximumRun=1)
+            rows = []
+            for item in plan:
+                row = {k: v for k, v in item.items() if k != 'expectedDowns'}
+                row.update(bodyAndCaretMatched=True, pacingQualified=True, inputSourceMatched=True, postedDowns=23,
+                           postedUps=23, missingExpectedUTF16Indices=[], unexpectedUTF16Units=0,
+                           scope='user-started-chatgpt', whitespace=whitespace)
+                rows.append(row); write(f"auto-case-{item['id']:03}.json", row)
+            summary = module.summarize(root)
+            self.assertTrue(summary['chatgpt_receipt_verified'])
+            self.assertEqual(summary['automatic_test']['whitespace_evidence_cases'], 130)
+            for bad in [None, whitespace | {'observedCount':3, 'observedMaximumRun':2},
+                        whitespace | {'observedCount':True}, whitespace | {'observedCount':-1},
+                        whitespace | {'observedMaximumRun':3}, whitespace | {'expectedMaximumRun':0},
+                        whitespace | {'observedNBSPCount':3}, whitespace | {'text':'PRIVATE'}]:
+                row = rows[-1] | {'whitespace': bad}
+                if bad is None: row.pop('whitespace')
+                write('auto-case-130.json', row)
+                self.assertFalse(module.summarize(root)['chatgpt_receipt_verified'])
+            write('auto-case-130.json', rows[-1])
+            write('auto-target.json', dict(bundle='com.openai.chat'))
+            self.assertFalse(module.summarize(root)['chatgpt_receipt_verified'])
+
     def test_storage_status_is_separate_from_editor_observations(self):
         with tempfile.TemporaryDirectory(prefix="hanq-storage-summary-") as name:
             root=Path(name);(root/'incidents').mkdir()
