@@ -103,7 +103,7 @@ final class LongPhysical:NSObject,NSApplicationDelegate,NSWindowDelegate {
             else{
                 if nativeDeleteReferencePending {self.status.stringValue="글자 단위 삭제 결과가 관측됐습니다. 조합 중 삭제와 기준이 달라 미확인으로 기록했습니다. 창을 유지하고 알려주세요."}
                 else if inputMatched && s.forced {self.status.stringValue="본문은 맞지만 오류 주입·복구 실행 조건을 확인하지 못했습니다. 통과로 세지 않았습니다. 같은 단계를 다시 시작할 수 있습니다."}
-                else{self.status.stringValue="불일치: 통과로 기록하지 않았습니다. 창을 유지하고 한Q 메뉴의 ‘방금 입력 누락 기록’을 누른 뒤 알려주세요. 다시 시작은 이 시험 본문만 초기화합니다."}
+                else{self.status.stringValue="불일치: 통과로 기록하지 않았습니다. 창을 유지하고 한Q 메뉴의 ‘진단 및 로그 → 방금 발생한 문제 기록’을 누른 뒤 알려주세요. 다시 시작은 이 시험 본문만 초기화합니다."}
                 self.start.title="같은 단계 다시 시작";self.start.isEnabled=self.productAlive();self.confirm.isEnabled=false
             }
         }
