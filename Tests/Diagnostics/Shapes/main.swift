@@ -185,4 +185,19 @@ check(InputIncidentAXEvidence.classify(String(repeating:" ",count:1_000_000))==5
 check(InputIncidentAXEvidence.classify(String(repeating:" ",count:4096)+"body")==5,"nonblank beyond scan budget must not be guessed")
 check(InputIncidentAXEvidence.classify(String(repeating:"\n",count:4096))==2,"exact scan boundary remains fully observed")
 
+// Preserve the diagnostic literal CF comparison contract. Cover
+// both native/NSString storage, long equal prefixes, surrogate pairs, NUL and
+// canonically equivalent but literally different representations.
+let comparisonAtoms=["","a","한","🙂","e\u{301}","é","각","각","Å","Å","\0","\n","\r","\u{200d}","\u{feff}","\u{ffff}","\u{10ffff}"]
+var comparisonSeed:UInt64=123456789
+func comparisonRandom()->Int {comparisonSeed=comparisonSeed&*6364136223846793005&+1;return Int(comparisonSeed>>33)}
+for index in 0..<25000 {
+    let prefix=index%4==0 ? String(repeating:comparisonAtoms[comparisonRandom()%comparisonAtoms.count],count:280):""
+    let left=prefix+comparisonAtoms[comparisonRandom()%comparisonAtoms.count]+comparisonAtoms[comparisonRandom()%comparisonAtoms.count]
+    let native=prefix+comparisonAtoms[comparisonRandom()%comparisonAtoms.count]+comparisonAtoms[comparisonRandom()%comparisonAtoms.count]
+    let right=index%2==0 ? String(NSMutableString(string:native).copy() as! NSString):native
+    check(InputIncidentAXEvidence.same(left,right)==(CFStringCompare(left as CFString,right as CFString,[]) == .compareEqualTo),"literal comparison agrees with CF across generated representations")
+    check(InputIncidentAXEvidence.same(left,left),"identical generated text remains equal")
+}
+
 print("PASS \(checks) shape comparison/span/baseline/privacy/overflow/nonblocking/strict compatibility checks; no AX, source or global key actions")

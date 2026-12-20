@@ -9,6 +9,7 @@ enum InputSourceAccess {
     static func currentLayoutID()->String {id(TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue()) ?? "unknown"}
     static func currentOverrideID()->String? {id(TISCopyInputMethodKeyboardLayoutOverride()?.takeRetainedValue())}
     static func currentID() -> String {
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.inputSource);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         guard let source = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),
               let pointer = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return "unknown" }
         return Unmanaged<CFString>.fromOpaque(pointer).takeUnretainedValue() as String

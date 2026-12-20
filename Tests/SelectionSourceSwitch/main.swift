@@ -110,7 +110,7 @@ check(lostNativeSelection.owner.commitSelection(field:lostNativeSelection.elemen
 let nativeRecipe=SelectionPreservingSourceSwitch().commitSelectionEvents()!
 check(nativeRecipe.map{$0.getIntegerValueField(.keyboardEventKeycode)}==[124,124,55,0,0,55],"native commit precedes complete Command-A press/release")
 check(nativeRecipe.last!.flags.isEmpty && Set(nativeRecipe.map{$0.getIntegerValueField(.eventSourceStateID)}).count==1,"native selection uses one private state and releases Command")
-// Deferred editor acknowledgment must yield, never repost or mistake the old
+// Deferred source-switch acknowledgment must yield, never repost or mistake the old
 // full selection for completion of a newly posted cursor/select-all sequence.
 do {
  let f=Fixture();var time=0.0,posts=0
@@ -143,7 +143,7 @@ do {
  func poll()->OSStatus{f.owner.commitSelection(field:f.element,text:"알트탭",range:NSRange(location:0,length:3),asynchronous:true)}
  check(poll()==AXError.cannotComplete.rawValue,"select-all yields after commit")
  time=0.08
- check(poll()==AXError.cannotComplete.rawValue && cursorPosts==1 && selectPosts==0,"stale full selection is not acknowledgment")
+ check(poll()==AXError.cannotComplete.rawValue && cursorPosts==2 && selectPosts==0,"stale full-document selection permits one idempotent Right retry, never acknowledgment")
  f.selection=CFRange(location:3,length:0)
  check(poll()==AXError.cannotComplete.rawValue && selectPosts==1,"select-all posted only after cursor acknowledgment")
  check(poll()==AXError.cannotComplete.rawValue && selectPosts==1,"wait for actual full selection without duplicate shortcut")
@@ -168,5 +168,55 @@ for reason in ["focus","text","source","permission","timeout"] {
  }
  check(poll() == -50,"select-all rejects changed \(reason)")
  check(cursorPosts==1 && selectPosts==0 && f.selectedTargets.isEmpty && f.writes.isEmpty,"no delayed shortcut or source switch after \(reason)")
+}
+// The original native Command-A may reselect after Right already committed.
+do {
+ let f=Fixture();var time=0.0,cursorPosts=0,selectPosts=0
+ f.owner.now={time};f.owner.postCommit={_,key in check(key==124,"retry remains Right");cursorPosts+=1;f.selection=CFRange(location:3,length:0);return true}
+ f.owner.postSelectAll={_ in selectPosts+=1;f.selection=CFRange(location:0,length:3);return true}
+ func poll()->OSStatus{f.owner.commitSelection(field:f.element,text:f.value,range:NSRange(location:0,length:3),asynchronous:true)}
+ check(poll()==AXError.cannotComplete.rawValue && cursorPosts==1,"first Right processed")
+ f.selection=CFRange(location:0,length:3) // original native Command-A arrives late
+ time=0.02;check(poll()==AXError.cannotComplete.rawValue && cursorPosts==1,"no early retry")
+ time=0.04;check(poll()==AXError.cannotComplete.rawValue && cursorPosts==2 && selectPosts==0,"late original select-all followed by one bounded idempotent Right")
+ time=0.06;check(poll()==AXError.cannotComplete.rawValue && selectPosts==1,"native selection only after actual end cursor")
+ time=0.08;check(poll()==noErr && cursorPosts==2 && selectPosts==1 && f.selectedTargets.isEmpty,"same full selection verified, no source change or extra shortcut")
+}
+for mode in ["partial","unchanged","focus","text","source","permission","timeout","unreadable","during-recheck-source","during-recheck-timeout"] {
+ let f=Fixture();var time=0.0,posts=0
+ f.owner.now={time};f.owner.postCommit={_,_ in posts+=1;return true}
+ func poll()->OSStatus{f.owner.commitSelection(field:f.element,text:"알트탭",range:NSRange(location:0,length:3),asynchronous:true)}
+ _=poll();time=0.04
+ switch mode {
+ case "partial":f.selection=CFRange(location:1,length:1)
+ case "focus":f.owner.focus={f.other}
+ case "text":f.value="changed"
+ case "source":f.source="other"
+ case "permission":f.owner.allowed={false}
+ case "timeout":time=0.31
+ case "unreadable":f.owner.range={_ in nil}
+ case "during-recheck-source":var reads=0;f.owner.text={_ in reads+=1;if reads==2{f.source="other"};return f.value}
+ case "during-recheck-timeout":var reads=0;f.owner.text={_ in reads+=1;if reads==2{time=0.31};return f.value}
+ default:break
+ }
+ _=poll()
+ check(posts==(mode=="unchanged" ? 2:1),"no retry after unsafe/partial/transient \(mode)")
+ if mode=="unchanged" {
+  time=0.10;_=poll();check(posts==2,"only one full-document retry")
+  time=0.31;check(poll() == -50 && posts==2,"retry never extends original deadline")
+ }
+ check(f.selectedTargets.isEmpty && f.writes.isEmpty,"no source change, text write or guessed selection after \(mode)")
+}
+// Canonical String equality cannot prove unchanged UTF-16 document bounds.
+for original in ["알트탭","e\u{301}\u{323}"] {
+ let f=Fixture();var time=0.0,posts=0
+ f.value=original;f.selection=CFRange(location:0,length:original.utf16.count)
+ f.owner.now={time};f.owner.postCommit={_,_ in posts+=1;return true}
+ func poll()->OSStatus{f.owner.commitSelection(field:f.element,text:original,range:NSRange(location:0,length:original.utf16.count),asynchronous:true)}
+ _=poll();time=0.04
+ f.value=original=="알트탭" ? original.decomposedStringWithCanonicalMapping:"e\u{323}\u{301}"
+ check(f.value==original && !f.value.utf16.elementsEqual(original.utf16),"representation-only change is distinct from UTF16 identity")
+ check(poll()==AXError.cannotComplete.rawValue && posts==1,"no additional cursor key against changed UTF16 body, including equal-length canonical reorder")
+ check(f.selectedTargets.isEmpty && f.writes.isEmpty,"representation change does not edit or switch")
 }
 print("PASS: selection-preserving source switch \(checks) checks")

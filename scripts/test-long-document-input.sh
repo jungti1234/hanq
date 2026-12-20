@@ -36,6 +36,7 @@ printf '%s\n' "$!" > "$output/source-control-pid.txt"
 python3 Tests/LongDocumentInput/fixture_cache.py wait-ready "$stage"
 "$stage/sender" "$stage" > "$output/sender.log" 2>&1 &
 sender=$!
+printf '%s\n' "$sender" > "$output/sender-pid.txt"
 trap 'touch "$stage/quit"; kill "$sender" 2>/dev/null || true; wait "$sender" 2>/dev/null || true' EXIT
 open -n "$app" --args "$stage"
 status=0

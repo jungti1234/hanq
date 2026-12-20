@@ -5,15 +5,17 @@ import Carbon
 /// deactivates the IME. Collapse the selection for that commit, then restore it.
 /// Commit through the editor's cursor key path; never rewrite text or guess a marked range.
 final class SelectionPreservingSourceSwitch {
-    enum Stage: String {
+    enum Stage: String, CaseIterable {
         case begin, unsupportedSource, permission, missingFocus, unsupportedField
         case missingText, missingSelection, emptySelection, invalidSelection, deadline
         case changedSource, changedContext, collapseFailed, collapsed, switched
         case restoreSkipped, restored, restoreFailed, commitPosted, commitUnconfirmed
+        case nativeRightPosted,nativeLeftPosted,nativeSelectAllPosted,selectAllVerified,sourceUnavailable
     }
     private let commitSource=CGEventSource(stateID:.privateState)
     var postCommit: (AXUIElement,CGKeyCode) -> Bool = { _,_ in false }
     var trace: (Stage) -> Void = { _ in }
+    var didPostCommit:(CGKeyCode,pid_t)->Void = {_,_ in}
     private let system = AXUIElementCreateSystemWide()
     var currentSource: () -> String = InputSourceAccess.currentID
     var selectSource: (String) -> OSStatus = InputSourceAccess.select
@@ -54,6 +56,8 @@ final class SelectionPreservingSourceSwitch {
                 event.flags=[];event.setIntegerValueField(.eventSourceUserData,value:0x48414E514155544F)
                 event.postToPid(pid)
             }
+            self?.didPostCommit(key,pid)
+            self?.trace(key==124 ? .nativeRightPosted:.nativeLeftPosted)
             return true
         }
         postCommitAndSelectAll = { [weak self] field in
@@ -68,6 +72,7 @@ final class SelectionPreservingSourceSwitch {
             var pid:pid_t=0
             guard AXUIElementGetPid(field,&pid) == .success,pid>0 else{return false}
             for event in events.dropFirst(2){event.postToPid(pid)}
+            self?.trace(.nativeSelectAllPosted)
             return true
         }
         // Bound each AX request in both the asynchronous barrier path and the
@@ -119,7 +124,9 @@ final class SelectionPreservingSourceSwitch {
     /// composition commit, rather than racing an AX selection with the IME.
     func commitSelection(field:AXUIElement,text expectedText:String,range expectedRange:NSRange,asynchronous:Bool=false)->OSStatus {
         if pendingSelectAll != nil{return resumeSelectAll(field:field,text:expectedText,range:expectedRange)}
-        guard !expectedText.isEmpty,currentSource().hasPrefix("com.apple.inputmethod.Korean.") else{return noErr}
+        guard !expectedText.isEmpty else{return noErr}
+        let observedSource=currentSource()
+        guard observedSource.hasPrefix("com.apple.inputmethod.Korean.") else{trace(observedSource=="unknown" ? .sourceUnavailable:.unsupportedSource);return noErr}
         guard allowed() else{return -50}
         guard let current=focus() else{return AXError.cannotComplete.rawValue}
         guard CFEqual(current,field),editable(field),expectedRange==NSRange(location:0,length:expectedText.utf16.count) else{return -50}
@@ -127,7 +134,7 @@ final class SelectionPreservingSourceSwitch {
         guard value==expectedText else{return -50}
         if asynchronous {
             guard postCommit(field,124) else{return -50}
-            pendingSelectAll=PendingSelectAll(field:field,text:expectedText,source:currentSource(),deadline:now()+0.30,selectionPosted:false)
+            pendingSelectAll=PendingSelectAll(field:field,text:expectedText,source:currentSource(),deadline:now()+0.30,cursorRetryAt:now()+0.04,cursorRetried:false,selectionPosted:false)
             trace(.commitPosted);return AXError.cannotComplete.rawValue
         }
         guard postCommitAndSelectAll(field) else{return -50}
@@ -138,6 +145,8 @@ final class SelectionPreservingSourceSwitch {
         let text:String
         let source:String
         let deadline:Double
+        let cursorRetryAt:Double
+        var cursorRetried:Bool
         var selectionPosted:Bool
     }
     private var pendingSelectAll:PendingSelectAll?
@@ -153,13 +162,36 @@ final class SelectionPreservingSourceSwitch {
         guard let value=text(field),let selected=range(field) else{return AXError.cannotComplete.rawValue}
         guard value==pending.text else{return stop(.changedContext)}
         if !pending.selectionPosted {
-            guard Self.equal(selected,CFRange(location:pending.text.utf16.count,length:0)) else{return AXError.cannotComplete.rawValue}
+            let end=CFRange(location:pending.text.utf16.count,length:0)
+            if !Self.equal(selected,end) {
+                // The original Command-A can arrive after our per-process Right,
+                // restoring the full selection before an AX poll sees the end.
+                // Only full-document selection makes a second Right idempotent:
+                // both deliveries end at the same document boundary. Never retry
+                // a partial selection or extend the original confirmation deadline.
+                let full=CFRange(location:0,length:pending.text.utf16.count)
+                if !pending.cursorRetried,Self.equal(selected,full),value.utf16.elementsEqual(pending.text.utf16),now()>=pending.cursorRetryAt {
+                    guard allowed(),currentSource()==pending.source else{return stop(.changedContext)}
+                    guard now()<pending.deadline else{return stop(.commitUnconfirmed)}
+                    guard let fresh=focus() else{return AXError.cannotComplete.rawValue}
+                    guard CFEqual(fresh,pending.field) else{return stop(.changedContext)}
+                    guard let freshText=text(fresh),let freshRange=range(fresh) else{return AXError.cannotComplete.rawValue}
+                    guard freshText.utf16.elementsEqual(pending.text.utf16) else{return stop(.changedContext)}
+                    guard Self.equal(freshRange,full) else{return AXError.cannotComplete.rawValue}
+                    guard allowed(),currentSource()==pending.source else{return stop(.changedContext)}
+                    guard now()<pending.deadline else{return stop(.commitUnconfirmed)}
+                    guard postCommit(fresh,124) else{return stop(.collapseFailed)}
+                    pending.cursorRetried=true;pendingSelectAll=pending
+                    trace(.commitPosted)
+                }
+                return AXError.cannotComplete.rawValue
+            }
             guard postSelectAll(field) else{return stop(.collapseFailed)}
             pending.selectionPosted=true;pendingSelectAll=pending
             return AXError.cannotComplete.rawValue
         }
         guard Self.equal(selected,CFRange(location:0,length:pending.text.utf16.count)) else{return AXError.cannotComplete.rawValue}
-        pendingSelectAll=nil;return noErr
+        pendingSelectAll=nil;trace(.selectAllVerified);return noErr
     }
     private struct PendingSwitch {
         let field:AXUIElement

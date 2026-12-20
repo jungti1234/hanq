@@ -1,5 +1,9 @@
 import AppKit
 import Carbon
+// Test-only opt-in: exercise the unchanged engine with live numeric probes.
+if CommandLine.arguments.contains("--test-basic-monitor-enabled") {
+    precondition(BasicMonitorMetrics.shared.start())
+}
 // CLI regression failures must not trigger macOS crash-report dialogs.
 func probeTestCheck(_ condition:@autoclosure ()->Bool,_ message:@autoclosure ()->String="",file:StaticString=#fileID,line:UInt=#line){
     guard condition() else{
@@ -69,6 +73,8 @@ if ProcessInfo.processInfo.arguments.contains("--test-recovery-start") {
     print("PASS: product privacy, idempotent stop preserves queue without replay, concurrent edits excluded")
 } else if ProcessInfo.processInfo.arguments.contains("--test-delivery-progress") {
     runDeliveryProgressTests()
+} else if ProcessInfo.processInfo.arguments.contains("--test-final-read") {
+    runFinalReadTests()
 } else if ProcessInfo.processInfo.arguments.contains("--test-editor-coordinates") {
     runEditorCoordinateTests()
 } else if ProcessInfo.processInfo.arguments.contains("--test-web-spaces") {
@@ -419,14 +425,17 @@ if ProcessInfo.processInfo.arguments.contains("--test-recovery-start") {
 } else if ProcessInfo.processInfo.arguments.contains("--test-snapshot-retry") {
     let field=AXUIElementCreateApplication(12345),other=AXUIElementCreateApplication(12346)
     for stage in ["pre_edit", "selection"] {
-        for mode in ["resume","changed","timeout","secure"] {
+        for mode in ["resume","changed","timeout","secure","foreign"] {
             let probe=MismatchRecoveryEngine();let began=ProcessInfo.processInfo.systemUptime
             var text="d",selection=NSRange(location:stage=="selection" ? 0:1,length:stage=="selection" ? 1:0),posts:[Int64]=[]
             var candidate=MismatchRecoveryPlan(before:"",caret:0);_ = candidate.append(code:2,shift:false)
             probe.enabled=true;probe.recovering=true;probe.planElement=field;probe.currentPlan=candidate
             probe.recoveryDeadline=began+1.2;probe.testSource={mismatchKoreanID}
+            var snapshotReads=0
             probe.testSnapshot={
+                snapshotReads+=1
                 if mode=="secure" {probe.unavailableReason="secure_input";return nil}
+                if mode=="foreign" {probe.unavailableReason="target_not_frontmost";return nil}
                 if mode=="timeout" || ProcessInfo.processInfo.systemUptime-began<0.4 {
                     probe.unavailableReason="focused_element_unreadable";return nil
                 }
@@ -451,6 +460,7 @@ if ProcessInfo.processInfo.arguments.contains("--test-recovery-start") {
             else {probeTestCheck(posts.isEmpty && probe.retained.count==2)}
             if mode=="timeout" {probeTestCheck(ProcessInfo.processInfo.systemUptime-began<1.1)}
             if mode=="secure" {probeTestCheck(ProcessInfo.processInfo.systemUptime-began<0.1)}
+            if mode=="foreign" {probeTestCheck(snapshotReads==1 && ProcessInfo.processInfo.systemUptime-began<0.1,"foreign focus stops immediately without retrying or replaying queued input")}
         }
     }
     print("PASS: pre-edit and selection 400ms AX outage resumes original queue exactly once; changed field, persistent outage and secure input never receive keys")

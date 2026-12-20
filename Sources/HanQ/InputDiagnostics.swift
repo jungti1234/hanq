@@ -137,6 +137,24 @@ struct InputIncidentPreferences {
     }
 }
 
+enum InputIncidentLiteralText {
+    static func same(_ a:String,_ b:String)->Bool {
+        let left=a as CFString,right=b as CFString
+        // Different UTF-16 lengths prove inequality without scanning a long
+        // common prefix. Equal lengths still require the original literal
+        // comparison, including equal-length canonical representation changes.
+        let length=CFStringGetLength(left)
+        guard length==CFStringGetLength(right) else{return false}
+        // AX strings commonly already expose UTF-16 storage. Equal bytes are
+        // a complete literal proof; avoid the slower character comparator for
+        // that common case. Unavailable storage or a mismatch keeps the exact
+        // original comparison, including canonical-order diagnostic changes.
+        if length>=256,let a=CFStringGetCharactersPtr(left),let b=CFStringGetCharactersPtr(right),
+           withExtendedLifetime((left,right),{memcmp(a,b,length*2)==0}) {return true}
+        return CFStringCompare(left,right,CFStringCompareFlags(rawValue:0)) == .compareEqualTo
+    }
+}
+
 // Fixed semantic hints, never proof of an editor's independent document model.
 // Only this value crosses the diagnostic queue. Unsupported is distinct from a
 // negative match. Raw AX strings/objects remain on the existing snapshot path.
@@ -151,7 +169,7 @@ struct InputIncidentAXEvidence:Codable,Equatable {
     var fieldRelation:Int=0 // 0 first/unknown, 1 CFEqual, 2 different
     var windowRelation:Int=0 // 0 unknown, 1 CFEqual, 2 different
     var identityEpoch:Int=0 // bounded registry eviction/generation resets cannot imply continuity
-    static func same(_ a:String,_ b:String)->Bool {CFStringCompare(a as CFString,b as CFString,CFStringCompareFlags(rawValue:0)) == .compareEqualTo}
+    static func same(_ a:String,_ b:String)->Bool {InputIncidentLiteralText.same(a,b)}
     // Unicode White_Space; format characters such as U+200B are content.
     private static let whitespace=CharacterSet(charactersIn:"\u{0009}\u{000a}\u{000b}\u{000c}\u{000d}\u{0020}\u{0085}\u{00a0}\u{1680}\u{2000}\u{2001}\u{2002}\u{2003}\u{2004}\u{2005}\u{2006}\u{2007}\u{2008}\u{2009}\u{200a}\u{2028}\u{2029}\u{202f}\u{205f}\u{3000}")
     private static let nonWhitespace=whitespace.inverted as CFCharacterSet
@@ -225,16 +243,71 @@ final class InputIncidentFieldRegistry {
 // engine, never captured by a diagnostic closure or encoded. No extra AX read,
 // content hash, cursor coordinate or raw text enters the trace. UTF-16 equality
 // detects equal-length substitutions (including canonically equivalent strings).
+// Local suffix classification only: no substring, scalar value, content hash or
+// normalization output escapes. A composable pattern is not proof of intent.
+struct InputIncidentUnicodeEvidence:Codable,Equatable {
+    let scope:Int // 1=collapsed caret suffix; 2=selection; 3=invalid range
+    let leftClipped:Bool
+    let classes:Int // syllable=1, compatibility=2, modern conjoining=4, other conjoining=8
+    let canonicalPattern:Bool
+    static func read(_ text:String,_ selection:NSRange)->Self {
+        let value=text as CFString,n=CFStringGetLength(value)
+        guard selection.location>=0,selection.location<=n,selection.length>=0,selection.length<=n-selection.location else{return .init(scope:3,leftClipped:false,classes:0,canonicalPattern:false)}
+        guard selection.length==0 else{return .init(scope:2,leftClipped:false,classes:0,canonicalPattern:false)}
+        let end=selection.location,start=max(0,end-32)
+        var classes=0,pattern=false,previous:UInt16=0
+        for i in start..<end {
+            let c=CFStringGetCharacterAtIndex(value,i)
+            switch c {
+            case 0xAC00...0xD7A3:classes |= 1
+            case 0x3130...0x318F:classes |= 2
+            case 0x1100...0x1112,0x1161...0x1175,0x11A8...0x11C2:classes |= 4
+            case 0x1100...0x11FF,0xA960...0xA97F,0xD7B0...0xD7FF:classes |= 8
+            default:break
+            }
+            if (0x1100...0x1112).contains(previous) && (0x1161...0x1175).contains(c) ||
+                (0xAC00...0xD7A3).contains(previous) && (Int(previous)-0xAC00)%28==0 && (0x11A8...0x11C2).contains(c){pattern=true}
+            previous=c
+        }
+        return .init(scope:1,leftClipped:start>0,classes:classes,canonicalPattern:pattern)
+    }
+}
+
+// Runs only from the existing source observer, never an input callback. No new
+// timer, AX read, client activation or source selection. Raw IDs stay here.
+struct InputIncidentPreparationProbe {
+    private var generation:Int32=0,source:String?
+    private var last = -Double.infinity,changedAt = -Double.infinity
+    static func kind(_ id:String?)->Int {
+        guard let id else{return 0}
+        let sources=["2SetKorean","3SetKorean","390Sebulshik","GongjinCheongRomaja","HNCRomaja"]
+        let layouts=["2SetHangul","3SetHangul","390Hangul","GJCRomaja","HNCRomaja"]
+        for i in sources.indices where id=="com.apple.inputmethod.Korean."+sources[i] || id=="com.apple.keylayout."+layouts[i]{return i+1}
+        return id.hasPrefix("com.apple.keylayout.") ? 6:(id=="unknown" ? 0:7)
+    }
+    mutating func observe(selected:String,generation:Int32,time:Double,secure:Bool,read:()->(String?,String?,String))->InputIncidentTrace.PreparationEvidence? {
+        guard generation>0,!secure else{self=Self();return nil}
+        if self.generation != generation{self=Self();self.generation=generation}
+        if source != selected{source=selected;changedAt=time}
+        let interval=time-changedAt<=1 ? 0.19:1.0
+        guard time-last>=interval else{return nil}
+        last=time
+        let began=DispatchTime.now().uptimeNanoseconds
+        let (layout,override,after)=read()
+        let micros=Int(min((DispatchTime.now().uptimeNanoseconds-began)/1000,60_000_000))
+        return .init(layout:Self.kind(layout),override:Self.kind(override),selectedAfter:Self.kind(after),coherent:selected==after,queryMicros:micros,queryClipped:micros==60_000_000,clientState:0)
+    }
+}
+
 struct InputIncidentShapeProbe {
     private var text:String?,selection:NSRange?,field:UInt?,generation:Int32=0
     private var sample=0
     private var valueClass=0,priorWindow=0,priorEpoch=0,caretPrecedingClass=0
+    private var unicode:InputIncidentUnicodeEvidence?
     private static func sameContent(_ a:String,_ b:String)->Bool {
-        // Literal CF comparison handles native and AX/NSString-backed storage
-        // without a per-code-unit Swift loop or a diagnostic content hash.
-        CFStringCompare(a as CFString,b as CFString,CFStringCompareFlags(rawValue:0)) == .compareEqualTo
+        InputIncidentLiteralText.same(a,b)
     }
-    mutating func reset(){text=nil;selection=nil;field=nil;generation=0;sample=0;valueClass=0;priorWindow=0;priorEpoch=0;caretPrecedingClass=0}
+    mutating func reset(){text=nil;selection=nil;field=nil;generation=0;sample=0;valueClass=0;priorWindow=0;priorEpoch=0;caretPrecedingClass=0;unicode=nil}
     // One UTF-16 unit from the already verified snapshot; never exports a character.
     static func precedingClass(_ text:String,_ selection:NSRange)->Int {
         guard selection.length==0,selection.location>0,selection.location<=text.utf16.count else{return 0}
@@ -278,9 +351,9 @@ struct InputIncidentShapeProbe {
             evidence!.windowRelation=priorWindow==0 || window==0 ? 0:(priorWindow==window ? 1:2)
             priorWindow=window
         }
-        if !known || content || cursor{caretPrecedingClass=Self.precedingClass(text,selection)}
+        if !known || content || cursor{caretPrecedingClass=Self.precedingClass(text,selection);unicode=InputIncidentUnicodeEvidence.read(text,selection)}
         sample+=1;self.text=text;self.selection=selection;field=identity
-        return .init(sample:sample,known:known,content:content,selection:cursor,ax:evidence,caretPrecedingClass:caretPrecedingClass,selectionMotion:motion)
+        return .init(sample:sample,known:known,content:content,selection:cursor,ax:evidence,caretPrecedingClass:caretPrecedingClass,unicode:unicode,selectionMotion:motion)
     }
 }
 
@@ -389,12 +462,17 @@ final class InputIncidentTrace {
         var processed=0,contended=0,totalLockWaitMicros=0,maxLockWaitMicros=0,maxQueueMicros=0,clipped=0
     }
     enum SourceEvidenceAction:Int {case observed=1,requested,committed,deferred,resumed,rejected,romanSkipped}
+    struct PreparationEvidence:Codable {
+        let layout:Int;let override:Int;let selectedAfter:Int;let coherent:Bool
+        let queryMicros:Int;let queryClipped:Bool;let clientState:Int // 0=external client unavailable, never "ready"
+    }
     struct SourceEvidence:Codable {
         let selected:Int;let confirmed:Int;let target:Int
         let observedAtMilliseconds:Int;let targetEventMilliseconds:Int?;let ageClipped:Bool
         let confirmedAtMilliseconds:Int?;let targetAtMilliseconds:Int?
         let confirmedAgeMicros:Int?;let targetAgeMicros:Int?
         let committed:Bool;let deferred:Bool;let candidatePreserved:Bool;let historyPreserved:Bool
+        var preparation:PreparationEvidence?=nil
     }
     // Wall bounds and same-thread CPU only. Never stores a thread ID or event payload.
     struct WorkEvidence:Codable {
@@ -432,7 +510,7 @@ final class InputIncidentTrace {
         }
         return workEvidence(began:span.began,ended:ended,cpuState:state,cpuMicros:value)
     }
-    struct ShapeChange {let sample:Int;let known:Bool;let content:Bool;let selection:Bool;var ax:InputIncidentAXEvidence?=nil;var caretPrecedingClass:Int?=nil;var selectionMotion:Int?=nil}
+    struct ShapeChange {let sample:Int;let known:Bool;let content:Bool;let selection:Bool;var ax:InputIncidentAXEvidence?=nil;var caretPrecedingClass:Int?=nil;var unicode:InputIncidentUnicodeEvidence?=nil;var selectionMotion:Int?=nil}
     struct ShapeEvidence:Codable {
         // phase 1=new baseline, 2=checkpoint/current capture, 3=closed span.
         let phase:Int;let comparisonKnown:Bool;let contentChanged:Bool;let selectionChanged:Bool
@@ -441,7 +519,8 @@ final class InputIncidentTrace {
         var baselineSequence:Int
         var ax:InputIncidentAXEvidence?=nil
         var caretPrecedingClass:Int?=nil
-        var selectionMotion:Int?=nil
+        var unicode:InputIncidentUnicodeEvidence?=nil
+        var selectionMotion:Int?=nil // 0 unknown, 1 same, 2 backward, 3 forward, 4 selected, 5 collapsed, 6 changed selection, 7 invalid range
     }
     struct ShapePoint:Codable {let field:Int;let count:Int;let selected:Bool;var evidence:ShapeEvidence}
     struct ShapeBaseline:Codable {let lane:Lane;let active:Bool;let current:ShapePoint;let previous:ShapePoint?}
@@ -1041,7 +1120,7 @@ final class InputIncidentTrace {
         }
     }
     private func shapeEvidence(_ value:ShapeEvidence,phase:Int)->ShapeEvidence {
-        ShapeEvidence(phase:phase,comparisonKnown:value.comparisonKnown,contentChanged:value.contentChanged,selectionChanged:value.selectionChanged,editingChanged:value.editingChanged,gap:value.gap,editing:value.editing,firstMilliseconds:value.firstMilliseconds,lastMilliseconds:value.lastMilliseconds,observations:value.observations,coalesced:value.coalesced,baselineSequence:value.baselineSequence,ax:value.ax,caretPrecedingClass:value.caretPrecedingClass,selectionMotion:value.selectionMotion)
+        ShapeEvidence(phase:phase,comparisonKnown:value.comparisonKnown,contentChanged:value.contentChanged,selectionChanged:value.selectionChanged,editingChanged:value.editingChanged,gap:value.gap,editing:value.editing,firstMilliseconds:value.firstMilliseconds,lastMilliseconds:value.lastMilliseconds,observations:value.observations,coalesced:value.coalesced,baselineSequence:value.baselineSequence,ax:value.ax,caretPrecedingClass:value.caretPrecedingClass,unicode:value.unicode,selectionMotion:value.selectionMotion)
     }
     private func appendShape(_ lane:Lane,_ point:ShapePoint,phase:Int,time:Double,timing:DecisionTiming?=nil){
         append(lane,.shape,observedAt:time,observationTiming:timing,count:point.count,selected:point.selected,field:point.field)
@@ -1063,14 +1142,14 @@ final class InputIncidentTrace {
                 return value.known && previous==nil
             } ?? false
             let known=sameField && change?.known==true && !gap
-            let changed = !sameField || previous?.count != count || previous?.selected != selected || previous?.editing != editing || change?.content==true || change?.selection==true || gap || previous?.point.evidence.ax != change?.ax
+            let changed = !sameField || previous?.count != count || previous?.selected != selected || previous?.editing != editing || change?.content==true || change?.selection==true || gap || previous?.point.evidence.ax != change?.ax || previous?.point.evidence.unicode != change?.unicode
             let ms=Int(max(0,time-origin)*1000)
             if changed {
                 // Close suppressed intervals before starting the new baseline.
                 if let previous,previous.active,previous.point.evidence.observations>previous.reportedObservations {
                     appendShape(lane,previous.point,phase:3,time:origin+Double(previous.point.evidence.lastMilliseconds)/1000)
                 }
-                let evidence=ShapeEvidence(phase:1,comparisonKnown:known,contentChanged:known && change?.content==true,selectionChanged:known && change?.selection==true,editingChanged:sameField && previous?.editing != editing,gap:gap,editing:editing,firstMilliseconds:ms,lastMilliseconds:ms,observations:1,coalesced:0,baselineSequence:sequence+1,ax:change?.ax,caretPrecedingClass:change?.caretPrecedingClass,selectionMotion:change?.selectionMotion.map{known ? $0:0})
+                let evidence=ShapeEvidence(phase:1,comparisonKnown:known,contentChanged:known && change?.content==true,selectionChanged:known && change?.selection==true,editingChanged:sameField && previous?.editing != editing,gap:gap,editing:editing,firstMilliseconds:ms,lastMilliseconds:ms,observations:1,coalesced:0,baselineSequence:sequence+1,ax:change?.ax,caretPrecedingClass:change?.caretPrecedingClass,unicode:change?.unicode,selectionMotion:change?.selectionMotion.map{known ? $0:0})
                 let point=ShapePoint(field:fields[identity]!,count:count,selected:selected,evidence:evidence)
                 appendShape(lane,point,phase:1,time:time,timing:timing)
                 shapes[lane]=Shape(field:identity,count:count,selected:selected,editing:editing,active:true,sample:change?.sample,point:point,previous:previous.map{value in var point=value.point;point.evidence=shapeEvidence(point.evidence,phase:3);return point},checkpointAt:time,reportedObservations:1)
@@ -1867,4 +1946,112 @@ final class DiagnosticLogStore {
         return .saved
     }
 
+}
+
+// Separate, explicitly requested investigation. Never records characters,
+// keycodes, text, AX objects, source IDs, clipboard or raw process identities.
+// All wall timestamps use Foundation uptime. Thread CPU is same-thread only;
+// wall minus CPU includes scheduling and IPC, never pure server latency.
+final class InputWorkProbe {
+    enum Site:Int {case mainCallback=1,onsetSnapshot,mismatchSnapshot,workerRead,sourceStage,commitPost}
+    struct Span {let site:Site,began:Double,cpu:UInt64?,thread:pthread_t,main:Bool,eventType:Int,timestamp:UInt64,tag:Int64}
+    struct Record:Codable {
+        let site:Int,began:Double,ended:Double,main:Bool,eventType:Int,timestamp:UInt64,tag:Int64
+        let cpuNanos:UInt64?,threadChanged:Bool,clockInvalid:Bool,cpuInvalid:Bool,cpuExceedsWall:Bool
+        let stage:Int,direction:Int,ownerMatch:Int
+    }
+    static let shared:InputWorkProbe = {
+        let args=CommandLine.arguments
+        guard let i=args.firstIndex(of:"--profile-input-work"),i+1<args.count else{return InputWorkProbe(enabled:false)}
+        let output=URL(fileURLWithPath:args[i+1])
+        let parent=output.deletingLastPathComponent()
+        var st=stat()
+        guard output.path.hasPrefix("/private/tmp/hanq-"),lstat(parent.path,&st)==0,
+              st.st_mode & S_IFMT == S_IFDIR,st.st_uid==getuid(),st.st_mode & 0o077==0,
+              !FileManager.default.fileExists(atPath:output.path) else{return InputWorkProbe(enabled:false)}
+        return InputWorkProbe(enabled:true,output:output,onlyLeft:args.contains("--profile-selection-left"))
+    }()
+    private let configured:Bool,output:URL?,capacity:Int,onlyLeft:Bool
+    var capturesStages:Bool {configured && !onlyLeft}
+    private let wall:()->Double,cpu:()->UInt64?
+    private let gate=UnsafeMutablePointer<Int32>.allocate(capacity:1)
+    private let expectedOwner=UnsafeMutablePointer<Int32>.allocate(capacity:1)
+    private let started=UnsafeMutablePointer<Int64>.allocate(capacity:1),ended=UnsafeMutablePointer<Int64>.allocate(capacity:1),lost=UnsafeMutablePointer<Int64>.allocate(capacity:1)
+    private let lock=NSLock()
+    private var records:[Record]=[]
+    private var ownerTimer:DispatchSourceTimer?
+    init(enabled:Bool,output:URL?=nil,capacity:Int=32768,onlyLeft:Bool=false,wall:@escaping()->Double={ProcessInfo.processInfo.systemUptime},cpu:@escaping()->UInt64?=InputWorkProbe.threadCPU) {
+        configured=enabled;self.onlyLeft=onlyLeft;self.output=output;self.capacity=max(1,min(capacity,32768));self.wall=wall;self.cpu=cpu
+        gate.initialize(to:0);expectedOwner.initialize(to:0);started.initialize(to:0);ended.initialize(to:0);lost.initialize(to:0)
+        if enabled{records.reserveCapacity(self.capacity)}
+    }
+    deinit{ownerTimer?.cancel();gate.deallocate();expectedOwner.deallocate();started.deallocate();ended.deallocate();lost.deallocate()}
+    static func threadCPU()->UInt64? {
+        var t=timespec();guard clock_gettime(CLOCK_THREAD_CPUTIME_ID,&t)==0,t.tv_sec>=0,t.tv_nsec>=0 else{return nil}
+        return UInt64(t.tv_sec)*1_000_000_000+UInt64(t.tv_nsec)
+    }
+    func start() {
+        guard configured,OSAtomicCompareAndSwap32Barrier(0,1,gate),let output else{return}
+        let source=DispatchSource.makeTimerSource(queue:DispatchQueue(label:"hanq.input.work.owner",qos:.utility))
+        source.schedule(deadline:.now(),repeating:.milliseconds(50))
+        source.setEventHandler{[weak self] in
+            guard let self else{return}
+            let path=output.deletingLastPathComponent().appendingPathComponent("expected-owner.json")
+            var st=stat()
+            guard lstat(path.path,&st)==0,st.st_mode & S_IFMT == S_IFREG,st.st_uid==getuid(),st.st_mode & 0o077==0,st.st_size>0,st.st_size<=1024,
+                  let data=try? Data(contentsOf:path),let value=try? JSONSerialization.jsonObject(with:data) as? [String:Int],
+                  let pid=value["pid"],pid>0,pid<=Int(Int32.max) else{return}
+            _ = OSAtomicCompareAndSwap32Barrier(0,Int32(pid),self.expectedOwner)
+            self.ownerTimer?.cancel()
+        }
+        ownerTimer=source;source.resume()
+    }
+    private var active:Bool {OSAtomicAdd32Barrier(0,gate)==1}
+    func begin(_ site:Site,eventType:Int=0,timestamp:UInt64=0,tag:Int64=0)->Span? {
+        guard configured,!onlyLeft,active else{return nil}
+        let began=wall(),value=cpu();OSAtomicIncrement64Barrier(started)
+        return Span(site:site,began:began,cpu:value,thread:pthread_self(),main:Thread.isMainThread,eventType:eventType,timestamp:timestamp,tag:tag)
+    }
+    func callback(_ type:CGEventType,_ event:CGEvent)->Span? {
+        guard configured,!onlyLeft,active else{return nil}
+        return begin(.mainCallback,eventType:Int(type.rawValue),timestamp:event.timestamp,tag:event.getIntegerValueField(.eventSourceUserData))
+    }
+    func end(_ span:Span?) {
+        guard let span else{return};defer{OSAtomicIncrement64Barrier(ended)}
+        let cpuEnd=cpu(),end=wall(),same=pthread_equal(span.thread,pthread_self()) != 0
+        let value:UInt64? = same ? span.cpu.flatMap{before in cpuEnd.flatMap{after in after>=before ? after-before:nil}}:nil
+        let invalid = !span.began.isFinite || !end.isFinite || end<span.began
+        let exceeds=value.map{!invalid && Double($0)/1e9>end-span.began} ?? false
+        append(Record(site:span.site.rawValue,began:span.began,ended:end,main:span.main,eventType:span.eventType,timestamp:span.timestamp,tag:span.tag,cpuNanos:value,threadChanged:!same,clockInvalid:invalid,cpuInvalid:value==nil,cpuExceedsWall:exceeds,stage:0,direction:0,ownerMatch:0))
+    }
+    func stage(_ value:Int) {
+        guard capturesStages,active,(1...64).contains(value) else{return};let time=wall()
+        append(Record(site:Site.sourceStage.rawValue,began:time,ended:time,main:Thread.isMainThread,eventType:0,timestamp:0,tag:0,cpuNanos:nil,threadChanged:false,clockInvalid:!time.isFinite,cpuInvalid:false,cpuExceedsWall:false,stage:value,direction:0,ownerMatch:0))
+    }
+    func commit(key:CGKeyCode,owner:pid_t) {
+        guard configured,(!onlyLeft || key==123),active else{return};let time=wall(),expected=OSAtomicAdd32Barrier(0,expectedOwner)
+        append(Record(site:Site.commitPost.rawValue,began:time,ended:time,main:Thread.isMainThread,eventType:0,timestamp:0,tag:0,cpuNanos:nil,threadChanged:false,clockInvalid:!time.isFinite,cpuInvalid:false,cpuExceedsWall:false,stage:0,direction:key==123 ? 1:key==124 ? 2:0,ownerMatch:expected==0 ? 0:expected==owner ? 1:2))
+    }
+    private func append(_ record:Record) {
+        guard record.began.isFinite,record.ended.isFinite,active,lock.try() else{OSAtomicIncrement64Barrier(lost);return};defer{lock.unlock()}
+        guard records.count<capacity else{OSAtomicIncrement64Barrier(lost);return};records.append(record)
+    }
+    var accounting:(started:Int64,ended:Int64,lost:Int64) {(OSAtomicAdd64Barrier(0,started),OSAtomicAdd64Barrier(0,ended),OSAtomicAdd64Barrier(0,lost))}
+    func snapshot()->[Record] {lock.lock();defer{lock.unlock()};return records}
+    func stopAndWrite() {
+        guard OSAtomicCompareAndSwap32Barrier(1,0,gate) else{return};ownerTimer?.cancel()
+        guard let output else{return}
+        let rows=snapshot();let data=(try? JSONEncoder().encode(rows)) ?? Data("[]".utf8)
+        let payload:[String:Any] = ["schema":1,"build":Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? "test",
+          "records":(try? JSONSerialization.jsonObject(with:data)) ?? [],"actualTextStored":false,
+          "capacity":capacity,"omitted":OSAtomicAdd64Barrier(0,lost),"started":OSAtomicAdd64Barrier(0,started),"ended":OSAtomicAdd64Barrier(0,ended),
+          "expectedOwnerConfigured":OSAtomicAdd32Barrier(0,expectedOwner)>0,"leftOnly":onlyLeft,
+          "scope":"opt-in separate profile; native Foundation uptime and same-thread CPU; inclusive nested spans; non-running includes IPC/scheduling; no actual text/keys/raw recipient IDs; output only on shutdown"]
+        guard let bytes=try? JSONSerialization.data(withJSONObject:payload,options:.sortedKeys) else{return}
+        let fd=open(output.path,O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC|O_NOFOLLOW,S_IRUSR|S_IWUSR);guard fd>=0 else{return};defer{close(fd)}
+        bytes.withUnsafeBytes{buffer in
+            guard let base=buffer.baseAddress else{return};var offset=0
+            while offset<buffer.count {let n=write(fd,base.advanced(by:offset),buffer.count-offset);if n>0{offset+=n}else if n<0 && errno==EINTR{continue}else{break}}
+        }
+    }
 }

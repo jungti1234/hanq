@@ -59,6 +59,22 @@ def describe_ax(value):
                 document_truth='unverified_AX_provider_only')
 
 
+def unicode_evidence(value):
+    if not isinstance(value,dict) or set(value)!={'scope','classes','leftClipped','canonicalPattern'} or any(type(value[k]) is not int for k in ['scope','classes']) or any(type(value[k]) is not bool for k in ['leftClipped','canonicalPattern']):raise ValueError('invalid unicode evidence')
+    if value['scope'] not in [1,2,3] or not 0<=value['classes']<=15 or (value['scope']!=1 and (value['leftClipped'] or value['classes'] or value['canonicalPattern'])) or (value['canonicalPattern'] and not value['classes']&4):raise ValueError('inconsistent unicode evidence')
+    return value
+
+def describe_unicode(value):
+    if value is None:return {'measurement':'unmeasured'}
+    unicode_evidence(value)
+    return dict(measurement='caret_suffix_only' if value['scope']==1 else 'selection_unmeasured' if value['scope']==2 else 'invalid_range_unmeasured',left_clipped=value['leftClipped'],classes=[name for bit,name in [(1,'hangul_syllable'),(2,'compatibility_jamo'),(4,'modern_conjoining_jamo'),(8,'other_conjoining_jamo')] if value['classes']&bit],canonical_composable_pattern=value['canonicalPattern'],expected_text_equivalence='unverified',ime_readiness='unverified')
+
+def preparation_evidence(value):
+    fields={'layout','override','selectedAfter','queryMicros','clientState','coherent','queryClipped'}
+    if not isinstance(value,dict) or set(value)!=fields or any(type(value[k]) is not int for k in fields-{'coherent','queryClipped'}) or any(type(value[k]) is not bool for k in ['coherent','queryClipped']):raise ValueError('invalid preparation evidence')
+    if any(not 0<=value[k]<=7 for k in ['layout','override','selectedAfter']) or not 0<=value['queryMicros']<=60_000_000 or value['clientState']!=0 or (value['queryClipped'] and value['queryMicros']!=60_000_000):raise ValueError('inconsistent preparation evidence')
+    return value
+
 SELECTION_MOTIONS={0:'unknown',1:'unchanged',2:'backward',3:'forward',4:'selection_started',5:'selection_collapsed',6:'selection_changed',7:'invalid_range'}
 
 def work_evidence(value):
@@ -92,8 +108,9 @@ def work_timelines(rows,shapes):
 def shape_evidence(value):
     flags={'comparisonKnown','contentChanged','selectionChanged','editingChanged','gap','editing'}
     numbers={'phase','firstMilliseconds','lastMilliseconds','observations','coalesced','baselineSequence'}
-    if not isinstance(value,dict) or set(value)-{'ax','caretPrecedingClass','selectionMotion'}!=flags|numbers:raise ValueError('invalid shape evidence fields')
+    if not isinstance(value,dict) or set(value)-{'ax','caretPrecedingClass','unicode','selectionMotion'}!=flags|numbers:raise ValueError('invalid shape evidence fields')
     if 'selectionMotion' in value and (type(value['selectionMotion']) is not int or value['selectionMotion'] not in SELECTION_MOTIONS or (not value.get('comparisonKnown') and value['selectionMotion']!=0)):raise ValueError('invalid selection motion')
+    if 'unicode' in value:unicode_evidence(value['unicode'])
     if 'caretPrecedingClass' in value and (type(value['caretPrecedingClass']) is not int or not 0<=value['caretPrecedingClass']<=5):raise ValueError('invalid caret class')
     if any(type(value[k]) is not bool for k in flags) or any(type(value[k]) is not int for k in numbers):raise ValueError('invalid shape evidence types')
     if value['phase'] not in [1,2,3] or not 0<=value['firstMilliseconds']<=value['lastMilliseconds']<=9_000_000_000_000_000 or not 0<=value['coalesced']<value['observations'] or value['baselineSequence']<=0:raise ValueError('invalid shape span')
@@ -121,9 +138,12 @@ def shape_baselines(values):
 
 
 def source_evidence(value):
+    if isinstance(value,dict) and 'preparation' in value:
+        p=preparation_evidence(value['preparation'])
+        if p['coherent'] and p['selectedAfter']!=value.get('selected'):raise ValueError('inconsistent coherent source')
     required={'selected','confirmed','target','committed','deferred','candidatePreserved','historyPreserved','observedAtMilliseconds','ageClipped'}
     optional={'targetEventMilliseconds','confirmedAtMilliseconds','targetAtMilliseconds','confirmedAgeMicros','targetAgeMicros'}
-    if not isinstance(value,dict) or set(value)-optional!=required:raise ValueError('invalid source evidence fields')
+    if not isinstance(value,dict) or set(value)-optional-{'preparation'}!=required:raise ValueError('invalid source evidence fields')
     if any(type(value[k]) is not int or not 0<=value[k]<=7 for k in ['selected','confirmed','target']):raise ValueError('invalid source kind')
     if any(type(value[k]) is not bool for k in ['committed','deferred','candidatePreserved','historyPreserved','ageClipped']):raise ValueError('invalid source evidence flags')
     for key in (optional | {'observedAtMilliseconds'}) & set(value):
@@ -364,6 +384,7 @@ def summarize(data):
             if frame['kind']!=3 or frame.get('field',0)<=0 or evidence['baselineSequence']>frame['sequence'] or frame['milliseconds']!=evidence['lastMilliseconds'] or (evidence['phase']==1 and evidence['baselineSequence']!=frame['sequence']):raise ValueError('invalid shape frame')
             shape_rows.append(dict(sequence=frame['sequence'],milliseconds=frame['milliseconds'],lane=lane,field=frame['field'],count=frame['count'],selected=frame['selected'],**evidence,**({'ax_interpretation':describe_ax(evidence['ax'])} if 'ax' in evidence else {})))
             if 'selectionMotion' in evidence:shape_rows[-1]['selection_motion_name']=SELECTION_MOTIONS[evidence['selectionMotion']]
+            shape_rows[-1]['unicode_interpretation']=describe_unicode(evidence.get('unicode'))
             if 'caretPrecedingClass' in evidence:shape_rows[-1]['caret_preceding_class_name']=CARET_CLASSES[evidence['caretPrecedingClass']]
         maxima[lane]=max(maxima[lane],frame['durationMicros'])
         timing=frame.get('decisionTiming')
@@ -383,7 +404,7 @@ def summarize(data):
         if 'sourceEvidence' in frame or frame['kind']==10:
             value=source_evidence(frame.get('sourceEvidence'))
             if frame['kind']!=10 or frame['lane']!=4 or frame['edge'] not in source_actions or frame['category']!=value['selected'] or not observed or frame['event']<0 or frame['inputOrigin'] not in range(4) or any(frame.get(k,0)!=0 for k in ['durationMicros','count','field']) or frame.get('consumed',False) or frame.get('selected',False):raise ValueError('invalid source evidence frame')
-            source_evidence_rows.append(dict(sequence=frame['sequence'],milliseconds=frame['milliseconds'],event=frame['event'],action=source_actions[frame['edge']],**value))
+            source_evidence_rows.append(dict(preparation_interpretation='external_client_unavailable; TIS/layout hints only' if 'preparation' in value else 'unmeasured',sequence=frame['sequence'],milliseconds=frame['milliseconds'],event=frame['event'],action=source_actions[frame['edge']],**value))
         if frame['kind']==9:
             op=frame['category'];detail=frame['edge']
             allowed=[1,2,3,5,6,7] if op==1 else range(1,9) if op==5 else ([0]+list(range(1,8)) if frame["lane"]==4 else ([0]+list(range(8,13))+list(range(17,22)) if frame['lane']==2 else [0]+list(range(8,13)) if frame['lane'] in [1,2,3] else [0])) if op==6 else range(1,32) if op==7 else [1,2,3,4,5,6,25,26,27,28,29,30] if op==10 else [0]

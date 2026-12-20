@@ -87,6 +87,7 @@ bash scripts/test-hanja-candidates.sh
 bash scripts/test-external-keyboards.sh
 bash scripts/test-paste-shortcut.sh
 bash scripts/test-input-focus.sh
+bash scripts/test-basic-monitor-metrics.sh
 bash scripts/test-input-delivery-origin.sh
 bash scripts/test-keyboard-state-mirror.sh
 bash scripts/test-selection-source-switch.sh

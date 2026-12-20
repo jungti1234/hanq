@@ -32,6 +32,17 @@ class IncidentSummaryTests(unittest.TestCase):
         r=summary.summarize(dict(schema=1,trigger=1,frames=[dict(row,workEvidence=excessive)]))['callback_work_timelines'][0]
         self.assertTrue(r['cpu_exceeds_wall']);self.assertIsNone(r['wall_minus_thread_cpu_us'])
 
+    def test_unicode_and_preparation_privacy_types_and_scope(self):
+        u=dict(scope=1,classes=4,leftClipped=True,canonicalPattern=True)
+        self.assertEqual(summary.describe_unicode(u)['expected_text_equivalence'],'unverified')
+        self.assertEqual(summary.describe_unicode(None),{'measurement':'unmeasured'})
+        for bad in [dict(u,text='private'),dict(u,classes=True),dict(u,classes=16),dict(u,scope=0),dict(u,scope=2),dict(u,classes=2),dict(u,leftClipped=1),dict(u,canonicalPattern=1)]:
+            with self.assertRaises(ValueError):summary.unicode_evidence(bad)
+        p=dict(layout=3,override=3,selectedAfter=3,coherent=True,queryMicros=10,queryClipped=False,clientState=0)
+        self.assertEqual(summary.preparation_evidence(p),p)
+        for bad in [dict(p,text='private'),dict(p,layout=True),dict(p,override=8),dict(p,selectedAfter=-1),dict(p,coherent=1),dict(p,queryMicros=True),dict(p,queryClipped=True),dict(p,clientState=1)]:
+            with self.assertRaises(ValueError):summary.preparation_evidence(bad)
+
     def test_switch_evidence_and_hud_privacy(self):
         timing=dict(queueMicros=0,lockWaitMicros=0,contended=False,clipped=False)
         evidence=dict(observedAtMicros=20000,timestampMicros=100020000,keyClass=1)

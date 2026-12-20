@@ -7,10 +7,15 @@ struct OwnedSourceDecision {
         receiverAlive && pathMatches && bundleMatches && frontMatches && focusMatches &&
             secureOff && axTrusted && age>=0 && age<=1
     }
-    static func withFreshAXRetry(probe:()->(allowed:Bool,transientAX:Bool),pause:()->Void)->Bool {
+    static func metadataMayRetry(identified:Bool,applicationAvailable:Bool,pathAvailable:Bool,bundleAvailable:Bool,
+                                 pathMatches:Bool,bundleMatches:Bool,otherGuardsValid:Bool)->Bool {
+        identified && otherGuardsValid && (!applicationAvailable || !pathAvailable || !bundleAvailable) &&
+            (!pathAvailable || pathMatches) && (!bundleAvailable || bundleMatches)
+    }
+    static func withFreshTransientRetry(probe:()->(allowed:Bool,transient:Bool),pause:()->Void)->Bool {
         let first=probe()
         if first.allowed{return true}
-        guard first.transientAX else{return false}
+        guard first.transient else{return false}
         pause()
         // The second probe must repeat every ownership/safety/age condition.
         // No cached focus proof, extra time allowance or third attempt.
@@ -33,33 +38,45 @@ struct OwnedSourceDecision {
         }
         let original=TISCopyCurrentKeyboardInputSource()?.takeRetainedValue(),originalID=original.map(id) ?? ""
         var identity:LongProductIdentity?,receiverPID:pid_t?,enabled=Set<String>(),needsCleanup=false,seen=Set<String>()
-        var mutations=0,denied=0,focusRetries=0,probeOmitted=0
+        var mutations=0,denied=0,focusRetries=0,metadataRetries=0,probeOmitted=0,retryMetadata=false
         var failedProbes:[[String:Any]]=[],failedCommands:[[String:Any]]=[],lastProbe:[String:Any]=[:]
         func allowed(_ pid:pid_t,_ began:Double)->Bool {
-            func probe()->(allowed:Bool,transientAX:Bool){
+            func probe()->(allowed:Bool,transient:Bool){
             CFRunLoopRunInMode(.defaultMode,0.00001,false)
             let app=NSRunningApplication(processIdentifier:pid)
-            let pathMatches=app?.executableURL?.resolvingSymlinksInPath().path==executable
-            if identity==nil,pathMatches,app?.bundleIdentifier==bundle {identity=LongProductIdentity(pid:Int(pid),path:executable);receiverPID=pid}
+            let actualPath=app?.executableURL?.resolvingSymlinksInPath().path,actualBundle=app?.bundleIdentifier
+            let pathMatches=actualPath==executable
+            if identity==nil,pathMatches,actualBundle==bundle {identity=LongProductIdentity(pid:Int(pid),path:executable);receiverPID=pid}
             let trusted=AXIsProcessTrusted()
             var focusFailure=0,focusStatus:Int32=0
             let focusMatches=ownedInputFocusMatches(pid,onFailure:{focusFailure=$0;focusStatus=$1})
-            let receiverMatches=pid==receiverPID,alive=identity?.alive==true,bundleMatches=app?.bundleIdentifier==bundle
+            let receiverMatches=pid==receiverPID,alive=identity?.alive==true,bundleMatches=actualBundle==bundle
             let frontMatches=NSWorkspace.shared.frontmostApplication?.processIdentifier==pid,secureOff = !IsSecureEventInputEnabled()
             let age=ProcessInfo.processInfo.systemUptime-began
             let allOther=receiverMatches && OwnedSourceDecision.allows(receiverAlive:alive,pathMatches:pathMatches,
                 bundleMatches:bundleMatches,frontMatches:frontMatches,focusMatches:true,secureOff:secureOff,axTrusted:trusted,age:age)
             let result=allOther && focusMatches
             lastProbe=["receiverMatches":receiverMatches,"receiverAlive":alive,"pathMatches":pathMatches,
-                "bundleMatches":bundleMatches,"frontMatches":frontMatches,"focusMatches":focusMatches,
+                "bundleMatches":bundleMatches,"applicationAvailable":app != nil,"executableURLAvailable":actualPath != nil,"bundleIdentifierAvailable":actualBundle != nil,"frontMatches":frontMatches,"focusMatches":focusMatches,
                 "secureOff":secureOff,"axTrusted":trusted,"focusFailure":focusFailure,"focusAXStatus":Int(focusStatus),
                 "ageMicros":age.isFinite ? Int(max(-1_000_000,min(60_000_000,age*1_000_000))):(-1),"allowed":result]
             if !result {
                 if failedProbes.count<16{failedProbes.append(lastProbe)}else{probeOmitted+=1}
             }
-            return (result,allOther && focusFailure==5 && focusStatus==AXError.cannotComplete.rawValue)
+            // A previously identified live receiver can briefly disappear from
+            // LaunchServices. Retry missing metadata only, never a conflicting
+            // path/bundle or a failed ownership/focus/security/age proof. The
+            // second probe repeats every check against the SAME request clock.
+            let withoutMetadata=receiverMatches && focusMatches && OwnedSourceDecision.allows(receiverAlive:alive,
+                pathMatches:true,bundleMatches:true,frontMatches:frontMatches,focusMatches:true,
+                secureOff:secureOff,axTrusted:trusted,age:age)
+            let missing=OwnedSourceDecision.metadataMayRetry(identified:identity != nil,applicationAvailable:app != nil,
+                pathAvailable:actualPath != nil,bundleAvailable:actualBundle != nil,
+                pathMatches:pathMatches,bundleMatches:bundleMatches,otherGuardsValid:withoutMetadata)
+            retryMetadata=missing
+            return (result,missing || (allOther && focusFailure==5 && focusStatus==AXError.cannotComplete.rawValue))
             }
-            return OwnedSourceDecision.withFreshAXRetry(probe:probe,pause:{focusRetries+=1;Thread.sleep(forTimeInterval:0.01)})
+            return OwnedSourceDecision.withFreshTransientRetry(probe:probe,pause:{if retryMetadata{metadataRetries+=1}else{focusRetries+=1};Thread.sleep(forTimeInterval:0.01)})
         }
         let trusted=AXIsProcessTrusted()
         write("source-control-ready.json",["ax":trusted,"postsKeys":false,"pid":getpid(),"originalSource":originalID])
@@ -112,7 +129,7 @@ struct OwnedSourceDecision {
                     }
                 }
                 write("source-control-response.json",["nonce":nonce,"status":Int(status)])
-                write("source-control-status.json",["needsCleanup":needsCleanup,"mutations":mutations,"denied":denied,"postsKeys":false,"originalSource":originalID,"enabledByTest":Array(enabled).sorted(),"focusRetries":focusRetries,"lastGuardProbe":lastProbe,"failedGuardProbes":failedProbes,"guardProbesOmitted":probeOmitted,"failedCommands":failedCommands])
+                write("source-control-status.json",["needsCleanup":needsCleanup,"mutations":mutations,"denied":denied,"postsKeys":false,"originalSource":originalID,"enabledByTest":Array(enabled).sorted(),"focusRetries":focusRetries,"metadataRetries":metadataRetries,"lastGuardProbe":lastProbe,"failedGuardProbes":failedProbes,"guardProbesOmitted":probeOmitted,"failedCommands":failedCommands])
             }
             Thread.sleep(forTimeInterval:0.01)
         }

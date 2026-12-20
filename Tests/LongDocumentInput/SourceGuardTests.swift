@@ -12,6 +12,13 @@ import Carbon
                 check(allowed==(mask==127 && age>=0 && age<=1))
             }
         }
+        for mask in 0..<128 {
+            let v=(0..<7).map{mask & (1<<$0) != 0}
+            let result=OwnedSourceDecision.metadataMayRetry(identified:v[0],applicationAvailable:v[1],pathAvailable:v[2],
+                bundleAvailable:v[3],pathMatches:v[4],bundleMatches:v[5],otherGuardsValid:v[6])
+            let expected=v[0] && v[6] && (!v[1] || !v[2] || !v[3]) && (!v[2] || v[4]) && (!v[3] || v[5])
+            check(result==expected)
+        }
         let state=LongSourceState();var owned=false,operations=0
         state.mayChangeSource={owned}
         state.selectSource={_ in operations+=1;return noErr}
@@ -27,7 +34,7 @@ import Carbon
         check(!ownedInputSourceLocalFocus());check(ownedInputSourceCommand("select",longABC) != noErr)
         func retry(_ observations:[(Bool,Bool)],expected:Bool,reads:Int,waits:Int){
             var index=0,pauses=0
-            let result=OwnedSourceDecision.withFreshAXRetry(probe:{
+            let result=OwnedSourceDecision.withFreshTransientRetry(probe:{
                 let value=observations[index];index+=1;return value
             },pause:{pauses+=1})
             check(result==expected);check(index==reads);check(pauses==waits)

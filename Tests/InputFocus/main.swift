@@ -103,3 +103,5 @@ for prefix in [String(repeating:"한",count:600),String(repeating:"한",count:30
     }}
 }
 print("PASS \(checks) keyboard-focus routing and canonical text equality checks; no OS keys posted")
+
+runActiveApplicationPIDTests()

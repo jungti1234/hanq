@@ -42,16 +42,28 @@ struct RecorderDecisionWaitStats: Codable {
         maxLockWaitMicros<=totalLockWaitMicros && (contended>0 || totalLockWaitMicros==0)
     }
 }
+struct RecorderPreparationEvidence:Codable {
+    let layout,override,selectedAfter,queryMicros,clientState:Int
+    let coherent,queryClipped:Bool
+    static let keys=Set(["layout","override","selectedAfter","queryMicros","clientState","coherent","queryClipped"])
+    var valid:Bool {[layout,override,selectedAfter].allSatisfy{(0...7).contains($0)} && (0...60_000_000).contains(queryMicros) && (!queryClipped || queryMicros==60_000_000) && clientState==0}
+}
+struct RecorderUnicodeEvidence:Codable {
+    let scope,classes:Int;let leftClipped,canonicalPattern:Bool
+    static let keys=Set(["scope","classes","leftClipped","canonicalPattern"])
+    var valid:Bool {(1...3).contains(scope) && (0...15).contains(classes) && (scope==1 || (!leftClipped && classes==0 && !canonicalPattern)) && (!canonicalPattern || classes & 4 != 0)}
+}
 struct RecorderSourceEvidence:Codable {
     let selected,confirmed,target,observedAtMilliseconds:Int
     let targetEventMilliseconds:Int?
     let ageClipped:Bool
     let confirmedAtMilliseconds,targetAtMilliseconds,confirmedAgeMicros,targetAgeMicros:Int?
     let committed,deferred,candidatePreserved,historyPreserved:Bool
+    var preparation:RecorderPreparationEvidence?=nil
     static let required=Set(["selected","confirmed","target","committed","deferred","candidatePreserved","historyPreserved","observedAtMilliseconds","ageClipped"])
     static let optional=Set(["targetEventMilliseconds","confirmedAtMilliseconds","targetAtMilliseconds","confirmedAgeMicros","targetAgeMicros"])
     var valid:Bool {
-        [selected,confirmed,target].allSatisfy{(0...7).contains($0)} &&
+        (preparation?.valid ?? true) && (preparation.map{!$0.coherent || $0.selectedAfter==selected} ?? true) && [selected,confirmed,target].allSatisfy{(0...7).contains($0)} &&
         [observedAtMilliseconds,targetEventMilliseconds,confirmedAtMilliseconds,targetAtMilliseconds].allSatisfy{$0.map{(0...9_000_000_000_000_000).contains($0)} ?? true} &&
         [confirmedAgeMicros,targetAgeMicros].allSatisfy{$0.map{(0...60_000_000).contains($0)} ?? true} &&
         (confirmedAtMilliseconds==nil)==(confirmedAgeMicros==nil) && (targetAtMilliseconds==nil)==(targetAgeMicros==nil)
@@ -101,7 +113,7 @@ struct RecorderAXEvidence:Codable {
     static let keys=Set(["valueClass","placeholder","label","characterCount","representation","route","owner","window","fieldRelation","windowRelation","identityEpoch"])
     var valid:Bool {(0...5).contains(valueClass) && (0...4).contains(placeholder) && (0...4).contains(label) && (0...3).contains(characterCount) && (0...2).contains(representation) && (0...3).contains(route) && owner>0 && window>=0 && (0...2).contains(fieldRelation) && (0...2).contains(windowRelation) && identityEpoch>0 && (window>0 || windowRelation==0)}
     static func fields(_ value:[String:Any])->Bool {
-        Set(value.keys).subtracting(["ax","caretPrecedingClass","selectionMotion"])==RecorderShapeEvidence.keys && (!value.keys.contains("selectionMotion") || value["selectionMotion"] is NSNumber) && (!value.keys.contains("caretPrecedingClass") || value["caretPrecedingClass"] is NSNumber) && (!value.keys.contains("ax") || (value["ax"] as? [String:Any]).map{Set($0.keys)==keys}==true)
+        Set(value.keys).subtracting(["ax","caretPrecedingClass","unicode","selectionMotion"])==RecorderShapeEvidence.keys && (!value.keys.contains("unicode") || (value["unicode"] as? [String:Any]).map{Set($0.keys)==RecorderUnicodeEvidence.keys}==true) && (!value.keys.contains("caretPrecedingClass") || value["caretPrecedingClass"] is NSNumber) && (!value.keys.contains("ax") || (value["ax"] as? [String:Any]).map{Set($0.keys)==keys}==true)
     }
 }
 struct RecorderShapeEvidence:Codable {
@@ -110,10 +122,11 @@ struct RecorderShapeEvidence:Codable {
     let firstMilliseconds:Int;let lastMilliseconds:Int;let observations:Int;let coalesced:Int;let baselineSequence:Int
     var ax:RecorderAXEvidence?=nil
     var caretPrecedingClass:Int?=nil
+    var unicode:RecorderUnicodeEvidence?=nil
     var selectionMotion:Int?=nil
     static let keys=Set(["phase","comparisonKnown","contentChanged","selectionChanged","editingChanged","gap","editing","firstMilliseconds","lastMilliseconds","observations","coalesced","baselineSequence"])
     var valid:Bool {
-        (selectionMotion.map{(0...7).contains($0) && (comparisonKnown || $0==0)} ?? true) && (caretPrecedingClass.map{(0...5).contains($0)} ?? true) && (ax?.valid ?? true) && (1...3).contains(phase) && firstMilliseconds>=0 && lastMilliseconds>=firstMilliseconds && lastMilliseconds<=9_000_000_000_000_000 && observations>0 && coalesced>=0 && coalesced<observations && baselineSequence>0 &&
+        (selectionMotion.map{(0...7).contains($0) && (comparisonKnown || $0==0)} ?? true) && (unicode?.valid ?? true) && (caretPrecedingClass.map{(0...5).contains($0)} ?? true) && (ax?.valid ?? true) && (1...3).contains(phase) && firstMilliseconds>=0 && lastMilliseconds>=firstMilliseconds && lastMilliseconds<=9_000_000_000_000_000 && observations>0 && coalesced>=0 && coalesced<observations && baselineSequence>0 &&
         (comparisonKnown || (!contentChanged && !selectionChanged)) && (!gap || !comparisonKnown) &&
         (phase != 1 || (observations==1 && coalesced==0 && firstMilliseconds==lastMilliseconds))
     }
@@ -357,7 +370,8 @@ struct RecorderTrace: Codable {
             }
             if row.keys.contains("sourceEvidence") {
                 guard let evidence=row["sourceEvidence"] as? [String:Any],
-                      Set(evidence.keys).subtracting(RecorderSourceEvidence.optional)==RecorderSourceEvidence.required,
+                      Set(evidence.keys).subtracting(RecorderSourceEvidence.optional).subtracting(["preparation"])==RecorderSourceEvidence.required,
+                      (!evidence.keys.contains("preparation") || (evidence["preparation"] as? [String:Any]).map{Set($0.keys)==RecorderPreparationEvidence.keys}==true),
                       RecorderSourceEvidence.optional.allSatisfy({!evidence.keys.contains($0) || evidence[$0] is NSNumber}) else{return false}
             }
             return ["decisionTiming","observationTiming"].allSatisfy { name in

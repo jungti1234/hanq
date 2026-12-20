@@ -13,7 +13,7 @@ stage=$(hanq_test_stage long-physical)
 printf '%s\n' "$stage" > "$output/stage.txt"
 app="$stage/HanQLongPhysical.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -target arm64-apple-macosx13.0 -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputSourceGuard.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/LongDocumentInput/Support.swift Tests/LongDocumentInput/PhysicalMain.swift -o "$app/Contents/MacOS/HanQLongPhysical"
+swiftc -target arm64-apple-macosx13.0 -module-cache-path .build/hanq/module-cache Tests/Support/OwnedInputSourceGuard.swift Tests/LongDocumentInput/ProductIdentity.swift Tests/LongDocumentInput/StageTiming.swift Tests/LongDocumentInput/GuardProfile.swift Tests/LongDocumentInput/WorkTiming.swift Tests/LongDocumentInput/Support.swift Tests/LongDocumentInput/UnicodeClassification.swift Tests/LongDocumentInput/PreparationObservation.swift Tests/LongDocumentInput/PhysicalMain.swift -o "$app/Contents/MacOS/HanQLongPhysical"
 "$app/Contents/MacOS/HanQLongPhysical" --self-test > "$output/self-test.log"
 python3 - "$app" "$record" "$stage" <<'PY'
 import pathlib,plistlib,json,sys,hashlib

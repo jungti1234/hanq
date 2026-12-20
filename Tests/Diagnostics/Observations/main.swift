@@ -92,4 +92,23 @@ let c=concurrentCaptures.last!
 check(c.frames.filter{$0.kind == .event}.count==100 && c.frames.filter{$0.kind == .state}.count==100,"concurrent producers retain events and buffered state")
 check(c.frames.filter{$0.kind == .read && $0.category==1}.count==100 && c.frames.filter{$0.kind == .read && $0.category==2}.count==100,"concurrent read pairs remain uniquely paired")
 check(c.observationDelivery.overflow.isEmpty && Set(c.frames.filter{$0.kind == .read}.map{$0.event}).count==100,"concurrent delivery stays within reservations and read identities do not collide")
+// A single span may reach duplicate completion callers concurrently. Exactly
+// one completion owns its reserved endpoint; every rejected end stays counted.
+var racingCaptures:[InputIncidentTrace.Capture]=[]
+let racing=InputIncidentTrace(destination:nil,readCapacity:1,writer:{racingCaptures.append($0)})
+let racingSpan=racing.beginRead(.onsetAX)
+check(racingSpan != nil,"one read lease reserved before racing completions")
+DispatchQueue.concurrentPerform(iterations:200){_ in racing.endRead(.onsetAX,racingSpan)}
+racing.flush();racing.mark();racing.flush()
+let raced=racingCaptures.last!
+check(raced.frames.filter{$0.kind == .read && $0.category==1}.count==1 && raced.frames.filter{$0.kind == .read && $0.category==2}.count==1,"concurrent ends publish exactly one matched pair")
+check(raced.observationDelivery.omitted[code(3,6)]==199,"all concurrent duplicate ends remain counted")
+let retainedCompleted=racingSpan
+let nextRacing=racing.beginRead(.onsetAX)
+check(nextRacing != nil,"only completion releases lease despite caller retaining the old span")
+racing.endRead(.onsetAX,retainedCompleted);racing.endRead(.onsetAX,nextRacing)
+racing.flush();racing.mark();racing.flush()
+let racedAgain=racingCaptures.last!
+check(Set(racedAgain.frames.filter{$0.kind == .read && $0.category==1}.map{$0.event}).count==2 && racedAgain.frames.filter{$0.kind == .read && $0.category==2}.count==2,"retained old completion cannot consume the next anonymous read")
+check(racedAgain.observationDelivery.omitted[code(3,6)]==200,"late retained duplicate remains counted")
 print("PASS \(checks) observation contention, scalar lifetime, stage consumption/delay, read pair reservation, retained state, saturation counters, triggers and privacy checks; no AX/global keys")

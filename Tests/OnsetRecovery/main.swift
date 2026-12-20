@@ -1,5 +1,9 @@
 import AppKit
 import Carbon
+// Test-only opt-in: exercise the unchanged engine with live numeric probes.
+if CommandLine.arguments.contains("--test-basic-monitor-enabled") {
+    precondition(BasicMonitorMetrics.shared.start())
+}
 func testCheck(_ condition:@autoclosure ()->Bool,_ message:@autoclosure ()->String="",file:StaticString=#filePath,line:UInt=#line){
     guard condition() else{
         FileHandle.standardError.write(Data("FAIL \(file):\(line): \(message())\n".utf8))

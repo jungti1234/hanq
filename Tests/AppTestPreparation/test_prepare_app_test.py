@@ -316,6 +316,53 @@ class PreparationTests(unittest.TestCase):
                         with self.assertRaises(preflight.PreflightError):
                             operations.process_identity(100)
 
+    def test_identity_path_retry_requires_confirmed_exit_or_fresh_identity(self):
+        for outcome in ('exit', 'identity', 'live', 'denied'):
+            operations = preflight.MacOS.__new__(preflight.MacOS)
+            operations.libproc = mock.Mock()
+            calls = []
+            def path(pid, buffer, length):
+                calls.append(pid)
+                if outcome == 'identity' and len(calls) == 2:
+                    buffer.value = str(self.app / 'Contents/MacOS/HanQ').encode()
+                    return len(buffer.value)
+                return 0
+            operations.libproc.proc_pidpath.side_effect = path
+            kills = [None, ProcessLookupError()] if outcome == 'exit' else (
+                PermissionError() if outcome == 'denied' else None)
+            with self.subTest(outcome=outcome), mock.patch.object(
+                    preflight.os, 'kill', side_effect=kills) as kill, mock.patch.object(
+                    preflight.time, 'sleep') as sleep, mock.patch.object(
+                    preflight, 'run', return_value=subprocess.CompletedProcess([], 0, 'fresh-start', '')) as query:
+                if outcome == 'exit':
+                    self.assertIsNone(operations.process_identity(100))
+                    self.assertEqual(len(calls), 2)
+                    query.assert_not_called()
+                elif outcome == 'identity':
+                    self.assertEqual(operations.process_identity(100),
+                                     (str((self.app / 'Contents/MacOS/HanQ').resolve()), 'fresh-start'))
+                    self.assertEqual(len(calls), 2)
+                    query.assert_called_once()
+                else:
+                    with self.assertRaises(preflight.PreflightError):
+                        operations.process_identity(100)
+                    self.assertEqual(len(calls), 1 if outcome == 'denied' else 6)
+                    self.assertEqual(sleep.call_count, 0 if outcome == 'denied' else 5)
+                self.assertTrue(all(call.args == (100, 0) for call in kill.call_args_list))
+
+    def test_identity_empty_birth_is_never_accepted(self):
+        operations = preflight.MacOS.__new__(preflight.MacOS)
+        operations.libproc = mock.Mock()
+        def path(pid, buffer, length):
+            buffer.value = str(self.app / 'Contents/MacOS/HanQ').encode()
+            return len(buffer.value)
+        operations.libproc.proc_pidpath.side_effect = path
+        with mock.patch.object(preflight, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), mock.patch.object(
+                preflight.os, 'kill'), mock.patch.object(preflight.time, 'sleep'):
+            with self.assertRaises(preflight.PreflightError):
+                operations.process_identity(100)
+        self.assertEqual(operations.libproc.proc_pidpath.call_count, 6)
+
     def reuse_fixture(self):
         self.prepare()
         self.check()

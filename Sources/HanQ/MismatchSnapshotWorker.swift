@@ -16,12 +16,19 @@ final class MismatchSnapshotWorker {
     private let readOperation:((pid_t)->MismatchSnapshotResult)?
     init(read:((pid_t)->MismatchSnapshotResult)?=nil){readOperation=read}
     func request(pid:pid_t,semantics:Bool=false,completion:@escaping (MismatchSnapshotResult)->Void){
+        BasicMonitorMetrics.shared.count(.workerRequested)
+        let monitorQueued=BasicMonitorMetrics.shared.queued()
         queue.async {
+            BasicMonitorMetrics.shared.dequeued(monitorQueued,.workerQueue)
             let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics)
-            DispatchQueue.main.async{completion(result)}
+            BasicMonitorMetrics.shared.count(.workerCompleted)
+            let monitorCompletion=BasicMonitorMetrics.shared.queued()
+            DispatchQueue.main.async{BasicMonitorMetrics.shared.dequeued(monitorCompletion,.completionQueue);completion(result)}
         }
     }
     static func read(pid:pid_t,semantics:Bool=false)->MismatchSnapshotResult {
+        let workSpan=InputWorkProbe.shared.begin(.workerRead);defer{InputWorkProbe.shared.end(workSpan)}
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.snapshotWorker);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         let began=ProcessInfo.processInfo.systemUptime
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
         defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead)}
@@ -50,10 +57,10 @@ final class MismatchSnapshotWorker {
         // One optional attribute batch on the existing bounded idle worker;
         // input callbacks never perform these supplemental IPCs or await it.
         let names=(baseNames + (collectSemantics ? ["AXPlaceholderValue",kAXTitleAttribute,kAXDescriptionAttribute,kAXNumberOfCharactersAttribute,kAXWindowAttribute]:[])) as CFArray
-        var error=AXUIElementCopyMultipleAttributeValues(element,names,[],&values)
+        var error=(BasicMonitorMetrics.shared.measured(.axBatch){AXUIElementCopyMultipleAttributeValues(element,names,[],&values)})
         if error != .success,collectSemantics {
             values=nil
-            error=AXUIElementCopyMultipleAttributeValues(element,baseNames as CFArray,[],&values)
+            error=(BasicMonitorMetrics.shared.measured(.axBatch){AXUIElementCopyMultipleAttributeValues(element,baseNames as CFArray,[],&values)})
         }
         attributesMs=(ProcessInfo.processInfo.systemUptime-start)*1000
         guard error == .success,let list=values as? [AnyObject],list.count>=4 else{return result(nil,"attribute_batch_unreadable")}

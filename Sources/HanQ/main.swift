@@ -7,6 +7,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let updater = AppUpdater()
     var updateRestricted = false
     let jamoRepair = JamoRepair()
+    private var preparationProbe=InputIncidentPreparationProbe()
     lazy var onsetRecovery: OnsetRecoveryController = {
         let controller = OnsetRecoveryController()
         controller.canRun = { [weak self] in
@@ -98,7 +99,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let inputSource = InputSourceObserver()
     let selectionSourceSwitch: SelectionPreservingSourceSwitch = {
         let controller = SelectionPreservingSourceSwitch()
-        controller.trace = { stage in InputDiagnostics.shared.record("switch.selection.stage=\(stage.rawValue)") }
+        controller.trace = { stage in
+            InputDiagnostics.shared.record("switch.selection.stage=\(stage.rawValue)")
+            if InputWorkProbe.shared.capturesStages,let index=SelectionPreservingSourceSwitch.Stage.allCases.firstIndex(of:stage){InputWorkProbe.shared.stage(index+1)}
+        }
+        controller.didPostCommit = {code,pid in InputWorkProbe.shared.commit(key:code,owner:pid)}
         return controller
     }()
     lazy var sourceSwitchBarrier: SourceSwitchBarrier = {
@@ -220,6 +225,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let menuStatus = NSMenuItem(title: "준비 중", action: nil, keyEquivalent: "")
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        InputWorkProbe.shared.start()
         InputDiagnostics.shared.start()
         InputIncidentTrace.shared.start()
         KeyboardStateMirror.shared.diagnosticBoundary={type,event,consumed in
@@ -316,8 +322,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputSource.onObservation = { [weak self] snapshot in
             guard let self,!self.mismatchRecovery.engine.recovering else{return}
             let id=snapshot?.id ?? "unknown"
-            if self.inputSourceEvidence.observe(id) {
-                InputIncidentTrace.shared.sourceEvidence(.observed,self.inputSourceEvidence.diagnostic(selected:id))
+            let changed=self.inputSourceEvidence.observe(id)
+            let trace=InputIncidentTrace.shared
+            let preparation=self.preparationProbe.observe(selected:id,generation:trace.collectionGeneration,time:ProcessInfo.processInfo.systemUptime,secure:trace.enabled && IsSecureEventInputEnabled()) {
+                (InputSourceAccess.currentLayoutID(),InputSourceAccess.currentOverrideID(),InputSourceAccess.currentID())
+            }
+            if changed || preparation != nil {
+                var evidence=self.inputSourceEvidence.diagnostic(selected:id)
+                evidence.preparation=preparation
+                trace.sourceEvidence(.observed,evidence)
             }
         }
         inputSource.onChange = { [weak self] snapshot in
@@ -532,6 +545,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 | (CGEventMask(1) << CGEventType.otherMouseDown.rawValue)
             let callback: CGEventTapCallBack = { proxy, type, event, context in
                 let incidentStart=InputIncidentTrace.shared.beginCallback(type)
+                let workSpan=InputWorkProbe.shared.callback(type,event)
+                defer{InputWorkProbe.shared.end(workSpan)}
                 let owner = Unmanaged<AppDelegate>.fromOpaque(context!).takeUnretainedValue()
                 var control=InputIncidentControl.begin(.shared,type,event)
                 control?.runtime=(owner.enabled ? 1:0) | (owner.permissionGranted ? 2:0) | (owner.updateRestricted ? 4:0) | (owner.koreanEnabled ? 8:0) | (owner.hanjaEnabled ? 16:0) | (owner.sourceSwitchBarrier.busy ? 32:0) | (owner.mismatchRecovery.busy ? 64:0)
@@ -1037,6 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hud.hide()
         stopMapping()
         InputIncidentTrace.shared.stopAndFlush()
+        InputWorkProbe.shared.stopAndWrite()
     }
 }
 
@@ -1052,4 +1068,5 @@ guard let instanceLock = AppInstanceLock() else {
 }
 let delegate = AppDelegate()
 app.delegate = delegate
+BasicMonitorMetrics.shared.installControls()
 app.run()

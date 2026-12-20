@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import Carbon
 
 /// Keyboard focus can belong to a non-activating panel (for example Spotlight),
 /// while NSWorkspace still reports the application underneath it as frontmost.
@@ -10,6 +11,7 @@ final class InputFocusAccess {
     // equality before asking Swift to normalize both complete strings. A
     // different UTF-16 representation still uses the original Swift equality.
     static func sameText(_ lhs:String,_ rhs:String)->Bool {
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.textEquality);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         let left=lhs as CFString,right=rhs as CFString
         guard min(CFStringGetLength(left),CFStringGetLength(right))>=256,
               literalHeadMatches(left,right) else {
@@ -102,24 +104,25 @@ final class InputFocusAccess {
     private(set) var lastRoute=0
     private(set) var lastOwner:pid_t?
     var read: (AXUIElement) -> AXUIElement? = InputFocusAccess.readFocused
-    var frontmostPID: () -> pid_t? = { NSWorkspace.shared.frontmostApplication?.processIdentifier }
+    var frontmostPID: () -> pid_t? = { (BasicMonitorMetrics.shared.measured(.applicationPID){NSWorkspace.shared.frontmostApplication?.processIdentifier}) }
 
     init() { AXUIElementSetMessagingTimeout(system, 0.05) }
 
     static func readFocused(_ root: AXUIElement) -> AXUIElement? {
         var value: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value) == .success,
+        guard (BasicMonitorMetrics.shared.measured(.axFocus){AXUIElementCopyAttributeValue(root, kAXFocusedUIElementAttribute as CFString, &value)}) == .success,
               let value, CFGetTypeID(value) == AXUIElementGetTypeID() else { return nil }
         return (value as! AXUIElement)
     }
 
     static func owner(of element: AXUIElement) -> pid_t? {
         var pid: pid_t = 0
-        guard AXUIElementGetPid(element, &pid) == .success, pid > 0 else { return nil }
+        guard (BasicMonitorMetrics.shared.measured(.axOwner){AXUIElementGetPid(element, &pid)}) == .success, pid > 0 else { return nil }
         return pid
     }
 
     func currentPID() -> pid_t? {
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.focusDiscovery);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         if let element = read(system) { return Self.owner(of: element) }
         return frontmostPID()
     }
@@ -132,18 +135,19 @@ final class InputFocusAccess {
     // Reuse only the process object, never a focus result. Callers still check
     // termination and every snapshot obtains fresh focus before and after AX.
     static func application(pid:pid_t,reusing previous:NSRunningApplication?) -> NSRunningApplication? {
-        if previous?.processIdentifier==pid{return previous}
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.applicationObject);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
+        if (BasicMonitorMetrics.shared.measured(.applicationPID){previous?.processIdentifier})==pid{return previous}
         return NSRunningApplication(processIdentifier:pid)
     }
 
     static func attributes(_ element:AXUIElement,_ names:[String])->[CFTypeRef?] {
         resolveAttributes(names,batch:{
             var values:CFArray?
-            guard AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values) == .success else{return nil}
+            guard (BasicMonitorMetrics.shared.measured(.axBatch){AXUIElementCopyMultipleAttributeValues(element,names as CFArray,[],&values)}) == .success else{return nil}
             return values as? [AnyObject]
         },single:{ name in
             var value:CFTypeRef?
-            guard AXUIElementCopyAttributeValue(element,name as CFString,&value) == .success else{return nil}
+            guard (BasicMonitorMetrics.shared.measured(.axSingle){AXUIElementCopyAttributeValue(element,name as CFString,&value)}) == .success else{return nil}
             return value
         })
     }
@@ -162,6 +166,7 @@ final class InputFocusAccess {
     }
 
     func focusedElement(application: AXUIElement, pid: pid_t) -> AXUIElement? {
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.focusVerification);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         lastRoute=0;lastOwner=nil
         if let element = read(system) {
             lastOwner=Self.owner(of:element)
@@ -178,5 +183,44 @@ final class InputFocusAccess {
         AXUIElementSetMessagingTimeout(element, 0.05)
         lastRoute=2
         return element
+    }
+}
+
+// Fresh active-application identity without refreshing all NSRunningApplication
+// metadata. These are optional, documented public C APIs, deprecated in Swift.
+// ABI comes from the installed HIServices/Processes.h; no private symbols.
+// Enable only on the OS version validated here. Every other environment and
+// every unavailable/unstable result uses the original fresh Workspace lookup.
+enum ActiveApplicationPID {
+    typealias FrontReader = @convention(c) (UnsafeMutablePointer<ProcessSerialNumber>)->Int16
+    typealias PIDReader = @convention(c) (UnsafePointer<ProcessSerialNumber>,UnsafeMutablePointer<pid_t>)->Int32
+    final class API {
+        let handle:UnsafeMutableRawPointer
+        let front:FrontReader
+        let pid:PIDReader
+        init(handle:UnsafeMutableRawPointer,front:FrontReader,pid:PIDReader){self.handle=handle;self.front=front;self.pid=pid}
+        deinit{dlclose(handle)}
+    }
+    static func verifiedOS(_ version:OperatingSystemVersion)->Bool {
+        version.majorVersion==15 && version.minorVersion==7 && version.patchVersion==9
+    }
+    private static let allowed=verifiedOS(ProcessInfo.processInfo.operatingSystemVersion)
+    static func load(path:String="/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/HIServices")->API? {
+        guard let handle=dlopen(path,RTLD_LAZY|RTLD_LOCAL) else{return nil}
+        guard let front=dlsym(handle,"GetFrontProcess"),let pid=dlsym(handle,"GetProcessPID") else{dlclose(handle);return nil}
+        return API(handle:handle,front:unsafeBitCast(front,to:FrontReader.self),pid:unsafeBitCast(pid,to:PIDReader.self))
+    }
+    private static let api=load()
+    static func resolve(front:FrontReader,pid:PIDReader,fallback:()->pid_t?)->pid_t? {
+        var before=ProcessSerialNumber(),after=ProcessSerialNumber(),value:pid_t=0
+        guard front(&before)==0,pid(&before,&value)==0,value>0,front(&after)==0,
+              before.highLongOfPSN==after.highLongOfPSN,before.lowLongOfPSN==after.lowLongOfPSN else{return fallback()}
+        return value
+    }
+    static func current(allowFast:Bool=allowed,mainThread:Bool=Thread.isMainThread,
+                        fallback:()->pid_t?={NSWorkspace.shared.frontmostApplication?.processIdentifier})->pid_t? {
+        guard mainThread,allowFast,let api else{return fallback()}
+        // Keep the framework handle alive through every indirect C call.
+        return withExtendedLifetime(api){resolve(front:api.front,pid:api.pid,fallback:fallback)}
     }
 }

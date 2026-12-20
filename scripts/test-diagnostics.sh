@@ -7,6 +7,8 @@ stage=$(hanq_test_stage diagnostics)
 trap 'rm -rf "$stage"' EXIT
 swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/InputDiagnostics.swift Tests/Diagnostics/main.swift -o "$stage/diagnostics-tests"
 hanq_test_run "$stage/diagnostics-tests"
+swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/InputDiagnostics.swift Tests/Diagnostics/WorkProbe/main.swift -o "$stage/work-probe-tests"
+hanq_test_run "$stage/work-probe-tests"
 hanq_test_run "$stage/diagnostics-tests" --diagnose-input "$stage/trace.log"
 # Invalid/missing destinations must not evaluate messages or crash the caller.
 hanq_test_run "$stage/diagnostics-tests" --expect-disabled --diagnose-input "$stage/missing/trace.log"
@@ -50,6 +52,13 @@ assert r['changed_shapes'][0]['caret_preceding_class_name']=='hangul_syllable'
 assert [h['stage'] for h in r['hud']]==['requested','ordered','first_appkit_draw']
 print('PASS switch timeline end-to-end summary; selection/drawing are not IME receipt')
 PY
+
+swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/InputDiagnostics.swift Tools/InputTestRecorder/RecorderCore.swift Tests/Diagnostics/Representation/main.swift -o "$stage/representation-tests"
+hanq_test_run "$stage/representation-tests" "$stage/representation.json"
+python3 -B scripts/summarize-input-incident.py "$stage/representation.json" > "$stage/representation-summary.json"
+
+swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/InputDiagnostics.swift Tests/Diagnostics/LiteralEquality/main.swift -o "$stage/literal-equality-tests"
+hanq_test_run "$stage/literal-equality-tests"
 
 swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path .build/hanq/module-cache Sources/HanQ/InputDiagnostics.swift Tools/InputTestRecorder/RecorderCore.swift Tests/Diagnostics/Export/main.swift -o "$stage/export-tests"
 hanq_test_run "$stage/export-tests"

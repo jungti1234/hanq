@@ -22,7 +22,7 @@ mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>SourceInteractionFixture</string><key>CFBundleIdentifier</key><string>taek.in.hanq.source-interaction-fixture</string><key>CFBundleName</key><string>SourceInteractionFixture</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>
 PLIST
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/PhysicalLetterKeys.swift Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Sources/HanQ/RomanSwitchController.swift Tests/MismatchRecovery/Live/CapsTrial.swift Tests/MismatchRecovery/Live/TrialTrace.swift Tests/MismatchRecovery/Live/main.swift -o "$app/Contents/MacOS/SourceInteractionFixture"
+swiftc Sources/HanQ/BasicMonitorMetrics.swift -module-cache-path .build/hanq/module-cache Sources/HanQ/PhysicalLetterKeys.swift Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Sources/HanQ/RomanSwitchController.swift Tests/MismatchRecovery/Live/CapsTrial.swift Tests/MismatchRecovery/Live/TrialTrace.swift Tests/MismatchRecovery/Live/main.swift -o "$app/Contents/MacOS/SourceInteractionFixture"
 codesign --force --sign - "$app"
 build_number=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["app"]["build_number"])' "$record")
 hanq_pid=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["main_pid"])' "$record")

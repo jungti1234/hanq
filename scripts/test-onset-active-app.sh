@@ -16,7 +16,7 @@ mkdir -p "$app/Contents/MacOS"
 cat > "$app/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?><!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd"><plist version="1.0"><dict><key>CFBundleExecutable</key><string>ActiveFixture</string><key>CFBundleIdentifier</key><string>taek.in.hanq.late-layout-fixture</string><key>CFBundleName</key><string>HanQ active composition test</string><key>NSPrincipalClass</key><string>NSApplication</string></dict></plist>
 PLIST
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Tests/OnsetRecovery/LateLayoutCases.swift Tests/OnsetRecovery/ActiveApp/main.swift -o "$app/Contents/MacOS/ActiveFixture"
+swiftc Sources/HanQ/BasicMonitorMetrics.swift -module-cache-path .build/hanq/module-cache Sources/HanQ/JamoComposer.swift Sources/HanQ/KoreanKeyboardLayout.swift Sources/HanQ/InputSourceAccess.swift Tests/OnsetRecovery/LateLayoutCases.swift Tests/OnsetRecovery/ActiveApp/main.swift -o "$app/Contents/MacOS/ActiveFixture"
 swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/KeyboardStateMirror.swift Tests/OnsetRecovery/LateApp/PostedKeys.swift Tests/OnsetRecovery/LateApp/sender.swift -o "$stage/sender"
 codesign --force --sign - "$app"
 (cd "$stage"; exec ./sender "$stage") > "$output/sender.log" 2>&1 &

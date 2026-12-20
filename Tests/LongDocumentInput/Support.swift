@@ -71,17 +71,36 @@ final class LongSourceState {
         if restored{needsCleanup=false};return restored
     }
 }
+final class LongTimingWindow:NSWindow {
+    override func sendEvent(_ event:NSEvent){
+        guard event.type == .keyDown,let field=firstResponder as? LongField,field.stageTiming.active else{super.sendEvent(event);return}
+        let repair=(UInt64(bitPattern:event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0)>>32)==0x48414e51
+        guard !repair else{super.sendEvent(event);return}
+        let trace=field.stageTiming,previousKey=trace.currentKey
+        trace.windowKeys+=1;trace.currentKey=trace.windowKeys
+        defer{trace.currentKey=previousKey}
+        trace.measure(1){super.sendEvent(event)}
+    }
+}
 final class LongField:NSTextView {
+    let stageTiming=LongStageTiming()
+    let workTiming=LongWorkTiming()
+    var probe390:Long390Observation?
     var staleRole=false
     var observedOriginalDowns=0,observedRepairDowns=0,forcedRoman=0,pasteCalls=0
     var lastPasteReceived=0.0,lastPasteHandled=0.0
     var firstOriginalReceived=0.0,lastOriginalReceived=0.0,lastOriginalHandled=0.0,originalHandlingSeconds=0.0
     var receiptCheckpoints:[[String:Double]]=[]
     var originalReceiptTimes:[Double]=[],originalHandledTimes:[Double]=[]
+    let transitEnabled=ProcessInfo.processInfo.environment["HANQ_LONG_TRANSIT_PROFILE"]=="1"
+    var originalEventTimestamps:[UInt64]=[]
+    var originalEventTags:[Int64]=[]
+    var afterOriginalHandled:(()->Void)?
     func resetReceiptTiming(){
         firstOriginalReceived=0;lastOriginalReceived=0;lastOriginalHandled=0;originalHandlingSeconds=0;receiptCheckpoints=[]
         originalReceiptTimes.removeAll(keepingCapacity:true);originalHandledTimes.removeAll(keepingCapacity:true)
         originalReceiptTimes.reserveCapacity(1500);originalHandledTimes.reserveCapacity(1500)
+        originalEventTimestamps.removeAll(keepingCapacity:true);originalEventTags.removeAll(keepingCapacity:true);if transitEnabled{originalEventTimestamps.reserveCapacity(1500);originalEventTags.reserveCapacity(1500)}
     }
     var forceRoman=false
     var deletionCaret:Int?,deletionSuffixCount=0,deletionEvidence:[String:Any]=[:]
@@ -93,20 +112,35 @@ final class LongField:NSTextView {
         let value=text.substring(with:NSRange(location:caret,length:length))
         return ["":"empty","ㄱ":"giyuk","가":"ga","간":"gan","감":"gam","ㅁ":"mieum","간ㅁ":"gan_mieum","a":"latin_a"][value] ?? "other"
     }
-    override func accessibilityRole()->NSAccessibility.Role? {staleRole ? .button:super.accessibilityRole()}
+    override func accessibilityRole()->NSAccessibility.Role? {stageTiming.ax(10){staleRole ? .button:super.accessibilityRole()}}
+    override func accessibilitySubrole()->NSAccessibility.Subrole? {stageTiming.ax(11){super.accessibilitySubrole()}}
+    override func draw(_ dirtyRect:NSRect){workTiming.measure(1){super.draw(dirtyRect)}}
+    override func layout(){workTiming.measure(2){super.layout()}}
+    override func accessibilityValue()->String? {stageTiming.ax(12){super.accessibilityValue()}}
+    override func accessibilitySelectedTextRange()->NSRange {stageTiming.ax(13){super.accessibilitySelectedTextRange()}}
+    override func accessibilitySelectedText()->String? {stageTiming.ax(14){super.accessibilitySelectedText()}}
+    override func accessibilityNumberOfCharacters()->Int {stageTiming.ax(15){super.accessibilityNumberOfCharacters()}}
+    override func accessibilityString(for range:NSRange)->String? {stageTiming.ax(16){super.accessibilityString(for:range)}}
+    override func interpretKeyEvents(_ events:[NSEvent]){stageTiming.measure(3){super.interpretKeyEvents(events)}}
+    override func insertText(_ value:Any,replacementRange:NSRange){stageTiming.measure(4){super.insertText(value,replacementRange:replacementRange)}}
+    override func setMarkedText(_ value:Any,selectedRange:NSRange,replacementRange:NSRange){stageTiming.measure(5){super.setMarkedText(value,selectedRange:selectedRange,replacementRange:replacementRange)}}
+    override func unmarkText(){stageTiming.measure(6){super.unmarkText()}}
     override func keyDown(with event:NSEvent) {
         staleRole=false
         let repair=(UInt64(bitPattern:event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0)>>32)==0x48414e51
         if repair {observedRepairDowns+=1;forceRoman=false} else {observedOriginalDowns+=1}
         let began=ProcessInfo.processInfo.systemUptime
+        defer{probe390?.record(self,"after_key",event,repair:repair)}
         if !repair {
             if firstOriginalReceived==0{firstOriginalReceived=began};lastOriginalReceived=began
             if originalReceiptTimes.count<1500{originalReceiptTimes.append(began)}
+            if transitEnabled,originalEventTimestamps.count<1500{originalEventTimestamps.append(event.cgEvent?.timestamp ?? 0);originalEventTags.append(event.cgEvent?.getIntegerValueField(.eventSourceUserData) ?? 0)}
             if observedOriginalDowns%32==0,receiptCheckpoints.count<16{receiptCheckpoints.append(["count":Double(observedOriginalDowns),"uptime":began])}
         }
         defer {if !repair{
             lastOriginalHandled=ProcessInfo.processInfo.systemUptime;originalHandlingSeconds+=lastOriginalHandled-began
             if originalHandledTimes.count<1500{originalHandledTimes.append(lastOriginalHandled)}
+            afterOriginalHandled?()
         }}
         if forceRoman,!repair,let letter=[UInt16(2):"d",UInt16(40):"k"][event.keyCode] {
             forcedRoman+=1;insertText(letter,replacementRange:selectedRange());return

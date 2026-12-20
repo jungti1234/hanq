@@ -19,8 +19,11 @@ final class OnsetRecoveryEngine:NSObject {
     var observedField:AXUIElement?
     var updateQueued=false
     func requestImmediateObservation(){
-        guard enabled,!updateQueued else{return};updateQueued=true
+        BasicMonitorMetrics.shared.count(.onsetImmediateRequested)
+        guard enabled,!updateQueued else{BasicMonitorMetrics.shared.count(.onsetImmediateCoalesced);return};updateQueued=true
+        let monitorQueued=BasicMonitorMetrics.shared.queued()
         DispatchQueue.main.async{[weak self] in
+            BasicMonitorMetrics.shared.dequeued(monitorQueued,.onsetObservationQueue)
             guard let self else{return};self.updateQueued=false;self.automaticTick()
         }
     }
@@ -292,10 +295,11 @@ final class OnsetRecoveryEngine:NSObject {
     }
     let outsideObservation=OnsetOutsideObservation()
     func observeOutsideEditors(){
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.onsetOutside);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         guard testSnapshot == nil else{return}
-        guard let ax,let target,focusAccess.currentPID()==target.processIdentifier else{return}
+        guard let ax,let target,focusAccess.currentPID()==(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier}) else{return}
         guard let window=attr(ax,kAXFocusedWindowAttribute),CFGetTypeID(window)==AXUIElementGetTypeID() else{return}
-        outsideObservation.advance(root:window as! AXUIElement,focused:focusAccess.focusedElement(application:ax,pid:target.processIdentifier))
+        outsideObservation.advance(root:window as! AXUIElement,focused:focusAccess.focusedElement(application:ax,pid:(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier})))
     }
     func sampleEarly(_ observed:OnsetSnapshot?,now:Double=ProcessInfo.processInfo.systemUptime){
         guard let gate else{return}
@@ -405,10 +409,10 @@ final class OnsetRecoveryEngine:NSObject {
     }
     func attr(_ element:AXUIElement,_ name:String)->CFTypeRef?{
         var value:CFTypeRef?
-        let result=AXUIElementCopyAttributeValue(element,name as CFString,&value)
+        let result=(BasicMonitorMetrics.shared.measured(.axSingle){AXUIElementCopyAttributeValue(element,name as CFString,&value)})
         if result != .success {
             let detail="\(name):\(result.rawValue)"
-            if detail != lastAXFailure{lastAXFailure=detail;log("ax_read_failed",["attribute":name,"errorCode":result.rawValue,"targetPID":target?.processIdentifier ?? -1])}
+            if detail != lastAXFailure{lastAXFailure=detail;log("ax_read_failed",["attribute":name,"errorCode":result.rawValue,"targetPID":(BasicMonitorMetrics.shared.measured(.applicationPID){target?.processIdentifier}) ?? -1])}
             return nil
         }
         return value
@@ -455,6 +459,7 @@ final class OnsetRecoveryEngine:NSObject {
         InputDiagnostics.shared.record("onset.reentry_engine decisionMonoNs=\(DispatchTime.now().uptimeNanoseconds) \(state)")
     }
     func automaticTick(){
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.onsetTick);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         defer{flushReentryTrace()}
         guard enabled else{return}
         guard AXIsProcessTrusted() else{emergencyStop("permission_revoked");return}
@@ -469,7 +474,7 @@ final class OnsetRecoveryEngine:NSObject {
             let sameField=observed.flatMap{snap in planElement.map{CFEqual(snap.element,$0)}} ?? false
             let source=currentSource()
             guard observed != nil,sameField,source==repairSourceID else{
-                log("repair_context_details",["snapshotFailure":unavailableReason,"hasSnapshot":observed != nil,"sameField":sameField,"source":source,"frontmostPID":NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1])
+                log("repair_context_details",["snapshotFailure":unavailableReason,"hasSnapshot":observed != nil,"sameField":sameField,"source":source,"frontmostPID":(BasicMonitorMetrics.shared.measured(.applicationPID){NSWorkspace.shared.frontmostApplication?.processIdentifier}) ?? -1])
                 if observed==nil,canAwaitReplaySnapshot(){return}
                 if observed==nil,transientReadFailure{pauseForContext("repair_context_lost")}else{emergencyStop("repair_context_lost")};return
             }
@@ -478,17 +483,23 @@ final class OnsetRecoveryEngine:NSObject {
         sample();gate?.beat()
     }
     func snapshot()->OnsetSnapshot?{
+        let workSpan=InputWorkProbe.shared.begin(.onsetSnapshot);defer{InputWorkProbe.shared.end(workSpan)}
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.onsetSnapshot);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         let incidentRead=InputIncidentTrace.shared.beginRead(.onsetAX)
         defer{InputIncidentTrace.shared.endRead(.onsetAX,incidentRead)}
         if let testSnapshot{return testSnapshot()}
         unavailableReason=""
         guard AXIsProcessTrusted() else{unavailableReason="accessibility_permission";return nil}
         guard !IsSecureEventInputEnabled() else{unavailableReason="secure_input";return nil}
-        guard let target,!target.isTerminated else{unavailableReason="target_not_frontmost";return nil}
+        guard let target,!(BasicMonitorMetrics.shared.measured(.applicationTermination){target.isTerminated}) else{unavailableReason="target_not_frontmost";return nil}
+        // The NSRunningApplication PID is immutable. Read it once within this
+        // snapshot; both fresh AX focus proofs and diagnostic owner identity
+        // still refer to exactly the same process.
+        let targetPID=(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier})
         // focusedElement proves the owner itself. A separate currentPID read
         // immediately before it duplicated the same system-wide AX request.
-        guard let ax,let element=focusedElement(ax,pid:target.processIdentifier) else{
-            unavailableReason=focusAccess.lastOwner==target.processIdentifier ? "focused_element_unreadable":"target_not_frontmost";return nil
+        guard let ax,let element=focusedElement(ax,pid:targetPID) else{
+            unavailableReason=focusAccess.lastOwner==targetPID ? "focused_element_unreadable":"target_not_frontmost";return nil
         }
         let context=InputFocusAccess.attributes(element,[kAXSubroleAttribute,kAXRoleAttribute]+(recovering ? []:["AXMarkedTextRange"]))
         guard context[0] as? String != "AXSecureTextField" else{unavailableReason="secure_field";return nil}
@@ -506,10 +517,10 @@ final class OnsetRecoveryEngine:NSObject {
         guard let text=content[0] as? String else{unavailableReason="text_unreadable";return nil}
         guard let raw=content[1],CFGetTypeID(raw)==AXValueGetTypeID() else{unavailableReason="selection_unreadable";return nil}
         var range=CFRange();guard AXValueGetValue(raw as! AXValue,.cfRange,&range),range.location>=0,range.length>=0,range.location+range.length<=text.utf16.count else{unavailableReason="selection_invalid";return nil}
-        guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
+        guard let after=focusedElement(ax,pid:targetPID),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
         if InputIncidentTrace.shared.enabled {
             let trace=InputIncidentTrace.shared
-            let (identity,owner,window,epoch)=trace.fieldRegistry.identify(element,owner:target.processIdentifier,window:nil,generation:trace.collectionGeneration)
+            let (identity,owner,window,epoch)=trace.fieldRegistry.identify(element,owner:targetPID,window:nil,generation:trace.collectionGeneration)
             var evidence=InputIncidentAXEvidence();evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch;evidence.route=focusAccess.lastRoute
             let change=incidentShapeProbe.observe(identity:identity,text:text,selection:NSRange(location:range.location,length:range.length),generation:trace.collectionGeneration,ax:evidence)
             trace.shape(.onsetAX,identity:identity,count:text.utf16.count,selected:range.length>0,editing:recovering,change:change)
@@ -543,8 +554,8 @@ final class OnsetRecoveryEngine:NSObject {
         guard !enabled else{return}
         guard AXIsProcessTrusted(),!IsSecureEventInputEnabled() else{return}
         target=focusAccess.currentApplication()
-        guard let target,OnsetRecoveryController.supports(pid:target.processIdentifier) else{return}
-        ax=AXUIElementCreateApplication(target.processIdentifier);AXUIElementSetMessagingTimeout(ax!,0.05)
+        guard let target,OnsetRecoveryController.supports(pid:(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier})) else{return}
+        ax=AXUIElementCreateApplication((BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier}));AXUIElementSetMessagingTimeout(ax!,0.05)
         AXUIElementSetMessagingTimeout(systemAX,0.05);accessibilityRequested=false;lastFocusRoute="";lastAXFailure=""
         let gate=OnsetInputGate(marker:marker);if InputDiagnostics.shared.isEnabled{gate.enableReentryTrace()};self.gate=gate;postedToGate=0;unacknowledgedPosts=[];acknowledgmentWaitBegan=nil
         if InputIncidentTrace.shared.enabled {
@@ -559,11 +570,11 @@ final class OnsetRecoveryEngine:NSObject {
         }
         gate.beat();gateThread=OnsetGateThread(gate)
         enabled=true;recovering=false;lastEditable=nil;pending=[];locked=nil;lastText=nil;lastSource=InputSourceAccess.currentID()
-        log("session_start",["toolVersion":"0.1.19","build":20,"mode":"first_consonant","targetPID":target.processIdentifier,"source":lastSource])
-        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in self?.automaticTick()}
+        log("session_start",["toolVersion":"0.1.19","build":20,"mode":"first_consonant","targetPID":(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier}),"source":lastSource])
+        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in BasicMonitorMetrics.shared.count(.onsetTimer);self?.automaticTick()}
         gateThread?.start()
         var observer:AXObserver?
-        let observerResult=AXObserverCreate(target.processIdentifier,{_,_,_,ref in
+        let observerResult=AXObserverCreate((BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier}),{_,_,_,ref in
             guard let ref else{return}
             Unmanaged<OnsetRecoveryEngine>.fromOpaque(ref).takeUnretainedValue().requestImmediateObservation()
         },&observer)
@@ -582,6 +593,7 @@ final class OnsetRecoveryEngine:NSObject {
         return Unmanaged.passUnretained(event)
     }
     func sample(){
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.onsetSample);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         guard enabled,!recovering else{return}
         if currentLayout() == nil,gate?.reservation() == nil {
             cancelDeferredObservation()

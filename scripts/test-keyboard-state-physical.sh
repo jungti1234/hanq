@@ -17,7 +17,7 @@ printf '%s\n' "$stage" > "$output/ipc-path.txt"
 [[ -z "$prior" ]] || cp "$prior" "$stage/prior.json"
 app="$stage/HanQPhysicalKeys.app"
 mkdir -p "$app/Contents/MacOS"
-swiftc -module-cache-path .build/hanq/module-cache Sources/HanQ/InputSourceAccess.swift Tests/KeyboardStateMirror/Physical/main.swift -o "$app/Contents/MacOS/HanQPhysicalKeys"
+swiftc Sources/HanQ/BasicMonitorMetrics.swift -module-cache-path .build/hanq/module-cache Sources/HanQ/InputSourceAccess.swift Tests/KeyboardStateMirror/Physical/main.swift -o "$app/Contents/MacOS/HanQPhysicalKeys"
 python3 - "$app" <<'PY'
 import pathlib,plistlib,sys
 p=pathlib.Path(sys.argv[1])/'Contents/Info.plist'

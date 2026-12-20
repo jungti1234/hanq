@@ -21,6 +21,7 @@ final class MismatchRecoveryEngine:NSObject {
     var followsFrontmost=false
     var activationPID:pid_t?
     func followFrontmost(event:CGEvent?=nil){
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.mismatchFollow);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         guard followsFrontmost else{return}
         // Recovery callbacks must not perform synchronous AX requests. The
         // worker verifies actual panel/field focus before each edit and replay.
@@ -48,14 +49,14 @@ final class MismatchRecoveryEngine:NSObject {
         switchTarget(to:next)
     }
     func switchTarget(to next:NSRunningApplication?){
-        guard next?.processIdentifier != target?.processIdentifier else{return}
+        guard (BasicMonitorMetrics.shared.measured(.applicationPID){next?.processIdentifier}) != (BasicMonitorMetrics.shared.measured(.applicationPID){target?.processIdentifier}) else{return}
         if recovering{park("frontmost_app_changed")}
         recoveryEpoch+=1;plan=nil;planElement=nil;locked=nil;lastText=nil;heldKeys=[]
-        activationPID=NSWorkspace.shared.frontmostApplication?.processIdentifier
+        activationPID=(BasicMonitorMetrics.shared.measured(.applicationPID){ActiveApplicationPID.current()})
         target=next;ax=next.map{AXUIElementCreateApplication($0.processIdentifier)}
         if let ax{AXUIElementSetMessagingTimeout(ax,0.05)}
         focusErrors=[:];focusRoute=""
-        log("target_app_changed",["pid":next?.processIdentifier ?? 0,"bundleID":next?.bundleIdentifier ?? "","name":next?.localizedName ?? ""])
+        log("target_app_changed",["pid":(BasicMonitorMetrics.shared.measured(.applicationPID){next?.processIdentifier}) ?? 0,"bundleID":next?.bundleIdentifier ?? "","name":next?.localizedName ?? ""])
     }
     var ax:AXUIElement?
     var locked:AXUIElement?
@@ -254,8 +255,8 @@ final class MismatchRecoveryEngine:NSObject {
     func fastRecoveryContext()->Bool {
         if let testFastContext{return testFastContext()}
         if testSnapshot != nil{return true}
-        return AXIsProcessTrusted() && !IsSecureEventInputEnabled() && target?.isTerminated==false &&
-            NSWorkspace.shared.frontmostApplication?.processIdentifier==activationPID
+        return AXIsProcessTrusted() && !IsSecureEventInputEnabled() && (BasicMonitorMetrics.shared.measured(.applicationTermination){target?.isTerminated})==false &&
+            (BasicMonitorMetrics.shared.measured(.applicationPID){ActiveApplicationPID.current()})==activationPID
     }
     var detectionRevision=0
     var idleSnapshotRequest:Int?
@@ -270,7 +271,7 @@ final class MismatchRecoveryEngine:NSObject {
         if sourceWorkPaused{deferRecovery(retry);return}
         if let request=asyncRequest,request.epoch==recoveryEpoch{return}
         traceSequence+=1
-        let id=traceSequence,epoch=recoveryEpoch,pid=target?.processIdentifier ?? 0
+        let id=traceSequence,epoch=recoveryEpoch,pid=(BasicMonitorMetrics.shared.measured(.applicationPID){target?.processIdentifier}) ?? 0
         asyncRequest=(id,epoch,stage)
         if traceLatency{log("async_snapshot_started",["id":id,"stage":stage])}
         let completion:(MismatchSnapshotResult)->Void = {[weak self] result in
@@ -354,6 +355,8 @@ final class MismatchRecoveryEngine:NSObject {
         ["AXTextArea","AXTextField"].contains(role) || (allowComboBox && includeContent && role=="AXComboBox")
     }
     func snapshot(includeContent:Bool=true,allowComboBox:Bool=false)->MismatchSnapshot?{
+        let workSpan=InputWorkProbe.shared.begin(.mismatchSnapshot);defer{InputWorkProbe.shared.end(workSpan)}
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.mismatchSnapshot);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         let incidentRead=InputIncidentTrace.shared.beginRead(.mismatchAX)
         defer{InputIncidentTrace.shared.endRead(.mismatchAX,incidentRead)}
         let queryStart=ProcessInfo.processInfo.systemUptime,previousID=activeSnapshotID
@@ -368,14 +371,14 @@ final class MismatchRecoveryEngine:NSObject {
         unavailableReason=""
         guard AXIsProcessTrusted() else{unavailableReason="accessibility_permission";return nil}
         guard !IsSecureEventInputEnabled() else{unavailableReason="secure_input";return nil}
-        guard let target,!target.isTerminated,focusAccess.currentPID()==target.processIdentifier else{unavailableReason="target_not_frontmost";return nil}
-        guard let ax,let element=focusedElement(ax,pid:target.processIdentifier) else{unavailableReason="focused_element_unreadable";return nil}
+        guard let target,!(BasicMonitorMetrics.shared.measured(.applicationTermination){target.isTerminated}),focusAccess.currentPID()==(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier}) else{unavailableReason="target_not_frontmost";return nil}
+        guard let ax,let element=focusedElement(ax,pid:(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier})) else{unavailableReason="focused_element_unreadable";return nil}
         // Fetch one coherent attribute batch instead of four synchronous IPCs.
         let names=(includeContent ? [kAXRoleAttribute,kAXSubroleAttribute,kAXValueAttribute,kAXSelectedTextRangeAttribute] : [kAXRoleAttribute,kAXSubroleAttribute]) as CFArray
         var values:CFArray?
         let began=ProcessInfo.processInfo.systemUptime
         if traceLatency{log("attributes_query_started",["snapshotID":id,"includeContent":includeContent,"uptime":began])}
-        let result=AXUIElementCopyMultipleAttributeValues(element,names,[],&values)
+        let result=(BasicMonitorMetrics.shared.measured(.axBatch){AXUIElementCopyMultipleAttributeValues(element,names,[],&values)})
         let duration=(ProcessInfo.processInfo.systemUptime-began)*1000
         if traceLatency{log("attributes_query_finished",["snapshotID":id,"durationMs":duration,"result":result.rawValue])}
         if duration>5{log("snapshot_batch_latency",["ms":duration,"result":result.rawValue])}
@@ -390,7 +393,7 @@ final class MismatchRecoveryEngine:NSObject {
         var range=CFRange();guard AXValueGetValue(raw as! AXValue,.cfRange,&range),range.location>=0,range.length>=0,range.location+range.length<=text.utf16.count else{unavailableReason="selection_invalid";return nil}
         let selection=NSRange(location:range.location,length:range.length)
         guard let content=MismatchTextReader.read(element,value:text,selection:selection) else{unavailableReason="editor_coordinates_unverified";return nil}
-        guard let after=focusedElement(ax,pid:target.processIdentifier),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
+        guard let after=focusedElement(ax,pid:(BasicMonitorMetrics.shared.measured(.applicationPID){target.processIdentifier})),CFEqual(element,after) else{unavailableReason="focus_changed_during_snapshot";return nil}
         return MismatchSnapshot(element:element,text:content.text,selection:selection,selectedText:content.selectedText)
     }
     func observeAvailability(_ snap:MismatchSnapshot?){
@@ -545,7 +548,7 @@ final class MismatchRecoveryEngine:NSObject {
             if sourceMenuPaused {
                 if type == .keyDown || type == .keyUp {
                     let recipient=testEventRecipient?(event) ?? pid_t(exactly:event.getIntegerValueField(.eventTargetUnixProcessID))
-                    if let recipient,recipient>0,recipient==target?.processIdentifier{resumeSourceWork()}
+                    if let recipient,recipient>0,recipient==(BasicMonitorMetrics.shared.measured(.applicationPID){target?.processIdentifier}){resumeSourceWork()}
                     else {
                         if type == .keyDown,[36,53].contains(event.getIntegerValueField(.keyboardEventKeycode)){resumeMenuAfterSelection()}
                         return Unmanaged.passUnretained(event)
@@ -633,6 +636,8 @@ final class MismatchRecoveryEngine:NSObject {
         return Unmanaged.passUnretained(event)
     }
     func sample(synchronous:Bool=false,beforeKey:Bool=false,followingEvent:CGEvent?=nil){
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.mismatchSample);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
+        BasicMonitorMetrics.shared.count(synchronous ? .mismatchSampleSynchronous:.mismatchSampleAsynchronous)
         if recovering {
             observeRecoverySource(currentSource())
             if sourceMenuPaused {
@@ -652,6 +657,7 @@ final class MismatchRecoveryEngine:NSObject {
         consumeIdleSnapshot(snapshot(),allowPrior:beforeKey)
     }
     func consumeIdleSnapshot(_ observed:MismatchSnapshot?,allowPrior:Bool=false) {
+        let monitorSpan=BasicMonitorMetrics.shared.begin(.mismatchConsume);defer{BasicMonitorMetrics.shared.end(monitorSpan)}
         // A queued AX reply can arrive after the source changed. Apply the same
         // preservation/safety gate before it can clear a deferred candidate.
         if enabled,!suspended,!recovering,skipRomanObservation(){return}
@@ -660,7 +666,7 @@ final class MismatchRecoveryEngine:NSObject {
         lastSampleSnapshot=snap
         sourceChanged(currentSource(),snap)
         if incidentTrace.enabled {
-            let (identity,owner,window,epoch)=incidentTrace.fieldRegistry.identify(snap.element,owner:target?.processIdentifier ?? 0,window:snap.incidentGeneration==incidentTrace.collectionGeneration ? snap.incidentWindow:nil,generation:incidentTrace.collectionGeneration)
+            let (identity,owner,window,epoch)=incidentTrace.fieldRegistry.identify(snap.element,owner:(BasicMonitorMetrics.shared.measured(.applicationPID){target?.processIdentifier}) ?? 0,window:snap.incidentGeneration==incidentTrace.collectionGeneration ? snap.incidentWindow:nil,generation:incidentTrace.collectionGeneration)
             var evidence=snap.incidentGeneration==incidentTrace.collectionGeneration ? (snap.incidentAX ?? InputIncidentAXEvidence()):InputIncidentAXEvidence()
             evidence.owner=owner;evidence.window=window;evidence.identityEpoch=epoch
             let change=incidentShapeProbe.observe(identity:identity,text:snap.text,selection:snap.selection,generation:incidentTrace.collectionGeneration,ax:evidence)
@@ -1220,8 +1226,8 @@ final class MismatchRecoveryEngine:NSObject {
     var suspended=false
     var monitorRestartAllowed=false
     static func supports(_ app:NSRunningApplication?)->Bool {
-        guard let app,app.processIdentifier != ProcessInfo.processInfo.processIdentifier else{return false}
-        return !app.isTerminated
+        guard let app,(BasicMonitorMetrics.shared.measured(.applicationPID){app.processIdentifier}) != ProcessInfo.processInfo.processIdentifier else{return false}
+        return !(BasicMonitorMetrics.shared.measured(.applicationTermination){app.isTerminated})
     }
     func cancelDetection(){detectionRevision+=1;plan=nil;planElement=nil;lastSampleSnapshot=nil;heldKeys=[]}
     func failureDiagnostic(_ stage:String,_ reason:String) {
@@ -1289,7 +1295,7 @@ final class MismatchRecoveryEngine:NSObject {
         switchGate?.menuBegan = { [weak self] timestamp in self?.beginSourceMenu(at:timestamp) }
         switchGate?.failed = { [weak self] in self?.monitorTapFailed(2) }
         guard switchGate!.start() else{closeSession();log("start_failed");return}
-        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in self?.sample()}
+        timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in BasicMonitorMetrics.shared.count(.mismatchTimer);self?.sample()}
         followFrontmost();didStart()
     }
     func suspend(_ reason:String){

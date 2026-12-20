@@ -76,24 +76,28 @@ class MacOS:
         self.libproc.proc_pidpath.restype = ctypes.c_int
 
     def process_identity(self, pid):
-        buffer = ctypes.create_string_buffer(4096)
-        if self.libproc.proc_pidpath(pid, buffer, len(buffer)) <= 0:
+        # An exited helper can remain unreaped briefly: proc_pidpath fails while
+        # kill(pid, 0) still succeeds. Re-read the whole identity, never approve
+        # an unknown live PID or infer exit from a failed path/ps query alone.
+        for attempt in range(6):
+            buffer = ctypes.create_string_buffer(4096)
             try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return None
-            raise PreflightError(f'프로세스 {pid}의 실행 경로를 확인할 수 없습니다.')
-        try:
-            started = run(['/bin/ps', '-p', str(pid), '-o', 'lstart=']).stdout.strip()
-        except PreflightError:
-            # Permission probes can exit between proc_pidpath and ps. Only a
-            # confirmed exit is skippable; a live process/query error is not.
-            try:
-                os.kill(pid, 0)
-            except ProcessLookupError:
-                return None
-            raise
-        return (str(pathlib.Path(buffer.value.decode()).resolve()), started)
+                if self.libproc.proc_pidpath(pid, buffer, len(buffer)) <= 0:
+                    raise PreflightError(f'프로세스 {pid}의 실행 경로를 확인할 수 없습니다.')
+                started = run(['/bin/ps', '-p', str(pid), '-o', 'lstart=']).stdout.strip()
+                if not started:
+                    raise PreflightError(f'프로세스 {pid}의 시작 시각을 확인할 수 없습니다.')
+                return (str(pathlib.Path(buffer.value.decode()).resolve()), started)
+            except PreflightError:
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return None
+                except PermissionError as error:
+                    raise PreflightError(f'프로세스 {pid}의 생존 여부를 확인할 수 없습니다.') from error
+                if attempt == 5:
+                    raise
+                time.sleep(0.01)
 
     def processes(self):
         result = subprocess.run(['/usr/bin/pgrep', '-x', 'HanQ'], capture_output=True, text=True)
