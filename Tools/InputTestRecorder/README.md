@@ -41,7 +41,13 @@ bash scripts/test-auto-input-native.sh '<새 결과 JSON 경로>'
 
 ### 연결·검증 범위
 
-자동 시험 도구는 메뉴 진단의 기본 폴더와 명시적인 `--preserve-input-incidents`·`--diagnose-input-incidents` 실행을 지원한다. 메뉴 진단 OFF·읽기 실패·폴더 소유/권한 확인 실패에는 시작하지 않는다. 진단 설정을 임의로 켜거나 한Q의 권한을 초기화하지 않는다. 최신 진단의 조회 결과·포커스 고정 분류를 보존하며 구형 기록과 입력 본문 같은 임의 필드 거부를 유지한다. 별도 수동 기록 앱의 연결 방식은 이 자동 도구와 다르며 아래 준비 조건을 따른다.
+자동 시험 앱은 실행 중인 한Q의 인자와 설정에서 진단 폴더를 찾는다.
+
+1. 폐기된 `--bounded-input-incidents`가 있으면 연결을 거부한다.
+2. 명시한 절대 경로는 `--preserve-input-incidents`, `--diagnose-input-incidents` 순으로 확인한다. 명시한 경로가 잘못되면 메뉴 폴더로 바꾸지 않는다.
+3. 경로 지정 없이 실행한 한Q는 메뉴의 ‘진단 및 로그 → 진단 기록 활성화’가 켜져 있을 때만 사용자 Application Support의 `HanQ Diagnostics/InputIncidents-v1`을 사용한다.
+
+폴더 소유자와 접근 권한을 확인하지 못하면 시작하지 않는다. 자동 시험 앱은 한Q의 진단 설정과 권한을 변경하지 않는다. 실제 입력 시험을 시작하기 전에는 같은 한Q 빌드와 PID에서 새 진단을 쓰고 다시 읽을 수 있는지도 확인한다. 지원하는 조회 결과와 포커스 분류를 보존하고 임의의 입력 본문과 키 값은 거부한다.
 
 앱을 열기만 해서는 Codex를 읽거나 키를 보내지 않는다. 사람이 시작 버튼을 누르고 빈 입력창을 지정해야 한다. 터미널의 `--connection-check`는 한Q 연결만 읽는 점검 모드이며 GUI·Codex 접근·권한 요청·키 입력을 하지 않는다. 번들의 `Contents/Resources/ToolBuild.json`에 도구 소스 해시가 있다.
 
@@ -53,7 +59,9 @@ bash scripts/test-auto-input-native.sh '<새 결과 JSON 경로>'
 
 ### 준비
 
-한Q는 개발 안내의 권한 사전 체크를 마치고 `--diagnose-input-incidents <전용 폴더>`로 실행 중이어야 한다. 실행 중인 한Q가 하나이고 사용자 전용 진단 폴더에 연결할 수 있어야 기록 시작이 활성화된다. 앱은 한Q의 프로세스 인자에서 해당 폴더를 찾는다. 한Q 실행 파일·Documents의 소스 파일을 읽지 않는다.
+수동 기록 앱은 한Q의 실행 인자에서 `--diagnose-input-incidents <전용 폴더>`를 찾아 연결한다. 메뉴에서 진단만 켜거나 `--preserve-input-incidents`만 지정하면 수동 기록을 시작할 수 없다. 두 경로 옵션을 함께 주면 자동 시험 앱과 수동 기록 앱이 다른 폴더를 볼 수 있으므로 수동 시험에는 `--diagnose-input-incidents` 하나만 사용한다.
+
+한Q는 개발 안내의 권한 사전 체크를 마친 상태여야 한다. 실행 중인 한Q가 하나이고 사용자 전용 진단 폴더에 연결할 수 있어야 ‘기록 시작’이 활성화된다. 수동 기록 앱은 한Q 실행 파일이나 프로젝트 소스 파일을 읽지 않는다.
 
 ```sh
 bash scripts/build-input-test-recorder.sh
@@ -77,8 +85,6 @@ open 'build/input-test-recorder/HanQ Input Test Recorder.app'
 - `event-*.json`: 구간 선택, 사용자 정상/누락 관찰, 한Q 수동 스냅샷의 수집, 한Q 종료 관측, 기록 종료 시각.
 - `incidents/`: 기록 시작 후 생성된 한Q의 구조화된 처리 메타데이터. 시작 전에 있던 파일은 제외한다. 원래 입력 본문·키 값·클립보드는 없다.
 - `result.json`: 종료 여부, 수집 파일/바이트·관찰 수·거절 파일 수·수집 불완전 상태와 관측된 한Q 빌드.
-
-일반 실행은 한Q가 저장한 진단 설정이 켜져 있을 때 사용자 Application Support의 `HanQ Diagnostics/InputIncidents-v1`을 사용한다. 명시한 절대 경로는 `--preserve-input-incidents`, `--diagnose-input-incidents` 순으로 확인한다. 폐기한 `--bounded-input-incidents`는 거부한다. 연결 확인 뒤에도 실제 시험 준비에는 같은 한Q 빌드와 PID의 새 진단 쓰기·재읽기를 따로 확인한다.
 
 도구는 새 `Shared-v1/*.hqdiag` 사건의 참조와 해시를 검증하고, 필요한 관측을 복원한 뒤 허용된 필드만 JSON으로 저장한다. 기존 참조 파일은 독립된 새 사건으로 세지 않는다. 읽기·포커스 정보가 있는 합성 표본과 이전 JSON을 도구에서 검사한다. 한Q 본체에서 이전 진단 형식을 다시 지원하는 변경은 없다.
 
