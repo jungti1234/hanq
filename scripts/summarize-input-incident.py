@@ -251,10 +251,19 @@ def summarize(data):
     run_id=data.get('runID')
     apps=application_info(data['applicationInfo']) if 'applicationInfo' in data else None
     app_ids=set(row['id'] for row in apps['records'])|set(apps['unavailableReferences']) if apps else set()
+    preservation=capture_preservation(data['capturePreservation']) if 'capturePreservation' in data else None
+    # The writer can omit the app table after dropping shape baselines. Preserve
+    # only the numeric references, scoped to this capture, without inventing a PID.
+    omitted_app_table = (
+        type(data.get('phase')) is int and data['phase'] == 1
+        and preservation is not None and preservation.get('postMetadataLimited') is True
+        and 'applicationInfo' not in data and 'shapeBaselines' not in data
+    )
     app_rows=[]
     def check_app_refs(value):
         refs=application_references(value)
-        if set(refs.values())-{0}-app_ids:raise ValueError('application reference missing from metadata')
+        if not omitted_app_table and set(refs.values()) - {0} - app_ids:
+            raise ValueError('application reference missing from metadata')
         return refs
     for baseline in (shape_baselines(data['shapeBaselines']) if 'shapeBaselines' in data else []):
         for point in [baseline.get('current'),baseline.get('previous')]:
@@ -292,7 +301,6 @@ def summarize(data):
         'handoff_no_history','handoff_expired','handoff_text_mismatch','handoff_accepted',
         'manual_edit','keyboard_capture','onset_repair','onset_reservation','handoff_uninitialized','observation_allowed'],start=1))
     storage=storage_status(data['storageBeforeWrite']) if 'storageBeforeWrite' in data else None
-    preservation=capture_preservation(data['capturePreservation']) if 'capturePreservation' in data else None
     backlog=capture_backlog(data['captureBacklog']) if 'captureBacklog' in data else None
     delivery=data.get('decisionDelivery')
     queue_overflow=[]

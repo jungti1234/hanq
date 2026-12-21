@@ -226,6 +226,66 @@ check(capturedTrace.capturePreservation?.requests.first?.requestID == requestID 
 try archiveSession.collect(scenario: "ordinary")
 check(archiveSession.copied == 1 && archiveSession.rejected == 3, "repeat scan is stable")
 try archiveSession.finish(scenario: "ordinary")
+// fittingPostMetadata can keep observations after dropping the app table.
+// A flag alone must never make an invalid identity or malformed capture valid.
+do {
+    let refs = ["target": 3, "owner": 4]
+    let request: [String: Any] = ["trigger": 1, "milliseconds": 42, "afterSequence": 1,
+                                  "lane": 2, "detail": 0, "event": 0, "inputOrigin": 0]
+    let closed: [String: Any] = ["deferred": false, "requests": [request], "postCapacity": 128,
+                                 "postOmittedFrames": 0, "closed": true, "closedMilliseconds": 43,
+                                 "endedOnShutdown": false]
+    var limited = closed
+    limited["postMetadataLimited"] = true
+    var read = frame
+    read["kind"] = 2; read["lane"] = 6; read["category"] = 2; read["applications"] = refs
+    var shape = frame
+    shape["sequence"] = 2; shape["kind"] = 3; shape["lane"] = 6; shape["field"] = 2
+    let evidence: [String: Any] = ["applications": refs, "baselineSequence": 2, "phase": 1,
+        "firstMilliseconds": 42, "lastMilliseconds": 42, "observations": 1, "coalesced": 0,
+        "comparisonKnown": false, "contentChanged": false, "selectionChanged": false,
+        "editingChanged": false, "gap": false, "editing": false]
+    shape["shapeEvidence"] = evidence
+    var post = identified
+    post["phase"] = 1; post["capturePreservation"] = limited; post["frames"] = [read, shape]
+    func decode(_ changes: [String: Any]) throws -> RecorderTrace {
+        try RecorderTrace.decode(JSONSerialization.data(withJSONObject: post.merging(changes) { _, new in new }))
+    }
+    let saved = try decode([:])
+    let restored = try RecorderTrace.decode(JSONEncoder().encode(saved))
+    check(restored.applicationInfo == nil && restored.capturePreservation?.postMetadataLimited == true,
+          "limited post preserved without invented identities")
+    let pair = DiagnosticApplicationReferences(target: 3, owner: 4)
+    check(restored.frames.count == 2 && restored.frames[0].applications == pair &&
+          restored.frames[1].shapeEvidence?.applications == pair, "opaque read and shape references retained")
+    let table: [String: Any] = ["schema": 1, "records": [], "unavailableReferences": [3, 4]]
+    let explicit = try decode(["applicationInfo": table])
+    check(explicit.applicationInfo?.unavailableReferences == [3, 4], "explicit missing references retained")
+    var incomplete = table
+    incomplete["unavailableReferences"] = [3]
+    var open = limited
+    open["closed"] = false; open.removeValue(forKey: "closedMilliseconds")
+    let badPosts: [[String: Any]] = [
+        ["phase": 0], ["capturePreservation": closed], ["capturePreservation": open],
+        ["applicationInfo": incomplete], ["applicationInfo": NSNull()], ["shapeBaselines": []],
+        ["frames": [frame.merging(["applications": refs]) { _, new in new }]]
+    ]
+    for changes in badPosts {
+        check((try? decode(changes)) == nil, "limited post rejects invalid context")
+    }
+    let badReferences: [[String: Any]] = [
+        ["target": -1, "owner": 4], ["target": 3, "owner": 2147483648],
+        ["target": true, "owner": 4], ["target": 3, "owner": 4, "text": "PRIVATE"]
+    ]
+    for bad in badReferences {
+        var r = read, s = shape, nested = evidence
+        r["applications"] = bad; nested["applications"] = bad; s["shapeEvidence"] = nested
+        for row in [r, s] {
+            check((try? decode(["frames": [row]])) == nil, "invalid limited reference refused")
+        }
+    }
+}
+
 // Export only fixed synthetic captures to the private test runner.
 if CommandLine.arguments.dropFirst().elementsEqual(["--write-fixtures"]) {
     let stage = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)

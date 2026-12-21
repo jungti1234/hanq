@@ -87,6 +87,38 @@ class IncidentSummaryTests(unittest.TestCase):
         for change in [dict(detail=0),dict(detail=11),dict(detail=7),dict(lane=2),dict(event=1),dict(text='PRIVATE')]:
             with self.assertRaises(ValueError):summary.summarize(dict(data,capturePreservation=dict(preserved,requests=[dict(request,**change)])))
 
+    def test_closed_post_without_app_table_retains_only_numeric_references(self):
+        request = dict(trigger=1, milliseconds=42, afterSequence=1, lane=2, detail=0, event=0, inputOrigin=0)
+        closed = dict(deferred=False, requests=[request], postCapacity=128, postOmittedFrames=0,
+                      closed=True, closedMilliseconds=43, endedOnShutdown=False)
+        limited = dict(closed, postMetadataLimited=True)
+        refs = dict(target=3, owner=4)
+        read = dict(frame(6, 2, category=2, ms=42), sequence=1, applications=refs)
+        evidence = dict(phase=1, firstMilliseconds=42, lastMilliseconds=42, observations=1, coalesced=0,
+                        baselineSequence=2, comparisonKnown=False, contentChanged=False, selectionChanged=False,
+                        editingChanged=False, gap=False, editing=False, applications=refs)
+        shape = dict(frame(6, 3, ms=42), sequence=2, field=2, count=10, selected=False, shapeEvidence=evidence)
+        post = dict(schema=1, trigger=1, phase=1, frames=[read, shape], capturePreservation=limited)
+        result = summary.summarize(post)
+        self.assertIsNone(result['application_info'])
+        self.assertTrue(result['capture_preservation']['postMetadataLimited'])
+        self.assertEqual([(f['kind'], f['target'], f['owner']) for f in result['application_observations']],
+                         [('read', 3, 4), ('shape', 3, 4)])
+        table = dict(schema=1, records=[], unavailableReferences=[3, 4])
+        self.assertEqual(summary.summarize(dict(post, applicationInfo=table))['application_info'], table)
+        invalid = [
+            dict(phase=0), dict(phase=True), dict(capturePreservation=closed),
+            dict(capturePreservation=dict(limited, closed=False, closedMilliseconds=None)),
+            dict(applicationInfo=None), dict(applicationInfo=dict(table, unavailableReferences=[3])),
+            dict(shapeBaselines=[]), dict(frames=[dict(read, category=1)]),
+        ]
+        for ref in (dict(refs, target=-1), dict(refs, owner=2**31), dict(refs, owner=True), dict(refs, text='PRIVATE')):
+            invalid.append(dict(frames=[dict(read, applications=ref)]))
+            invalid.append(dict(frames=[dict(shape, shapeEvidence=dict(evidence, applications=ref))]))
+        for changes in invalid:
+            with self.subTest(changes=changes), self.assertRaises(ValueError):
+                summary.summarize(dict(post, **changes))
+
     def test_capture_preservation_backlog_and_privacy(self):
         request=dict(trigger=5,milliseconds=20,afterSequence=10,lane=8,detail=31,event=0,inputOrigin=0)
         preserved=dict(deferred=True,requests=[request],postCapacity=4096,postOmittedFrames=0,closed=True,closedMilliseconds=1020,endedOnShutdown=False)

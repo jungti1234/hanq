@@ -428,9 +428,20 @@ struct RecorderTrace: Codable {
                   dict.count <= 8 && dict.allSatisfy { Int($0.key).map { (1...8).contains($0) } == true && $0.value >= 0 }
               }),
               value.frames.allSatisfy(Self.validFrame) else { throw RecorderError.invalidTrace }
+        if let preserved = value.capturePreservation, !preserved.valid { throw RecorderError.invalidTrace }
+        // fittingPostMetadata drops the baselines before the app table. Only that closed
+        // post segment can carry opaque app IDs without a table. Never infer identities.
+        let omittedAppTable = value.phase == 1 && value.capturePreservation?.postMetadataLimited == true
+            && object["applicationInfo"] == nil && object["shapeBaselines"] == nil
         let appIDs=Set(value.applicationInfo?.records.map(\.id) ?? []).union(value.applicationInfo?.unavailableReferences ?? [])
         let references=value.frames.flatMap{[$0.applications,$0.shapeEvidence?.applications].compactMap{$0}}+(value.shapeBaselines ?? []).flatMap{[$0.current.evidence.applications,$0.previous?.evidence.applications].compactMap{$0}}
-        guard references.allSatisfy({$0.valid && Set([$0.target,$0.owner]).subtracting([0]).isSubset(of:appIDs)}) else{throw RecorderError.invalidTrace}
+        for ref in references {
+            guard ref.valid else { throw RecorderError.invalidTrace }
+            if !omittedAppTable {
+                guard ref.target == 0 || appIDs.contains(ref.target),
+                      ref.owner == 0 || appIDs.contains(ref.owner) else { throw RecorderError.invalidTrace }
+            }
+        }
         if let baselines=value.shapeBaselines {
             guard baselines.count<=8,Set(baselines.map{$0.lane}).count==baselines.count,baselines.allSatisfy({$0.valid}) else{throw RecorderError.invalidTrace}
         }
@@ -447,7 +458,6 @@ struct RecorderTrace: Codable {
         if let delivery=value.observationDelivery {guard delivery.valid else{throw RecorderError.invalidTrace}}
         if let timing=value.captureTiming {guard timing.valid else{throw RecorderError.invalidTrace}}
         if let storage=value.storageBeforeWrite {guard storage.valid else{throw RecorderError.invalidTrace}}
-        if let preserved=value.capturePreservation{guard preserved.valid else{throw RecorderError.invalidTrace}}
         if let backlog=value.captureBacklog{guard backlog.valid else{throw RecorderError.invalidTrace}}
         return value
     }
