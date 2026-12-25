@@ -95,6 +95,7 @@ final class MismatchRecoveryEngine:NSObject {
         eventOrigins.removeValue(forKey:event.getIntegerValueField(.eventSourceUserData))
         return original.timestamp
     }
+    func clearObservationOrigins() { eventOrigins.removeAll() }
     func discardEventOrigin(_ token:Int64){eventOrigins.removeValue(forKey:token)}
     private func origin(_ type:CGEventType,_ event:CGEvent)->EventOrigin? {
         guard let value=eventOrigins[event.getIntegerValueField(.eventSourceUserData)],value.code==event.getIntegerValueField(.keyboardEventKeycode),value.type==type else{return nil}
@@ -514,6 +515,7 @@ final class MismatchRecoveryEngine:NSObject {
             monitorTapFailed(1)
             return Unmanaged.passUnretained(event)
         }
+        if suspended { observationPause?.observe(type, event) }
         guard enabled,!suspended else{return Unmanaged.passUnretained(event)}
         guard canObserve() else{
             incidentTrace.decision(.event,.observationBlocked,event:event)
@@ -960,8 +962,21 @@ final class MismatchRecoveryEngine:NSObject {
     func retryKorean(_ candidate:MismatchRecoveryPlan,_ observed:MismatchSnapshot){
         guard recovering,!rollingBack,let field=planElement,CFEqual(observed.element,field) else{park("retry_context_not_exact_roman");return}
         guard let fresh=recoverySnapshot("retry_korean",retry:{[weak self] in self?.retryKorean(candidate,observed)}) else{return}
-        guard CFEqual(fresh.element,field),fresh.text==observed.text,fresh.selection==observed.selection,
-              currentSource()==recoverySourceID,candidate.matches(text:fresh.text,selection:fresh.selection) else{park("retry_context_not_exact_roman");return}
+        let sameField = CFEqual(fresh.element, field)
+        let sameText = fresh.text.utf16.elementsEqual(observed.text.utf16)
+        let sameSelection = fresh.selection == observed.selection
+        let sameSource = currentSource() == recoverySourceID
+        let exact = candidate.matches(text: fresh.text, selection: fresh.selection)
+        guard sameField, fresh.text == observed.text, sameSelection, sameSource, exact else {
+            // No edit is authorized. Distinguish a missing replay at the original
+            // insertion point from a selection, partial result or changed target.
+            let missing = replayStarted && sameField && sameText && sameSelection && sameSource &&
+                fresh.text.utf16.elementsEqual(candidate.before.utf16) &&
+                fresh.selection == NSRange(location: candidate.caret, length: 0)
+            InputDiagnostics.shared.record("mismatch.retry field=\(sameField) text=\(sameText) selection=\(sameSelection) source=\(sameSource) exact=\(exact) missing=\(missing)")
+            park(missing ? "replay_insertion_missing" : "retry_context_not_exact_roman")
+            return
+        }
         var retry=candidate;retry.captureObserved(text:fresh.text);currentPlan=retry
         // Every replayed key is present in a proved failure rendering. Re-editing
         // this exact range cannot duplicate it; preserve the following queue.
@@ -1216,6 +1231,7 @@ final class MismatchRecoveryEngine:NSObject {
     }
     func park(_ reason:String){
         monitorRestartAllowed=false
+        observationPause = observationPause(after: reason)
         failureDiagnostic("park",reason)
         clearSourceInteraction()
         // Focus/text changes cannot be undone safely. Keep the queue in memory and
@@ -1224,7 +1240,9 @@ final class MismatchRecoveryEngine:NSObject {
         activationShortcut.cancel();systemSwitch.cancel();snapshotWaitStarted=nil
         recoveryEpoch+=1
         retained.append(contentsOf:pending);pending=[]
+        isolatedArchive = observationPause == nil ? nil : retained.map(ObjectIdentifier.init)
         suspended=true
+        asyncReady=nil;asyncRequest=nil;idleSnapshotRequest=nil;deferredCandidateEpoch=nil
         didRetainInput()
         recovering=false;rollingBack=false;plan=nil;planElement=nil;currentPlan=nil;heldKeys=[];deliveredHeldKeys=[];queuedSelectAll=false;queuedSelectAllText=nil;selectAllReleases=0
         log("monitor_suspended")
@@ -1232,7 +1250,10 @@ final class MismatchRecoveryEngine:NSObject {
         if stopAfterRollback{stopAfterRollback=false;closeSession()}
     }
     @objc func copyPending(){
-        let text=(retained+pending).filter{$0.type == .keyDown}.map{event -> String in
+        guard !recovering, pending.isEmpty, !retained.isEmpty else { return }
+        observationPause = nil
+        isolatedArchive = nil
+        let text=retained.filter{$0.type == .keyDown}.map{event -> String in
             let code=UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             guard event.flags.intersection([.maskCommand,.maskControl,.maskAlternate]).isEmpty,
                   let text=MismatchRecoveryPlan.character(code,event.flags.contains(.maskShift)) else{return "[keyCode:\(code)]"}
@@ -1254,6 +1275,12 @@ final class MismatchRecoveryEngine:NSObject {
     var willBeginRepair:()->Void = {}
     var didVerifyReplay:(MismatchReplayLedger,MismatchSnapshot)->Void = {_,_ in}
     var didRetainInput:()->Void = {}
+    var observationPause: MismatchObservationPause?
+    // Only an already isolated, unchanged archive may survive a tap rebuild.
+    var isolatedArchive: [ObjectIdentifier]?
+    var archiveUnchanged: Bool {
+        isolatedArchive == retained.map(ObjectIdentifier.init)
+    }
     var suspended=false
     var monitorRestartAllowed=false
     static func supports(_ app:NSRunningApplication?)->Bool {
@@ -1264,7 +1291,14 @@ final class MismatchRecoveryEngine:NSObject {
     func failureDiagnostic(_ stage:String,_ reason:String) {
         // Only ordinal codes from fixed product reasons, never arbitrary strings.
         // Keep retired reason slots stable for existing diagnostic codes.
-        let reasons=["pre_edit_mismatch","selection_failed","selection_not_applied","selected_text_not_verified","english_selection_failed","korean_selection_failed","source_switch_timeout","delete_not_verified","rollback_context_not_intact","buffer_result_not_verified","delivery_source_timeout","delivery_source_selection_failed","buffer_roman_retry_unavailable","source_menu_focus_changed","menu_source_restore_failed","caps_during_unsettled_source","menu_during_unsettled_source","final_source_context_changed","korean_retry_exhausted","recovery_deadline","paced_replay_unsafe_context","paced_replay_source_changed","paced_replay_allocation_failed","activation_context_changed","activation_boundary_changed","partial_replay_retry_exhausted"]
+        let reasons=["pre_edit_mismatch","selection_failed","selection_not_applied","selected_text_not_verified","english_selection_failed","korean_selection_failed","source_switch_timeout","delete_not_verified","rollback_context_not_intact","buffer_result_not_verified","delivery_source_timeout","delivery_source_selection_failed","buffer_roman_retry_unavailable","source_menu_focus_changed","menu_source_restore_failed","caps_during_unsettled_source","menu_during_unsettled_source","final_source_context_changed","korean_retry_exhausted","recovery_deadline","paced_replay_unsafe_context","paced_replay_source_changed","paced_replay_allocation_failed","activation_context_changed","activation_boundary_changed","partial_replay_retry_exhausted",
+            "retry_context_not_exact_roman","buffer_repair_range_invalid","buffer_repair_surroundings_changed",
+            "committed_result_changed","committed_result_unreadable","committed_pending_context_changed",
+            "composition_commit_context_changed","composition_resume_exhausted","frontmost_app_changed",
+            "another_edit_started","committed_cancel_unverified","committed_gate_closed",
+            "expected_korean_unavailable","prefix_confirmation_context_lost","prefix_not_visible",
+            "external_source_context_changed","focus_changed_during_recovery","unsupported_buffered_edit",
+            "replay_insertion_missing"]
         let code=reason.hasSuffix("_deadline") ? 20:(reasons.firstIndex(of:reason).map{$0+1} ?? 0)
         // A recurrence can be inspected without restarting into diagnostic
         // mode. Fixed ordinal states only; no editor/text/key/clipboard data.
@@ -1283,7 +1317,7 @@ final class MismatchRecoveryEngine:NSObject {
         }
     }
     func start(){
-        guard !enabled,tap==nil,!suspended,retained.isEmpty,AXIsProcessTrusted() else{return}
+        guard !enabled,tap==nil,!suspended,(retained.isEmpty || canRearmArchive),AXIsProcessTrusted() else{return}
         guard KeyboardStateMirror.shared.start() else{log("state_boundary_failed");return}
         followsFrontmost=true;target=nil;ax=nil
         let mask:CGEventMask=[CGEventType.keyDown,.keyUp,.flagsChanged,.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].reduce(0){$0 | (1 << $1.rawValue)}
@@ -1330,13 +1364,17 @@ final class MismatchRecoveryEngine:NSObject {
         followFrontmost();didStart()
     }
     func suspend(_ reason:String){
-        if reason != "tap_disabled" {monitorRestartAllowed=false}
+        if reason != "tap_disabled" {
+            monitorRestartAllowed = reason == "input_unavailable" && canRearmArchive
+            if monitorRestartAllowed { suspended = true }
+        }
         let reasons=["tap_disabled","switch_gate_disabled","input_unavailable","hanq_input_stopped"]
         InputDiagnostics.shared.record("mismatch.suspend reasonCode=\(reasons.firstIndex(of:reason).map{$0+1} ?? 0)")
         if recovering || !pending.isEmpty{park(reason)}
         closeSession()
     }
     func closeSession(){
+        if observationPause != nil { observationPause = nil; didRetainInput() }
         clearSourceInteraction()
         passedSourceMenuKeys=[]
         idleSnapshotRequest=nil;detectionRevision+=1

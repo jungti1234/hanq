@@ -5,6 +5,9 @@ import Carbon
 final class MismatchRecoveryController: NSObject {
     let engine=MismatchRecoveryEngine()
     var canRun:()->Bool = { false }
+    var canResumeObservation: () -> Bool = { false }
+    var testMonitorHealthy: (() -> Bool)?
+    var observationLayout: () -> String = InputSourceAccess.currentLayoutID
     var active=false
     var timer:Timer?
     var retryAt=0.0
@@ -27,8 +30,13 @@ final class MismatchRecoveryController: NSObject {
             if engine.enabled{engine.suspend("input_unavailable")}
             return
         }
-        if engine.enabled,!engine.suspended,!engine.monitorTapsHealthy {
+        if engine.enabled, (!engine.suspended || (engine.tap != nil && engine.canRearmArchive)),
+           !(testMonitorHealthy?() ?? engine.monitorTapsHealthy) {
             engine.monitorTapFailed(3)
+            return
+        }
+        if engine.enabled, engine.suspended {
+            checkObservationPause()
             return
         }
         let instant=now()
@@ -39,7 +47,16 @@ final class MismatchRecoveryController: NSObject {
                 restartTimes.append(instant)
             }
             retryAt=instant+2
+            let needsObservation = engine.canRearmArchive
             if let testStartMonitor{testStartMonitor()}else{engine.start()}
+            if needsObservation {
+                engine.suspended = true
+                engine.monitorRestartAllowed = !engine.enabled
+                if engine.enabled {
+                    engine.observationPause = MismatchObservationPause(revision: engine.detectionRevision,
+                        process: engine.target?.processIdentifier ?? 0)
+                }
+            }
         }
     }
     func stop(){active=false;timer?.invalidate();timer=nil;engine.suspend("hanq_input_stopped")}

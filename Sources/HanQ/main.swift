@@ -177,6 +177,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     lazy var mismatchRecovery: MismatchRecoveryController = {
         let controller=MismatchRecoveryController()
         controller.engine.sourceEvidence=self.inputSourceEvidence
+        controller.canResumeObservation = { [weak self] in
+            guard let self else { return false }
+            return self.koreanEnabled && self.inputInterruption == nil &&
+                !self.filter.consuming && !self.optionFilter.consuming && !self.sourceSwitchBarrier.busy
+        }
         controller.canRun = { [weak self] in
             guard let self else{return false}
             return self.enabled && self.permissionGranted && !self.updateRestricted && self.tap != nil
@@ -1259,6 +1264,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         hudItem.isEnabled = permissionGranted && !updateRestricted
         menuStatus.title = permissionGranted ? status.stringValue : "손쉬운 사용 권한을 기다리고 있어요"
         menuStatus.toolTip = nil
+        if permissionGranted, enabled, let notice = mismatchRecovery.engine.observationNotice {
+            menuStatus.title += " · 입력 불일치 자동 보정 중단"
+            menuStatus.toolTip = notice
+        }
         if let reason = inputInterruption, permissionGranted {
             menuStatus.title = reason.status
             menuStatus.toolTip = reason.explanation + "\n" + reason.guidance

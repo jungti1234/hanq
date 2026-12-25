@@ -47,6 +47,12 @@ private func checkRepeatedMonitorInterruption(_ first: Int, _ second: Int, initi
 }
 
 func runMonitorLifecycleTests(){
+    runFreshInputTests { controller in
+        controller.canResumeObservation = { true }
+        controller.testMonitorHealthy = { true }
+        controller.observationLayout = { "com.apple.keylayout.2SetHangul" }
+    }
+    runObservationPauseTests()
     for (first, second) in [(1, 2), (2, 1)] {
         checkRepeatedMonitorInterruption(first, second, initiallyBusy: false)
         checkRepeatedMonitorInterruption(first, second, initiallyBusy: true)

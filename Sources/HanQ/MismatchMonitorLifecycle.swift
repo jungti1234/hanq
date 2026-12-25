@@ -1,11 +1,19 @@
 import AppKit
 
 extension MismatchRecoveryEngine {
-    /// Discard a disabled registration after the callback returns. Only an idle
-    /// monitor may be rebuilt; an interrupted edit or retained input stays parked.
+    var canRearmArchive: Bool {
+        archiveUnchanged && pending.isEmpty && !recovering && !rollingBack &&
+        !stopAfterRollback && heldKeys.isEmpty && deliveredHeldKeys.isEmpty &&
+        keyDownSources.isEmpty && observationPause?.pressed.isEmpty != false &&
+        switchGate?.filter.consuming != true && !systemSwitch.unsettled && !sourceWorkPaused
+    }
+
+    /// Never re-arm an interrupted edit, an unknown archive, or a pressed key.
     func monitorTapFailed(_ kind:Int) {
         guard enabled else{return}
-        if !suspended {
+        if canRearmArchive {
+            monitorRestartAllowed = true
+        } else if !suspended {
             monitorRestartAllowed = !recovering && !rollingBack &&
                 pending.isEmpty && retained.isEmpty && switchGate?.filter.consuming != true
         }
@@ -22,7 +30,7 @@ extension MismatchRecoveryEngine {
 
     func prepareIdleMonitorRestart()->Bool {
         guard monitorRestartAllowed,!enabled,tap==nil,!recovering,!rollingBack,
-              pending.isEmpty,retained.isEmpty else{return false}
+              pending.isEmpty,(retained.isEmpty || canRearmArchive) else{return false}
         monitorRestartAllowed=false;suspended=false
         cancelDetection()
         InputDiagnostics.shared.record("mismatch.idle_monitor_restart")
