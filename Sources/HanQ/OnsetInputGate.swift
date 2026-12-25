@@ -207,6 +207,9 @@ final class OnsetInputGate {
     var diagnosticEvent:((CGEventType,CGEvent,Bool,Double,InputIncidentTrace.CallbackStart?)->Void)?
     var didProcessPhysicalKey:((CGEvent,Bool)->Void)?
     func receive(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>? {
+        // A retired tap still hears that it was switched off. That is neither
+        // input nor a fault, so it must not look like one in the diagnostics.
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput,!healthy(){return Unmanaged.passUnretained(event)}
         let incidentStart=diagnosticEvent == nil ? nil:incidentTrace.beginCallback(type)
         let began=diagnosticEvent == nil ? nil:ProcessInfo.processInfo.systemUptime
         var control=InputIncidentControl.begin(incidentTrace,type,event)
@@ -312,6 +315,17 @@ final class OnsetGateThread {
     let gate:OnsetInputGate
     var thread:Thread?
     init(_ gate:OnsetInputGate){self.gate=gate}
+    /// The system may already have handed keys to this tap. An unanswered key is
+    /// dropped when the port goes away, so answer them first. Emptying the queue
+    /// before the disable keeps a later key from overtaking an earlier one.
+    static func retire(_ port:CFMachPort,limit:Double=0.1,disable:()->Void){
+        let deadline=ProcessInfo.processInfo.systemUptime+limit
+        func answer(_ wait:Double){
+            while CFRunLoopRunInMode(.defaultMode,wait,true) == .handledSource,ProcessInfo.processInfo.systemUptime<deadline {}
+        }
+        answer(0);disable();answer(0.01)
+        CFMachPortInvalidate(port)
+    }
     func start(){
         guard KeyboardStateMirror.shared.start() else {gate.stop();gate.failed?("state_boundary_failed");return}
         let worker=Thread{[self] in
@@ -336,7 +350,7 @@ final class OnsetGateThread {
                 if !AXIsProcessTrusted(){gate.stop();DispatchQueue.main.async{self.gate.failed?("permission_revoked")}}
                 gate.poll()
             }
-            CGEvent.tapEnable(tap:tap,enable:false);CFMachPortInvalidate(tap)
+            Self.retire(tap){CGEvent.tapEnable(tap:tap,enable:false)}
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.commonModes)
         }
         worker.name="HanQ bounded input gate";thread=worker;worker.start()

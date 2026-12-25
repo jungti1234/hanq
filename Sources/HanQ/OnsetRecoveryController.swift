@@ -17,6 +17,17 @@ final class OnsetRecoveryController: NSObject {
     var healthySince:Double?
     var now:()->Double = { ProcessInfo.processInfo.systemUptime }
     var launchEngine:(OnsetRecoveryEngine)->Void = { $0.start() }
+    // While apps switch, the system can briefly have no process object for the
+    // app that just came forward. The gate never started, so nothing failed:
+    // look again shortly, then leave it to the periodic tick.
+    var startRetries=0
+    func retryStart(_ next:OnsetRecoveryEngine){
+        guard startRetries<10 else{return}
+        startRetries+=1
+        DispatchQueue.main.asyncAfter(deadline:.now()+0.01){[weak self,weak next] in
+            guard let self,let next,self.engine === next,!next.enabled else{return};self.tick()
+        }
+    }
     func noteFailure(){
         failed=true;healthySince=nil
         retryAt=now()+retryDelay;retryDelay=min(8,retryDelay*2)
@@ -38,7 +49,9 @@ final class OnsetRecoveryController: NSObject {
         }
         engine=next;failed=false;healthySince=now()
         launchEngine(next)
-        if !next.enabled{noteFailure()}
+        if next.enabled{startRetries=0}
+        else if next.gate == nil{retryStart(next)}
+        else{noteFailure()}
     }
     var probeRunning = false
     var active=false
@@ -93,6 +106,7 @@ final class OnsetRecoveryController: NSObject {
                 else { engine.closeSession() }
             }
             if !target { return }
+            startRetries=0
         }
         if engine?.enabled != true { boundPID=frontPID;replaceStoppedEngine() }
         else if let since=healthySince,now()-since>=5 { retryDelay=1 }

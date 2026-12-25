@@ -223,9 +223,25 @@ final class OnsetRecoveryEngine:NSObject {
             beginRecovery(candidate,snap,passed:p);return true
         }
     }
+    // A restarted session has no outside observation until its first periodic
+    // read, so a key typed right after returning to an app passes unnoticed.
+    // Read once before that key. This never holds input or infers a field.
+    var awaitingFirstObservation=false
+    var readingFirstInput=false
+    func observeFirstInput(_ type:CGEventType,_ event:CGEvent){
+        guard awaitingFirstObservation,enabled,!recovering,!waitingForContext,type == .keyDown,
+              event.getIntegerValueField(.keyboardEventAutorepeat)==0,
+              event.flags.intersection([.maskCommand,.maskControl,.maskAlternate,.maskAlphaShift,.maskSecondaryFn]).isEmpty,
+              let layout=currentLayout(),
+              (event.flags.contains(.maskShift) ? layout.shifted:layout.normal)[UInt16(event.getIntegerValueField(.keyboardEventKeycode))] != nil else{return}
+        awaitingFirstObservation=false
+        readingFirstInput=true;defer{readingFirstInput=false}
+        sample(purpose:.beforeInput)
+    }
     // Called before an ordinary event leaves the main tap. The tail gate's
     // atomic claim rejects any event that already passed during the AX read.
     func observeDeferredBeforeInput(_ type:CGEventType,_ event:CGEvent){
+        observeFirstInput(type,event)
         guard enabled,!recovering,!waitingForContext,(gate?.reservation() != nil || gate?.deferredReservation() != nil || gate?.passedObservation() != nil) else{return}
         if type == .flagsChanged,[56,60].contains(UInt16(event.getIntegerValueField(.keyboardEventKeycode))),
            event.flags.intersection([.maskCommand,.maskControl,.maskAlternate,.maskAlphaShift,.maskSecondaryFn]).isEmpty {return}
@@ -359,7 +375,8 @@ final class OnsetRecoveryEngine:NSObject {
         earlyObservationTime=nil;earlyObservedField=nil;earlyWaiting=false
         let layout=currentLayout()
         let eligible=observed==nil && unavailableReason=="not_supported_text_field" && layout != nil
-        if eligible{earlyBaseline=lastEditable;observeOutsideEditors()}
+        if eligible || observed != nil{awaitingFirstObservation=false}
+        if eligible{earlyBaseline=lastEditable;if !readingFirstInput{observeOutsideEditors()}}
         gate.configureEarly(eligible,sourceID:layout?.sourceID ?? "",normal:Set(layout?.normal.keys.map{$0} ?? []),shifted:Set(layout?.shifted.keys.map{$0} ?? []))
         if let snap=observed {
             if !InputFocusAccess.sameText(lastText,snap.text){lastText=snap.text;log("text",["text":snap.text,"selection":[snap.selection.location,snap.selection.length],"source":currentSource()])}
@@ -399,7 +416,7 @@ final class OnsetRecoveryEngine:NSObject {
     var systemAX:AXUIElement { focusAccess.system }
     func focusedElement(_ app:AXUIElement, pid:pid_t, audit:AXReadAudit?=nil)->AXUIElement? {
         if let element=focusAccess.focusedElement(application:app,pid:pid,audit:audit){return element}
-        if !accessibilityRequested,focusAccess.currentPID()==pid {
+        if !accessibilityRequested,!readingFirstInput,focusAccess.currentPID()==pid {
             accessibilityRequested=true
             for name in ["AXManualAccessibility","AXEnhancedUserInterface"] {
                 guard AXIsProcessTrusted(),focusAccess.currentPID()==pid else{break}
@@ -599,7 +616,7 @@ final class OnsetRecoveryEngine:NSObject {
             self.requestImmediateObservation()
         }
         gate.beat();gateThread=OnsetGateThread(gate)
-        enabled=true;recovering=false;lastEditable=nil;pending=[];locked=nil;lastText=nil;lastSource=InputSourceAccess.currentID()
+        enabled=true;awaitingFirstObservation=true;recovering=false;lastEditable=nil;pending=[];locked=nil;lastText=nil;lastSource=InputSourceAccess.currentID()
         log("session_start",["toolVersion":"0.1.19","build":20,"mode":"first_consonant","targetPID":target.processIdentifier,"source":lastSource])
         timer=Timer.scheduledTimer(withTimeInterval:0.02,repeats:true){[weak self] _ in self?.automaticTick(periodic:true)}
         gateThread?.start()
