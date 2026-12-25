@@ -523,7 +523,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         window.isReleasedWhenClosed = false
         buildPermissionView()
         inputSource.onObservation = { [weak self] snapshot in
-            guard let self,!self.mismatchRecovery.engine.recovering else{return}
+            guard let self,!self.mismatchRecovery.busy else{return}
             let id=snapshot?.id ?? "unknown"
             self.safariActivation.observed(id)
             if self.inputSourceEvidence.observe(id) {
@@ -698,7 +698,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // The HID gate normally owns these presses. If another event source
         // bypasses that gate, the primary tap must still use the user's intended
         // boundary, not toggle from recovery's temporary English source.
-        if mismatchRecovery.busy {
+        if mismatchRecovery.engine.takeToggleWhileSettling(at:timestamp) {return noErr}
+        if mismatchRecovery.engine.recovering {
             var evidence=InputIncidentControl();evidence.route=InputIncidentControl.Route.recoveryRedirect.rawValue;evidence.runtime=64
             InputIncidentTrace.shared.control(.main,.flagsChanged,nil,evidence)
             mismatchRecovery.engine.userToggleDuringRecovery(at: timestamp)

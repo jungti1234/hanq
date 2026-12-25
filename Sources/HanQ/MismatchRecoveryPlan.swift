@@ -371,3 +371,38 @@ extension MismatchRecoveryPlan {
         classifiedPartialFailure(text:text,selection:selection)?.plan
     }
 }
+
+// The original proof and the delivery history still
+// cover the whole interval. Restrict the edit only after checking both renders.
+extension MismatchRecoveryPlan {
+    func editAfterSpace(text:String,selection:NSRange)->Self? {
+        guard sourceID==KoreanKeyboardLayout.twoSetID,
+              codes.count>1,codes.count<=64,selection.length==0,
+              let i=codes.lastIndex(where:{$0.0==49}),i+1<codes.count,
+              matches(text:text,selection:selection),
+              let expected,expected.utf16.elementsEqual(text.utf16),
+              let left=MismatchKeyboardLayout.render(keys:Array(codes[...i]),sourceID:sourceID),
+              left.hasSuffix(" "),left.utf16.count<roman.utf16.count,
+              roman.utf16.starts(with:left.utf16) else{return nil}
+        let keys=Array(codes[(i+1)...])
+        guard let right=MismatchKeyboardLayout.render(keys:keys,sourceID:sourceID),
+              let whole=MismatchKeyboardLayout.render(keys:codes,sourceID:sourceID),
+              (left+right).utf16.elementsEqual(whole.utf16) else{return nil}
+        let fixed=(before as NSString).replacingCharacters(in:NSRange(location:caret,length:0),with:left)
+        var edit=Self(before:fixed,caret:caret+left.utf16.count,sourceID:sourceID)
+        for (key,shift) in keys {
+            guard edit.append(code:key,shift:shift) else{return nil}
+        }
+        let seen=(roman as NSString).substring(from:left.utf16.count)
+        if !edit.matches(text:text,selection:selection) {
+            guard let part=edit.partialFailurePlan(text:text,selection:selection),
+                  part.roman.utf16.elementsEqual(seen.utf16) else{return nil}
+            edit=part
+        }
+        guard edit.matches(text:text,selection:selection) else{return nil}
+        edit.captureObserved(text:text)
+        guard edit.expected?.utf16.elementsEqual(text.utf16)==true,
+              edit.caret+right.utf16.count==caret+whole.utf16.count else{return nil}
+        return edit
+    }
+}

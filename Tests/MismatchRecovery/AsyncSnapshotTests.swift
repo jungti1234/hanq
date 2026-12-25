@@ -14,6 +14,126 @@ func runAsyncSnapshotTests(){
     pump(0.2);probeTestCheck(finished)
 
     let field=AXUIElementCreateApplication(12345),other=AXUIElementCreateApplication(12346)
+    for refusal in ["unchanged", "moved", "selection", "body", "refused"] {
+        let p = MismatchRecoveryEngine()
+        let original = "앞 내가 w 뒤"
+        var view = MismatchSnapshot(element: field, text: original, selection: NSRange(location: 6, length: 0))
+        var candidate = MismatchRecoveryPlan(before: "앞  뒤", caret: 2)
+        for code: UInt16 in [1, 31, 15, 40, 49, 13] {
+            probeTestCheck(candidate.append(code: code, shift: false))
+        }
+        guard let plan = candidate.partialFailurePlan(text: original, selection: view.selection) else {
+            fatalError("short repair fixture")
+        }
+        var edits = [NSRange](), presses = [Int64](), source = mismatchKoreanID
+        p.enabled = true
+        p.planElement = field
+        p.testSource = { source }
+        p.testSelectSource = { source = $0; return noErr }
+        p.testSnapshot = { view }
+        p.testFastContext = { true }
+        p.testSelectionWritable = { _ in true }
+        p.testSetRange = { target, range in
+            probeTestCheck(CFEqual(field, target))
+            edits.append(range)
+            if refusal == "refused" && edits.count == 2 { return .cannotComplete }
+            view = .init(element: field, text: original, selection: range, selectedText: range.length == 1 ? "w" : nil)
+            return .success
+        }
+        p.testPostAtTap = { event, _ in
+            if event.type == .keyDown { presses.append(event.getIntegerValueField(.keyboardEventKeycode)) }
+            if refusal == "moved" { view = .init(element: other, text: original, selection: view.selection, selectedText: "w") }
+            if refusal == "selection" { view = .init(element: field, text: original, selection: NSRange(location: 0, length: 0)) }
+            if refusal == "body" { view = .init(element: field, text: original + "!", selection: view.selection, selectedText: "w") }
+        }
+        p.beginRecovery(plan, view)
+        let until = Date().addingTimeInterval(1.5)
+        while p.recovering && Date() < until { pump(0.004) }
+        let selected = NSRange(location: 5, length: 1), caret = NSRange(location: 6, length: 0)
+        probeTestCheck(!p.recovering && presses == [13], refusal)
+        probeTestCheck(edits == (["unchanged","refused"].contains(refusal) ? [selected,caret] : [selected]), refusal)
+        if refusal == "unchanged" { probeTestCheck(view.selection == caret && view.text == original) }
+        if refusal == "refused" { probeTestCheck(view.selection == selected) }
+    }
+    for mode in ["accepted","late","none","prefix","selection","other","close","following","backward","gap","ambiguous","pastLimit"] {
+        let p=MismatchRecoveryEngine()
+        p.testSource={mismatchKoreanID}
+        p.recoveryDeadline=ProcessInfo.processInfo.systemUptime+2
+        p.testFastContext={true};p.recovering=true;p.enabled=true;p.planElement=field
+        p.replayStarted=true
+        var baseline=MismatchReplayLedger(before:"앞뒤",caret:1)
+        baseline.append(source:mismatchKoreanID,keys:[(13,false)])
+        p.ledger=baseline
+        func add(_ code:UInt16) {
+            for down in [true,false] {
+                let e=CGEvent(keyboardEventSource:nil,virtualKey:code,keyDown:down)!
+                e.flags=[];p.nextBufferedID+=1
+                e.setIntegerValueField(.eventSourceUserData,value:p.nextBufferedID)
+                p.pendingSources[p.nextBufferedID]=mismatchKoreanID
+                p.pending.append(e)
+            }
+        }
+        add(37);add(mode=="ambiguous" ? 37 : 15)
+        if mode=="gap" { add(46);add(0) }
+        let snap=MismatchSnapshot(element:field,text:"앞ㅈ뒤",selection:NSRange(location:2,length:0))
+        var seen=snap,sendCount=0
+        p.testSnapshot={seen}
+        p.testPost={_ in sendCount+=1}
+        p.drain(verifiedSnapshot:snap)
+        let attempts=mode=="gap" ? 8 : 4
+        probeTestCheck(sendCount==attempts && p.pending.isEmpty,"group was not sent once")
+        var expected=baseline
+        expected.append(source:mismatchKoreanID,keys:[(37,false),(15,false)])
+        let complete=MismatchSnapshot(element:field,text:expected.text,selection:expected.selection)
+        switch mode {
+        case "gap":
+            var observed=baseline
+            observed.append(source:mismatchKoreanID,keys:[(37,false),(46,false),(0,false)])
+            seen = .init(element:field,text:observed.text,selection:observed.selection)
+        case "ambiguous": seen = .init(element:field,text:"앞지뒤",selection:NSRange(location:2,length:0))
+        case "pastLimit":
+            func poll() {
+                if !p.recovering { return }
+                if p.snapshotStage=="buffer_final_observation" {seen=complete}
+            }
+            p.testSnapshot={ poll(); return seen }
+        case "accepted": seen=complete
+        case "late": DispatchQueue.main.asyncAfter(deadline:.now()+0.075){seen=complete}
+        case "none": break
+        case "prefix": seen = .init(element:field,text:"앞지뒤",selection:NSRange(location:2,length:0))
+        case "other": seen = .init(element:other,text:complete.text,selection:complete.selection)
+        case "selection": seen = .init(element:field,text:complete.text,selection:NSRange(location:1,length:1))
+        case "close": p.closeSession()
+        case "following": add(46)
+        case "backward": seen = .init(element:field,text:"앞ㅈㄱ뒤",selection:NSRange(location:3,length:0))
+        default: probeTestCheck(false)
+        }
+        let limit=Date().addingTimeInterval(1.1)
+        while p.recovering && Date()<limit {pump(0.006)}
+        let verified=mode=="accepted" || mode=="late" || mode=="pastLimit"
+        let kept:[Int64]
+        if verified { kept=[] }
+        else if mode=="prefix" || mode=="gap" { kept=[15,15] }
+        else if mode=="ambiguous" { kept=[37,37,37,37] }
+        else if mode=="following" { kept=[37,37,15,15,46,46] }
+        else { kept=[37,37,15,15] }
+        probeTestCheck(p.retainedUnconfirmed.count == kept.count - (mode=="following" ? 2 : 0),mode)
+        probeTestCheck(!p.recovering && sendCount==attempts && p.pending.isEmpty,mode)
+        probeTestCheck(p.retained.map{$0.getIntegerValueField(.keyboardEventKeycode)}==kept,"unconfirmed "+mode)
+        p.closeSession();p.closeSession()
+        probeTestCheck(p.retained.count==kept.count && sendCount==attempts,"duplicate "+mode)
+        let original = p.retained.map(ObjectIdentifier.init)
+        let posted = original.filter { p.retainedUnconfirmed.contains($0) }
+        var copied = [String]()
+        p.copyUnsent { copied.append($0); return false }
+        probeTestCheck(p.retained.map(ObjectIdentifier.init) == original, "copy failed " + mode)
+        p.copyUnsent { copied.append($0); return true }
+        p.copyUnsent { copied.append($0); return true }
+        probeTestCheck(copied == (mode == "following" ? ["m", "m"] : []), "copy scope " + mode)
+        probeTestCheck(p.retained.map(ObjectIdentifier.init) == posted &&
+            Set(posted) == p.retainedUnconfirmed && sendCount == attempts, "posted preserved " + mode)
+    }
+    print("PASS: unconfirmed input retained without reposting")
     for mode in ["resume","changed","cancelled","unsafe","stale"] {
         let probe=MismatchRecoveryEngine();probe.asyncRecoveryReads=true
         var text="앞d뒤",selection=NSRange(location:1,length:1),posts:[Int64]=[]

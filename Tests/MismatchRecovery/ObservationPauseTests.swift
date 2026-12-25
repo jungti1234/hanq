@@ -16,6 +16,8 @@ func runObservationPauseTests() {
         var healthy = true
         var layout = mode == "romanLayout" ? "com.apple.keylayout.ABC" : "com.apple.keylayout.2SetHangul"
         c.observationLayout = { layout }
+        // Never read the host's real layout state from this test.
+        c.observationOverride = { "com.apple.keylayout.2SetHangul" }
         c.active = true
         c.canRun = { mode != "inactive" }
         c.permissionReady = { granted }

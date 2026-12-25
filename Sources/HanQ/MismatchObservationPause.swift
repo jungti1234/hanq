@@ -10,6 +10,18 @@ final class MismatchObservationPause {
     var reading = false
     var pressed = Set<Int64>()
     var activity = 0
+    // The Korean source the stopped repair selected itself. Any change made
+    // outside HanQ ends this ownership, and it is never regained.
+    var ownedSource: String?
+    var layoutAttempts = 0
+    private(set) var temporarySource: String?
+    var settling: Bool { temporarySource != nil }
+
+    func beginSettling(_ temporary: String) { temporarySource = temporary }
+    func endSettling() { temporarySource = nil }
+    func sourceDidChange(_ source: String) {
+        if source != ownedSource && source != temporarySource { ownedSource = nil }
+    }
 
     func observe(_ type: CGEventType, _ event: CGEvent) {
         activity &+= 1
@@ -27,14 +39,70 @@ final class MismatchObservationPause {
 extension MismatchRecoveryEngine {
     func observationPause(after reason: String) -> MismatchObservationPause? {
         let eligible = (reason == "buffer_result_not_verified" && postedBuffered > 0)
-            || reason == "replay_insertion_missing" || reason == "unsupported_buffered_edit"
+            || reason == "replay_insertion_missing" || reason == "replay_left_original" || reason == "unsupported_buffered_edit"
         guard eligible, enabled, !suspended, recovering, !rollingBack, !stopAfterRollback,
-              deliveredHeldKeys.isEmpty, heldKeys.isEmpty, keyDownSources.isEmpty,
               !queuedSelectAll, selectAllReleases == 0, !sourceWorkPaused,
               !systemSwitch.unsettled, switchGate?.filter.consuming != true,
               planElement != nil else { return nil }
-        return MismatchObservationPause(revision: detectionRevision,
-                                        process: target?.processIdentifier ?? 0)
+        let pause = MismatchObservationPause(revision: detectionRevision,
+                                             process: target?.processIdentifier ?? 0)
+        // Typing rarely stops at the refused key. Observe the release of every
+        // key that is still down, then start the usual stability check.
+        pause.pressed = heldKeys.union(deliveredHeldKeys).union(keyDownSources.keys)
+        if recoverySourceBoundaries.isEmpty, MismatchKeyboardLayout.supports(recoverySourceID),
+           currentSource() == recoverySourceID { pause.ownedSource = recoverySourceID }
+        return pause
+    }
+
+    var settlingLayout: Bool { observationPause?.settling == true }
+
+    // The system can report the Korean source while it keeps the Latin layout.
+    // Repeat only the source round trip of the stopped repair. This never moves
+    // a selection, edits text or posts a key, and new keys keep passing through.
+    func settleLayout(_ pause: MismatchObservationPause) {
+        guard let owned = pause.ownedSource, !pause.settling, currentSource() == owned else { pause.reading = false; return }
+        pause.layoutAttempts += 1
+        pause.beginSettling(englishID)
+        let result = systemSwitch.request(englishID, valid: { [weak self] in self?.fastRecoveryContext() == true },
+                                          current: currentSource, select: testSelectSource ?? InputSourceAccess.select)
+        guard result == noErr else {
+            // A refused request may still have taken effect. Never leave it behind.
+            finishSettling(pause)
+            return
+        }
+        NSLog("입력 불일치 배열 재선택: attempt=%d", pause.layoutAttempts)
+        InputDiagnostics.shared.record("mismatch.layout_settle attempt=\(pause.layoutAttempts)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [self] in finishSettling(pause) }
+    }
+
+    // Undo our own temporary source even if focus or the monitor changed meanwhile.
+    // A source chosen by the user, or active secure input, is left alone.
+    func finishSettling(_ pause: MismatchObservationPause, remaining: Int = 30) {
+        guard pause.settling else { return }
+        if let owned = pause.ownedSource, let temporary = pause.temporarySource, currentSource() == temporary {
+            let result = secureInputActive() ? OSStatus(-50) : systemSwitch.request(owned, valid: { true },
+                current: currentSource, select: testSelectSource ?? InputSourceAccess.select)
+            if result != noErr, remaining > 0 {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [self] in finishSettling(pause, remaining: remaining - 1) }
+                return
+            }
+            if result != noErr { NSLog("입력 불일치 배열 재선택 실패: result=%d", result) }
+        }
+        pause.endSettling()
+        pause.reading = false
+        pause.retryAfter = ProcessInfo.processInfo.systemUptime + 0.25
+        didRetainInput()
+    }
+
+    // The toggle was read against our temporary English source. The user asked
+    // to leave Korean, which is where the source already is.
+    func takeToggleWhileSettling(at timestamp: CGEventTimestamp) -> Bool {
+        guard let pause = observationPause, pause.settling, currentSource() == pause.temporarySource else { return false }
+        pause.ownedSource = nil
+        pause.endSettling()
+        pause.reading = false
+        noteUserSourceSwitch(at: timestamp > 0 ? timestamp : Self.sourceEventTime())
+        return true
     }
 
     var observationNotice: String? {
@@ -82,8 +150,8 @@ extension MismatchRecoveryEngine {
 
 extension MismatchRecoveryController {
     // Bound retries when AX is temporarily unavailable, including in the original field.
-    // Never re-register a tap, move the caret,
-    // choose a source or deliver a pending key as part of this check.
+    // Never re-register a tap, move the caret or deliver a pending key as part
+    // of this check. A source is reselected only by settleLayout.
     func checkObservationPause() {
         guard let pause = engine.observationPause, !pause.reading, pause.pressed.isEmpty else { return }
         let epoch = engine.recoveryEpoch, revision = engine.detectionRevision
@@ -95,8 +163,8 @@ extension MismatchRecoveryController {
         let source = engine.currentSource()
         guard engine.supportsRecoverySource(source) else { return }
         let layout = observationLayout()
-        guard layout != "unknown", !layout.isEmpty,
-              !(MismatchKeyboardLayout.supports(source) && ["com.apple.keylayout.ABC", "com.apple.keylayout.US"].contains(layout)) else { return }
+        guard layout != "unknown", !layout.isEmpty else { return }
+        let stale = MismatchKeyboardLayout.supports(source) && ["com.apple.keylayout.ABC", "com.apple.keylayout.US"].contains(layout)
         func eligible(_ controller: MismatchRecoveryController) -> Bool {
             let e = controller.engine
             return e.observationPause === pause && pause.pressed.isEmpty && e.suspended && e.enabled && !e.monitorRestartAllowed
@@ -111,7 +179,11 @@ extension MismatchRecoveryController {
                 && (controller.testMonitorHealthy?() ?? e.monitorTapsHealthy)
         }
         guard eligible(self) else { return }
-        pause.retryAfter = instant + 1
+        if stale {
+            guard pause.ownedSource == source, pause.layoutAttempts < 2, pid == pause.process,
+                  observationOverride() == nil else { return }
+        }
+        pause.retryAfter = instant + (stale ? 0.25 : 1)
         pause.reading = true
         func read(_ engine: MismatchRecoveryEngine, _ completion: @escaping (MismatchSnapshotResult) -> Void) {
             if let test = engine.testIdleRead { test(completion) }
@@ -125,6 +197,15 @@ extension MismatchRecoveryController {
         }
         read(engine) { [weak self] first in
             guard let self, eligible(self), let before = valid(first) else { pause.reading = false; return }
+            if stale {
+                // Korean right before the caret may still be composing, and a
+                // source change would commit it. Wait for other text instead.
+                let head = (before.text as NSString).substring(to: before.selection.location)
+                guard head.last.map(MismatchKeyboardLayout.isHangul) != true, pause.ownedSource == source,
+                      self.observationOverride() == nil else { pause.reading = false; return }
+                self.engine.settleLayout(pause)
+                return
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { [weak self] in
                 guard let self, eligible(self) else { pause.reading = false; return }
                 read(self.engine) { [weak self] second in

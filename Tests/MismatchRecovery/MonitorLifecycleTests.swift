@@ -53,6 +53,9 @@ func runMonitorLifecycleTests(){
         controller.observationLayout = { "com.apple.keylayout.2SetHangul" }
     }
     runObservationPauseTests()
+    runUntouchedSelectionTests()
+    runStaleLayoutTests()
+    runHeldKeyResumeTests()
     for (first, second) in [(1, 2), (2, 1)] {
         checkRepeatedMonitorInterruption(first, second, initiallyBusy: false)
         checkRepeatedMonitorInterruption(first, second, initiallyBusy: true)

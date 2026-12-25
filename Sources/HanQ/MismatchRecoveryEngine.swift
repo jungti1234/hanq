@@ -104,6 +104,7 @@ final class MismatchRecoveryEngine:NSObject {
     var lastUserSourceSwitchTimestamp:CGEventTimestamp=0
     var recoverySourceBoundaries:[(timestamp:CGEventTimestamp,source:String)]=[]
     func noteUserSourceSwitch(at timestamp:CGEventTimestamp) {
+        observationPause?.ownedSource=nil
         guard timestamp>0 else{return}
         lastUserSourceSwitchTimestamp=max(lastUserSourceSwitchTimestamp,timestamp)
         if !recovering{cancelDetection()}
@@ -150,9 +151,102 @@ final class MismatchRecoveryEngine:NSObject {
     var planElement:AXUIElement?
     var planStart=0.0
     var verifiedDeliveryHistory:((MismatchSnapshot,Bool)->(plan:MismatchRecoveryPlan,lastKeyAt:Double)?)?
-    var recovering=false
+    var recovering=false {
+        didSet {
+            // Cancellation can leave the session without calling park.
+            // A later repair must never inherit a posted group.
+            if oldValue && !recovering && !awaitingEditor.isEmpty {
+                retainUnconfirmed()
+                didRetainInput()
+            }
+        }
+    }
     var pending:[CGEvent]=[]
     var retained:[CGEvent]=[]
+    // Posted keys are neither pending work nor proof of editor delivery.
+    // Only a verified edit retires this list. Never feed it back into drain.
+    private var awaitingEditor: [CGEvent] = []
+
+    private(set) var retainedUnconfirmed = Set<ObjectIdentifier>()
+    private func retainUnconfirmed() {
+        guard !awaitingEditor.isEmpty else { return }
+        retainedUnconfirmed.formUnion(awaitingEditor.map(ObjectIdentifier.init))
+        retained.append(contentsOf:awaitingEditor)
+        awaitingEditor.removeAll()
+    }
+
+    // Separate incomplete sends from a known edit. For a small group, require
+    // one unique ordered subset with a confirmed start and complete key pairs.
+    // Repeated letters, changed focus and ambiguous composition stay unconfirmed.
+    private func reconcilePosted(_ snap: MismatchSnapshot, before: MismatchSnapshot, source: String) {
+        guard let base = ledger, CFEqual(before.element,snap.element),
+              before.observation == snap.observation, before.selection == base.selection,
+              before.text.utf16.count <= 4096, before.text.utf16.elementsEqual(base.text.utf16),
+              snap.selection.length == 0, !before.text.utf16.elementsEqual(snap.text.utf16),
+              (4...12).contains(awaitingEditor.count), awaitingEditor.count.isMultiple(of:2)
+        else { return }
+        var keys = [(UInt16, Bool)]()
+        for i in stride(from: 0, to: awaitingEditor.count, by: 2) {
+            let down = awaitingEditor[i], up = awaitingEditor[i+1]
+            guard down.type == .keyDown, up.type == .keyUp,
+                  down.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+                  let code = UInt16(exactly: down.getIntegerValueField(.keyboardEventKeycode)),
+                  Int64(code) == up.getIntegerValueField(.keyboardEventKeycode),
+                  pendingSources[bufferedID(down)] == source,
+                  pendingSources[bufferedID(up)] == source else { return }
+            keys.append((code, MismatchReplayLedger.modelShift(code: code, flags: down.flags, source: source)))
+        }
+        var match: Int?
+        for mask in 1..<(1 << keys.count) {
+            var candidate = base
+            candidate.append(source: source, keys: keys.indices.filter { mask & (1 << $0) != 0 }.map { keys[$0] })
+            if candidate.selection == snap.selection && candidate.text.utf16.elementsEqual(snap.text.utf16) {
+                guard match == nil else { return }
+                match = mask
+            }
+        }
+        guard let mask = match, mask & 1 != 0 else { return }
+        awaitingEditor = awaitingEditor.enumerated().compactMap { i, event in
+            mask & (1 << (i / 2)) == 0 ? event : nil
+        }
+    }
+
+    // The send budget is exhausted. Only read, never toggle, edit, resend or
+    // retire previously archived keys. A change invalidates the previous read.
+    private func settlePosted(_ expected: MismatchReplayLedger, before: MismatchSnapshot,
+                              source: String, revision: Int, previous: MismatchSnapshot, left: Int) {
+        guard recovering, !rollingBack else { return }
+        guard !sourceWorkPaused, currentSource() == source, revision == detectionRevision,
+              fastRecoveryContext(), canObserve(), !stopAfterRollback else {
+            park("buffer_result_not_verified"); return
+        }
+        guard let snap = recoverySnapshot("buffer_final_observation", retry: { [weak self] in
+            self?.settlePosted(expected,before:before,source:source,revision:revision,previous:previous,left:left)
+        }) else { return }
+        guard CFEqual(snap.element,before.element), snap.observation == before.observation,
+              snap.selection.length == 0 else { park("buffer_result_not_verified"); return }
+        if left > 0 {
+            later(0.055) { [weak self] in
+                self?.settlePosted(expected,before:before,source:source,revision:revision,previous:snap,left:left-1)
+            }
+            return
+        }
+        if previous.selection == snap.selection && previous.text.utf16.elementsEqual(snap.text.utf16) {
+            if snap.selection == expected.selection && expected.text.utf16.elementsEqual(snap.text.utf16) {
+                awaitingEditor.removeAll()
+                if pending.isEmpty && !queuedSelectAll && currentSource()==intendedSource {
+                    ledger=expected
+                    confirmDeliveryProgress(postedBuffered)
+                    finishDelivery(rollback:false,verifiedSnapshot:snap)
+                    return
+                }
+            } else {
+                reconcilePosted(snap,before:before,source:source)
+            }
+        }
+        park("buffer_result_not_verified")
+    }
+
     // This deadline measures lack of confirmed progress, not total typing time.
     var recoveryDeadline=Double.greatestFiniteMagnitude
     var verifiedProgressEvents = -1
@@ -162,7 +256,12 @@ final class MismatchRecoveryEngine:NSObject {
         recoveryDeadline=now+2.5
         log("delivery_progress_confirmed",["postedEvents":count,"idleBudgetMs":2500])
     }
-    var recoveryEpoch=0
+    // Only the original, collapsed caret of this shortened repair is eligible.
+    // A selection or body change at any verification invalidates ownership.
+    private var shortenedCaret: (epoch: Int, caret: NSRange, sourceRevision: Int)?
+    var recoveryEpoch=0 {
+        didSet { shortenedCaret = nil }
+    }
     let traceLatency=false
     // Yield back to key delivery promptly when a busy editor cannot answer a
     // focus query during recovery. Detection, text reads and mutations retain
@@ -255,6 +354,7 @@ final class MismatchRecoveryEngine:NSObject {
     // Preserve the baseline for same-build A/B tests.
     var perKeyAX = false
     var testFastContext:(()->Bool)?
+    var secureInputActive:()->Bool = {IsSecureEventInputEnabled()}
     func fastRecoveryContext()->Bool {
         if let testFastContext{return testFastContext()}
         if testSnapshot != nil{return true}
@@ -747,6 +847,13 @@ final class MismatchRecoveryEngine:NSObject {
         recoverySourceID=candidate.sourceID
         var candidate=candidate
         candidate.captureObserved(text:snap.text)
+        var fullHistory:MismatchReplayLedger?
+        if let edit=candidate.editAfterSpace(text:snap.text,selection:snap.selection) {
+            var history=MismatchReplayLedger(before:candidate.before,caret:candidate.caret)
+            history.append(source:candidate.sourceID,keys:candidate.codes)
+            fullHistory=history
+            candidate=edit
+        }
         var writable:DarwinBoolean=false
         let canSelect=testSelectionWritable?(snap.element) ?? (AXUIElementIsAttributeSettable(snap.element,kAXSelectedTextRangeAttribute as CFString,&writable) == .success && writable.boolValue)
         guard canSelect else{incidentTrace.decision(.repair,.selectionNotWritable);reportMismatch(candidate,snap);plan=nil;log("recovery_unsupported",["reason":"selection_not_writable"]);return}
@@ -758,7 +865,12 @@ final class MismatchRecoveryEngine:NSObject {
         deliveredHeldKeys=heldKeys
         intendedSource=recoverySourceID;recoverySourceBoundaries=[];pendingSources=[:];pendingTimestamps=[:];bufferedIdentities=[:];keyDownSources=Dictionary(uniqueKeysWithValues:heldKeys.map{($0,recoverySourceID)})
         clearSourceInteraction();systemSwitch.reset(currentSource());lastIntendedKorean=recoverySourceID
-        koreanRetries=0;activationFallbackTried=false;interruptedSourceRestores=0;ledger=nil;ledgerAfterRepair=nil;snapshotWaitStarted=nil
+        if fullHistory != nil, snap.selection.length == 0,
+           candidate.codes.count == 1, candidate.roman.utf16.count == 1,
+           snap.selection.location == candidate.caret + 1 {
+            shortenedCaret = (recoveryEpoch, snap.selection, sourceInteractionRevision)
+        }
+        koreanRetries=0;activationFallbackTried=false;interruptedSourceRestores=0;ledger=nil;ledgerAfterRepair=fullHistory;snapshotWaitStarted=nil
         log("mismatch_confirmed",["roman":candidate.roman,"text":snap.text])
         incidentTrace.recoveryStarted(.mismatch,reason:reason)
         cycleAndReplay(candidate,snap)
@@ -906,10 +1018,42 @@ final class MismatchRecoveryEngine:NSObject {
         for event in events{guard let prepared=prepareEvent(event) else{park("replay_allocation_failed");return};post(prepared)}
         awaitKorean(candidate,remaining:25)
     }
+    private func ownsShortSelection(_ candidate: MismatchRecoveryPlan, _ view: MismatchSnapshot) -> Bool {
+        guard let saved = shortenedCaret, saved.epoch == recoveryEpoch,
+              saved.sourceRevision == sourceInteractionRevision, recoverySourceBoundaries.isEmpty,
+              let field = planElement, CFEqual(field, view.element), view.observation == nil,
+              koreanRetries == 0, !rollingBack, !stopAfterRollback, !sourceWorkPaused,
+              candidate.codes.count == 1, candidate.roman.utf16.count == 1,
+              saved.caret == NSRange(location: candidate.caret + 1, length: 0),
+              view.selection == NSRange(location: candidate.caret, length: 1),
+              let actual = view.selectedText, actual.utf16.elementsEqual(candidate.roman.utf16),
+              let expected = candidate.expected, view.text.utf16.elementsEqual(expected.utf16)
+        else { return false }
+        return true
+    }
+
+    // A rejected overwrite may leave our one-character selection in the editor.
+    // Never restore text or replay on timeout. Re-read the exact selection before
+    // releasing it, including the current field and source, then stop the edit.
+    private func releaseShortSelection(_ candidate: MismatchRecoveryPlan, _ last: MismatchSnapshot) {
+        guard let saved = shortenedCaret, ownsShortSelection(candidate, last),
+              fastRecoveryContext(), canObserve(), currentSource() == recoverySourceID else { return }
+        let started = ProcessInfo.processInfo.systemUptime
+        guard let fresh = snapshot(), ownsShortSelection(candidate, fresh),
+              fresh.text.utf16.elementsEqual(last.text.utf16),
+              recoveryEpoch == saved.epoch, recovering, currentSource() == recoverySourceID,
+              fastRecoveryContext(), canObserve(), ProcessInfo.processInfo.systemUptime < recoveryDeadline,
+              ProcessInfo.processInfo.systemUptime - started < 0.05 else { return }
+        shortenedCaret = nil
+        _ = setRange(fresh.element, saved.caret)
+    }
+
     func awaitKorean(_ candidate:MismatchRecoveryPlan,remaining:Int){
         guard recovering,!rollingBack else{return}
         guard let snap=recoverySnapshot("korean_verification",retry:{[weak self] in self?.awaitKorean(candidate,remaining:remaining)}) else{return}
+        if shortenedCaret != nil && !ownsShortSelection(candidate, snap) { shortenedCaret = nil }
         if currentSource() != recoverySourceID {
+            shortenedCaret = nil
             restoreInterruptedSource("korean_verification"){[weak self] in self?.resumeKoreanAfterSourceRestore(candidate,remaining:remaining)};return
         }
         guard let korean=MismatchKeyboardLayout.render(keys:candidate.codes,sourceID:candidate.sourceID) else{park("expected_korean_unavailable");return}
@@ -917,7 +1061,11 @@ final class MismatchRecoveryEngine:NSObject {
         if snap.text==expected,snap.selection==NSRange(location:candidate.caret+korean.utf16.count,length:0){
             log("korean_result_verified",["text":snap.text])
             confirmDeliveryProgress(postedBuffered)
-            if let repaired=ledgerAfterRepair{ledger=repaired;ledgerAfterRepair=nil}
+            if let repaired=ledgerAfterRepair{
+                guard repaired.text.utf16.elementsEqual(snap.text.utf16),repaired.selection==snap.selection else{park("buffer_result_not_verified");return}
+                awaitingEditor.removeAll()
+                ledger=repaired;ledgerAfterRepair=nil
+            }
             if ledger==nil{ledger=MismatchReplayLedger(before:candidate.before,caret:candidate.caret);ledger?.append(source:recoverySourceID,keys:candidate.codes)}
             drain(verifiedSnapshot:snap);return
         }
@@ -941,6 +1089,11 @@ final class MismatchRecoveryEngine:NSObject {
             retryKorean(partial,snap);return
         }
         guard remaining>0 else{
+            if shortenedCaret != nil, ownsShortSelection(candidate, snap) {
+                releaseShortSelection(candidate, snap)
+                park("replay_left_original")
+                return
+            }
             log("korean_verification_failed",["text":snap.text,"selection":[snap.selection.location,snap.selection.length],"source":currentSource(),"attempt":koreanRetries+1])
             retryKorean(candidate,snap);return
         }
@@ -973,8 +1126,13 @@ final class MismatchRecoveryEngine:NSObject {
             let missing = replayStarted && sameField && sameText && sameSelection && sameSource &&
                 fresh.text.utf16.elementsEqual(candidate.before.utf16) &&
                 fresh.selection == NSRange(location: candidate.caret, length: 0)
-            InputDiagnostics.shared.record("mismatch.retry field=\(sameField) text=\(sameText) selection=\(sameSelection) source=\(sameSource) exact=\(exact) missing=\(missing)")
-            park(missing ? "replay_insertion_missing" : "retry_context_not_exact_roman")
+            // The editor kept the original run and the exact range selected for this
+            // overwrite. Nothing was applied, so only fresh observation may follow.
+            let untouched = replayStarted && sameField && sameText && sameSelection && sameSource &&
+                candidate.expected.map { $0.utf16.elementsEqual(fresh.text.utf16) } == true &&
+                fresh.selection == NSRange(location: candidate.caret, length: candidate.roman.utf16.count)
+            InputDiagnostics.shared.record("mismatch.retry field=\(sameField) text=\(sameText) selection=\(sameSelection) source=\(sameSource) exact=\(exact) missing=\(missing) untouched=\(untouched)")
+            park(missing ? "replay_insertion_missing" : untouched ? "replay_left_original" : "retry_context_not_exact_roman")
             return
         }
         var retry=candidate;retry.captureObserved(text:fresh.text);currentPlan=retry
@@ -1008,6 +1166,89 @@ final class MismatchRecoveryEngine:NSObject {
         event.setIntegerValueField(.eventSourceUserData,value:marker)
         return event
     }
+    // A plain Backspace after the first recovered jamo has a provable result.
+    // A posted delete belongs to the same receipt as posted text.
+    // Cancelling a pending batch must not turn it into an unsent key.
+    private func drainBackspace(_ expected: MismatchReplayLedger, _ snap: MismatchSnapshot, remaining: Int = 32) {
+        guard recovering, !rollingBack, let down = pending.first,
+              down.type == .keyDown, down.getIntegerValueField(.keyboardEventKeycode) == 51,
+              ProcessInfo.processInfo.systemUptime < recoveryDeadline,
+              !queuedSelectAll, !systemSwitch.busy, !sourceWorkPaused,
+              postedBuffered == 0, expected.segments.count == 1,
+              let segment = expected.segments.first, segment.keys.count == 1,
+              segment.source == recoverySourceID, intendedSource == segment.source,
+              expected.insertion.utf16.count == 1, let letter = expected.insertion.first,
+              MismatchKeyboardLayout.isHangul(letter),
+              expected.selection.length == 0, expected.selection.location == snap.text.utf16.count,
+              snap.text.utf16.elementsEqual(expected.text.utf16), snap.selection == expected.selection,
+              let field = planElement, CFEqual(field,snap.element),
+              !deliveredHeldKeys.contains(51), down.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              down.flags.intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift,.maskSecondaryFn]).isEmpty
+        else { park("unsupported_buffered_edit"); return }
+        if pending.count == 1 {
+            guard remaining > 0 else { park("delete_release_missing"); return }
+            later(0.01) { [weak self] in self?.drainBackspace(expected,snap,remaining:remaining-1) }
+            return
+        }
+        let up = pending[1]
+        guard up.type == .keyUp, up.getIntegerValueField(.keyboardEventKeycode) == 51,
+              up.flags.intersection([.maskCommand,.maskAlternate,.maskControl,.maskShift,.maskSecondaryFn]).isEmpty,
+              up.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+              up.timestamp >= down.timestamp,
+              up.getIntegerValueField(.eventSourceUnixProcessID) == down.getIntegerValueField(.eventSourceUnixProcessID),
+              up.getIntegerValueField(.keyboardEventKeyboardType) == down.getIntegerValueField(.keyboardEventKeyboardType),
+              pending.prefix(2).allSatisfy({pendingSources[bufferedID($0)] == segment.source}),
+              !pending.dropFirst(2).contains(where:{$0.getIntegerValueField(.keyboardEventKeycode) == 51}),
+              currentSource() == segment.source, fastRecoveryContext()
+        else { park("delete_context_changed"); return }
+
+        // A release can arrive well after the verified repair. Re-read after
+        // the complete pair, then validate the destination again at dispatch.
+        // A delayed answer is evidence about its read time only.
+        guard let atRelease = recoverySnapshot("delete_release", retry: { [weak self] in
+            self?.drainBackspace(expected,snap,remaining:remaining)
+        }) else { return }
+        guard CFEqual(atRelease.element,field), atRelease.selection == expected.selection,
+              atRelease.text.utf16.elementsEqual(expected.text.utf16),
+              let press = prepareEvent(down), let release = prepareEvent(up)
+        else { park("delete_context_changed"); return }
+        let checkedAt = ProcessInfo.processInfo.systemUptime
+        guard let fresh = snapshot(), CFEqual(fresh.element,field), fresh.selection == expected.selection,
+              ProcessInfo.processInfo.systemUptime - checkedAt < 0.05,
+              fresh.text.utf16.elementsEqual(snap.text.utf16), fastRecoveryContext(),
+              currentSource() == segment.source, ProcessInfo.processInfo.systemUptime < recoveryDeadline
+        else { park("delete_context_changed"); return }
+        guard awaitingEditor.isEmpty, pending.count >= 2,
+              pending[0] === down, pending[1] === up else { park("delete_context_changed"); return }
+        let after = MismatchReplayLedger(before:expected.before,caret:expected.caret)
+        awaitingEditor = [down, up]
+        pending.removeFirst(2)
+        post(press)
+        post(release)
+        postedBuffered += 2
+        replayCount += 2
+        later(0) { [weak self] in self?.verifyBackspace(after,down,up,remaining:30) }
+    }
+
+    private func verifyBackspace(_ after: MismatchReplayLedger, _ down: CGEvent, _ up: CGEvent, remaining: Int) {
+        guard recovering, !rollingBack else { return }
+        guard let snap = recoverySnapshot("delete_verification",retry:{ [weak self] in
+            self?.verifyBackspace(after,down,up,remaining:remaining)
+        }) else { return }
+        guard currentSource() == recoverySourceID, awaitingEditor.count == 2,
+              awaitingEditor[0] === down, awaitingEditor[1] === up
+        else { park("delete_context_changed"); return }
+        if snap.text.utf16.elementsEqual(after.text.utf16), snap.selection == after.selection {
+            awaitingEditor.removeAll()
+            ledger = after
+            confirmDeliveryProgress(postedBuffered)
+            finishDelivery(rollback:false,verifiedSnapshot:snap)
+            return
+        }
+        guard remaining > 0 else { park("delete_not_verified"); return }
+        later(0.01) { [weak self] in self?.verifyBackspace(after,down,up,remaining:remaining-1) }
+    }
+
     func drain(rollback:Bool=false,sourceAttempts:Int=45,verifiedSnapshot:MismatchSnapshot?=nil){
         guard recovering,rollingBack==rollback else{return}
         if sourceWorkPaused{deferRecovery{[weak self] in self?.drain(rollback:rollback,sourceAttempts:sourceAttempts)};return}
@@ -1025,6 +1266,12 @@ final class MismatchRecoveryEngine:NSObject {
             } else if first.type == .keyUp,first.getIntegerValueField(.keyboardEventKeycode)==0,selectAllReleases>0 {
                 pending.removeFirst();postedBuffered+=1;selectAllReleases-=1
             } else {break}
+        }
+        if !rollback, let first = pending.first, first.type == .keyDown,
+           first.getIntegerValueField(.keyboardEventKeycode) == 51 {
+            guard let expected = ledger else {park("unsupported_buffered_edit");return}
+            drainBackspace(expected,snap)
+            return
         }
         // Prepare every event before removing anything from the queue.
         // A release retains its original key identity, but does not insert text.
@@ -1081,6 +1328,8 @@ final class MismatchRecoveryEngine:NSObject {
         }
         let prepared=group.compactMap{prepareEvent($0)}
         guard prepared.count==group.count else{if rollback{park("event_allocation_failed")}else{abort("event_allocation_failed")};return}
+        guard awaitingEditor.isEmpty else {park("unverified_delivery");return}
+        if !rollback, nextLedger != nil, !deliveredKeys.isEmpty {awaitingEditor=group}
         let buffered=group;pending.removeFirst(count)
         for (index,event) in prepared.enumerated(){
             post(event)
@@ -1108,6 +1357,7 @@ final class MismatchRecoveryEngine:NSObject {
                 repairBufferedRoman(expected,snap);return
             }
             if snap.text != expected.text{log("editor_space_equivalence",["expected":expected.text,"actual":snap.text])}
+            awaitingEditor.removeAll()
             ledger=expected;log("buffer_text_verified",["text":snap.text,"postedEvents":postedBuffered])
             confirmDeliveryProgress(postedBuffered)
             finishDelivery(rollback:false,verifiedSnapshot:snap);return
@@ -1157,6 +1407,14 @@ final class MismatchRecoveryEngine:NSObject {
             repairBufferedRoman(expected,snap);return
         }
         guard remaining>0 else{
+            if !awaitingEditor.isEmpty, let source = expected.segments.last?.source,
+               source == currentSource(), snap.selection.length == 0 {
+                let revision = detectionRevision
+                later(0.055) { [weak self] in
+                    self?.settlePosted(expected,before:before,source:source,revision:revision,previous:snap,left:2)
+                }
+                return
+            }
             log("buffer_text_failed",["expected":expected.text,"actual":snap.text,"selection":[snap.selection.location,snap.selection.length]])
             park("buffer_result_not_verified");return
         }
@@ -1174,6 +1432,8 @@ final class MismatchRecoveryEngine:NSObject {
         guard ns.replacingCharacters(in:range,with:"")==base else{park("buffer_repair_surroundings_changed");return}
         var repair=MismatchRecoveryPlan(before:base,caret:start,sourceID:segment.source)
         repair.codes=segment.keys;repair.roman=ns.substring(with:range);repair.verifiedReplacement=repair.roman
+        // Buffered repairs retain the original expected history as well.
+        repair=repair.editAfterSpace(text:snap.text,selection:snap.selection) ?? repair
         ledgerAfterRepair=expected;currentPlan=repair;replayStarted=false;koreanRetries+=1
         log("buffer_repair_started",["observed":repair.roman,"physicalKeys":repair.replayRoman,"retry":koreanRetries])
         cycleAndReplay(repair,snap)
@@ -1197,6 +1457,7 @@ final class MismatchRecoveryEngine:NSObject {
     func abort(_ reason:String){
         guard recovering else{return}
         if rollingBack{return}
+        if !awaitingEditor.isEmpty {park(reason);return}
         activationShortcut.cancel()
         recoveryEpoch+=1;asyncReady=nil
         rollingBack=true;rollbackReason=reason;plan=nil
@@ -1232,6 +1493,7 @@ final class MismatchRecoveryEngine:NSObject {
     func park(_ reason:String){
         monitorRestartAllowed=false
         observationPause = observationPause(after: reason)
+        if observationPause != nil { keyDownSources = [:] }
         failureDiagnostic("park",reason)
         clearSourceInteraction()
         // Focus/text changes cannot be undone safely. Keep the queue in memory and
@@ -1239,6 +1501,7 @@ final class MismatchRecoveryEngine:NSObject {
         log("pending_retained",["reason":reason,"events":pending.map{["id":bufferedID($0),"eventType":Int($0.type.rawValue),"code":$0.getIntegerValueField(.keyboardEventKeycode),"flags":$0.flags.rawValue]}])
         activationShortcut.cancel();systemSwitch.cancel();snapshotWaitStarted=nil
         recoveryEpoch+=1
+        retainUnconfirmed()
         retained.append(contentsOf:pending);pending=[]
         isolatedArchive = observationPause == nil ? nil : retained.map(ObjectIdentifier.init)
         suspended=true
@@ -1249,19 +1512,34 @@ final class MismatchRecoveryEngine:NSObject {
 
         if stopAfterRollback{stopAfterRollback=false;closeSession()}
     }
-    @objc func copyPending(){
-        guard !recovering, pending.isEmpty, !retained.isEmpty else { return }
-        observationPause = nil
-        isolatedArchive = nil
-        let text=retained.filter{$0.type == .keyDown}.map{event -> String in
+    // A pasteboard write acknowledges only the unsent snapshot. Keep posted
+    // pairs and their source events intact, even when the editor responds late.
+    func copyUnsent(write: (String) -> Bool) {
+        guard !recovering, awaitingEditor.isEmpty else { return }
+        let isolated = archiveUnchanged
+        let unsent = (retained + pending).filter { !retainedUnconfirmed.contains(ObjectIdentifier($0)) }
+        let text = unsent.filter { $0.type == .keyDown }.map { event -> String in
             let code=UInt16(event.getIntegerValueField(.keyboardEventKeycode))
             guard event.flags.intersection([.maskCommand,.maskControl,.maskAlternate]).isEmpty,
                   let text=MismatchRecoveryPlan.character(code,event.flags.contains(.maskShift)) else{return "[keyCode:\(code)]"}
             return text
         }.joined()
-        guard !text.isEmpty else{retained=[];pending=[];suspended=false;return}
-        NSPasteboard.general.clearContents();NSPasteboard.general.setString(text,forType:.string)
-        retained=[];pending=[];suspended=false
+        guard !text.isEmpty, write(text) else { return }
+        let copied = Set(unsent.map(ObjectIdentifier.init))
+        retained.removeAll { copied.contains(ObjectIdentifier($0)) }
+        pending.removeAll { copied.contains(ObjectIdentifier($0)) }
+        // Rebase only an archive that was still the isolated one; an altered list stays closed.
+        if retained.isEmpty && pending.isEmpty {
+            observationPause = nil; isolatedArchive = nil; suspended = false
+        } else { isolatedArchive = isolated ? retained.map(ObjectIdentifier.init) : nil }
+    }
+
+    @objc func copyPending() {
+        copyUnsent { text in
+            let board = NSPasteboard.general
+            board.clearContents()
+            return board.setString(text, forType: .string)
+        }
     }
     @objc func stop(){
         if recovering{
@@ -1298,7 +1576,7 @@ final class MismatchRecoveryEngine:NSObject {
             "another_edit_started","committed_cancel_unverified","committed_gate_closed",
             "expected_korean_unavailable","prefix_confirmation_context_lost","prefix_not_visible",
             "external_source_context_changed","focus_changed_during_recovery","unsupported_buffered_edit",
-            "replay_insertion_missing"]
+            "replay_insertion_missing","replay_left_original"]
         let code=reason.hasSuffix("_deadline") ? 20:(reasons.firstIndex(of:reason).map{$0+1} ?? 0)
         // A recurrence can be inspected without restarting into diagnostic
         // mode. Fixed ordinal states only; no editor/text/key/clipboard data.
@@ -1374,12 +1652,15 @@ final class MismatchRecoveryEngine:NSObject {
         closeSession()
     }
     func closeSession(){
-        if observationPause != nil { observationPause = nil; didRetainInput() }
+        if let pause = observationPause { finishSettling(pause); observationPause = nil; didRetainInput() }
         clearSourceInteraction()
         passedSourceMenuKeys=[]
         idleSnapshotRequest=nil;detectionRevision+=1
         eventOrigins.removeAll()
-        if !pending.isEmpty{retained.append(contentsOf:pending);pending=[];suspended=true;didRetainInput()}
+        if !pending.isEmpty || !awaitingEditor.isEmpty {
+            retainUnconfirmed()
+            retained.append(contentsOf:pending);pending=[];suspended=true;didRetainInput()
+        }
         recoveryEpoch+=1;asyncReady=nil;asyncRequest=nil
         activationShortcut.cancel();systemSwitch.cancel();switchGate?.stop();switchGate=nil
         enabled=false;recovering=false;deliveredHeldKeys=[];queuedSelectAll=false;queuedSelectAllText=nil;selectAllReleases=0;timer?.invalidate();timer=nil;cancelDetection()

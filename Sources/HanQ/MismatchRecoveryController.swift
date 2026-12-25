@@ -8,6 +8,7 @@ final class MismatchRecoveryController: NSObject {
     var canResumeObservation: () -> Bool = { false }
     var testMonitorHealthy: (() -> Bool)?
     var observationLayout: () -> String = InputSourceAccess.currentLayoutID
+    var observationOverride: () -> String? = InputSourceAccess.currentOverrideID
     var active=false
     var timer:Timer?
     var retryAt=0.0
@@ -15,7 +16,7 @@ final class MismatchRecoveryController: NSObject {
     var restartTimes:[Double]=[]
     var testStartMonitor:(()->Void)?
     var permissionReady:()->Bool = {AXIsProcessTrusted() && !IsSecureEventInputEnabled()}
-    var busy:Bool { engine.recovering }
+    var busy:Bool { engine.recovering || engine.settlingLayout }
     func start(){
         active=true
         guard timer==nil else{return}
@@ -61,7 +62,7 @@ final class MismatchRecoveryController: NSObject {
     }
     func stop(){active=false;timer?.invalidate();timer=nil;engine.suspend("hanq_input_stopped")}
     func prepareManualEdit()->Bool {
-        guard !engine.recovering else{return false}
+        guard !busy else{return false}
         engine.cancelDetection();return true
     }
     func copyRetained(){

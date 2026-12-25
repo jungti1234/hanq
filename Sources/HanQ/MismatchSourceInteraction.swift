@@ -57,6 +57,7 @@ extension MismatchRecoveryEngine {
         MismatchKeyboardLayout.supports(base) ? englishID:lastIntendedKorean
     }
     func observeRecoverySource(_ source:String,at time:CGEventTimestamp=0) {
+        if !recovering{observationPause?.sourceDidChange(source)}
         guard recovering,testSource==nil || observeSourcesForTests else{return}
         let external=systemSwitch.observe(source)
         if let caps=capsSourceInteraction {
