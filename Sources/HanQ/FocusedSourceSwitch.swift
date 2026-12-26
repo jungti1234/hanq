@@ -6,6 +6,15 @@ import Carbon
     _ pid: Int32, _ index: Int32, _ started: UnsafeMutablePointer<UInt64>
 ) -> Int32
 
+/// The check that refused a switch. Diagnostics store the raw value times 100
+/// plus a detail, so keep the numbers fixed. SourceSwitchBarrier owns 30 and up.
+enum FocusedSwitchCheck: Int {
+    case noFrontmostApp = 1, frontmostChanged, appTerminated, secureInput, accessibility, postAccess
+    case focusedWindow, focusedField, fieldOwner, windowOwner, role, subrole
+    case expectedTarget, boundField, windowChanged, fieldChanged
+    case noticeDeadline, unexpectedSource, menuActivation, unsupportedTarget
+}
+
 /// A source notification acknowledges activation, not text insertion.
 /// Bind the window and element independently of the input manager's document.
 final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
@@ -18,6 +27,19 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
     private var notice: UInt64 = 0
     private var deadline: Double?
     var pending: Bool { deadline != nil }
+    /// The last failed check, for diagnostics only. Decisions never read it.
+    private(set) var refusal = 0
+
+    /// Returns false so a guard can record its reason and fail in one step.
+    private func refuse(_ check: FocusedSwitchCheck, _ detail: Int = 0) -> Bool {
+        refusal = check.rawValue * 100 + ((0...99).contains(detail) ? detail : 99)
+        return false
+    }
+    /// AXError -25200...-25214 becomes 1...15. Zero means the read succeeded.
+    private func refuse(_ check: FocusedSwitchCheck, _ error: AXError) -> Bool {
+        let offset = -25199 - Int(error.rawValue)
+        return refuse(check, error == .success ? 0 : ((1...15).contains(offset) ? offset : 99))
+    }
 
     override init() {
         super.init()
@@ -44,9 +66,13 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
     }
 
     private func checkApp() -> Bool {
-        guard let app = NSWorkspace.shared.frontmostApplication else { return false }
-        return app.processIdentifier == pid && !app.isTerminated && !IsSecureEventInputEnabled()
-            && AXIsProcessTrusted() && CGPreflightPostEventAccess()
+        guard let app = NSWorkspace.shared.frontmostApplication else { return refuse(.noFrontmostApp) }
+        guard app.processIdentifier == pid else { return refuse(.frontmostChanged) }
+        guard !app.isTerminated else { return refuse(.appTerminated) }
+        guard !IsSecureEventInputEnabled() else { return refuse(.secureInput) }
+        guard AXIsProcessTrusted() else { return refuse(.accessibility) }
+        guard CGPreflightPostEventAccess() else { return refuse(.postAccess) }
+        return true
     }
     private var observer: AXObserver?
     private var observingPID: pid_t = 0
@@ -87,18 +113,25 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.12)
         var w: CFTypeRef?, role: CFTypeRef?, sub: CFTypeRef?
-        guard AXUIElementCopyAttributeValue(app,kAXFocusedWindowAttribute as CFString,&w) == .success,
-              let w, CFGetTypeID(w) == AXUIElementGetTypeID(),
-              let field = InputFocusAccess.readFocused(app), InputFocusAccess.owner(of:field)==pid else { return nil }
+        let windowStatus = AXUIElementCopyAttributeValue(app,kAXFocusedWindowAttribute as CFString,&w)
+        guard windowStatus == .success, let w, CFGetTypeID(w) == AXUIElementGetTypeID() else {
+            _ = refuse(.focusedWindow, windowStatus); return nil
+        }
+        guard let field = InputFocusAccess.readFocused(app) else { _ = refuse(.focusedField); return nil }
+        guard InputFocusAccess.owner(of:field)==pid else { _ = refuse(.fieldOwner); return nil }
         let focusedWindow = w as! AXUIElement
-        guard InputFocusAccess.owner(of:focusedWindow)==pid,
-              AXUIElementCopyAttributeValue(field,kAXRoleAttribute as CFString,&role) == .success,
-              let role = role as? String, ["AXTextArea","AXTextField","AXComboBox"].contains(role)
-              else { return nil }
+        guard InputFocusAccess.owner(of:focusedWindow)==pid else { _ = refuse(.windowOwner); return nil }
+        let roleStatus = AXUIElementCopyAttributeValue(field,kAXRoleAttribute as CFString,&role)
+        guard roleStatus == .success,
+              let role = role as? String, ["AXTextArea","AXTextField","AXComboBox"].contains(role) else {
+            _ = refuse(.role, roleStatus); return nil
+        }
         let subStatus = AXUIElementCopyAttributeValue(field,kAXSubroleAttribute as CFString,&sub)
         guard subStatus == .attributeUnsupported || subStatus == .noValue ||
-              (subStatus == .success && sub is String && (sub as? String) != "AXSecureTextField"),
-              checkApp() else { return nil }
+              (subStatus == .success && sub is String && (sub as? String) != "AXSecureTextField") else {
+            _ = refuse(.subrole, subStatus); return nil
+        }
+        guard checkApp() else { return nil }
         return (focusedWindow,field)
     }
     func bind(_ target: String) -> AXUIElement? {
@@ -117,9 +150,10 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
         return f
     }
     func sameTarget(_ field:AXUIElement) -> Bool {
-        guard let window, let element, CFEqual(element,field),
-              let (w,f) = focusedPair() else {return false}
-        return CFEqual(window,w) && CFEqual(field,f)
+        guard let window, let element, CFEqual(element,field) else { return refuse(.boundField) }
+        guard let (w,f) = focusedPair() else { return false }
+        guard CFEqual(window,w) else { return refuse(.windowChanged) }
+        return CFEqual(field,f) || refuse(.fieldChanged)
     }
     func focusedSince(_ offer:UInt64) -> Bool {
         offer > 0 && lastFocus >= offer
@@ -133,18 +167,22 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
     }
 
     func invoke(_ target: String, field: AXUIElement) -> OSStatus {
-        guard expected == target, checkApp(), let element, CFEqual(element, field) else { return -50 }
+        refusal = 0
+        guard expected == target || refuse(.expectedTarget), checkApp() else { return -50 }
+        guard let element, CFEqual(element, field) else { _ = refuse(.boundField); return -50 }
         if let deadline {
             let current = InputSourceAccess.currentID()
-            guard ProcessInfo.processInfo.systemUptime <= deadline,
-                  current == source || current == target else { return -50 }
+            guard ProcessInfo.processInfo.systemUptime <= deadline || refuse(.noticeDeadline),
+                  current == source || current == target || refuse(.unexpectedSource) else { return -50 }
             guard notice > 0, notice >= started, current == target else { return noErr }
-            guard sameTarget(field), InputSourceAccess.currentID() == target,
-                  ProcessInfo.processInfo.systemUptime <= deadline else { return -50 }
+            guard sameTarget(field),
+                  InputSourceAccess.currentID() == target || refuse(.unexpectedSource),
+                  ProcessInfo.processInfo.systemUptime <= deadline || refuse(.noticeDeadline) else { return -50 }
             self.deadline = nil
             return noErr
         }
-        guard let index = Self.ids.firstIndex(of: target), sameTarget(field) else { return -50 }
+        guard let index = Self.ids.firstIndex(of: target) else { _ = refuse(.unsupportedTarget); return -50 }
+        guard sameTarget(field) else { return -50 }
         notice = 0
         started = DispatchTime.now().uptimeNanoseconds
         deadline = ProcessInfo.processInfo.systemUptime + 0.35
@@ -152,7 +190,8 @@ final class FocusedSourceSwitch: NSObject, FocusedSourceSwitching {
         // the out parameter separate from state accessed by that callback.
         var actual: UInt64 = 0
         let status = activateInputMenu(pid, Int32(index), &actual)
-        guard status == 0, actual > 0 else { return -50 }
+        // HanQMenuActivate already returns a distinct code for each check.
+        guard status == 0, actual > 0 else { _ = refuse(.menuActivation, Int(status)); return -50 }
         started = actual
         if notice < actual { notice = 0 }
         return noErr

@@ -245,6 +245,25 @@ def capture_backlog(value):
         if not isinstance(d,dict) or len(d)>6 or any(k not in ['1','2','3','4','5','6'] or type(v) is not int or v<=0 for k,v in d.items()):raise ValueError('invalid capture backlog counters')
     return value
 
+# Raw values of FocusedSwitchCheck, in order, and the barrier's own checks.
+SWITCH_CHECKS=dict(enumerate(['no_frontmost_app','frontmost_changed','app_terminated','secure_input','accessibility','post_access',
+    'focused_window','focused_field','field_owner','window_owner','role','subrole','expected_target','bound_field','window_changed','field_changed',
+    'notice_deadline','unexpected_source','menu_activation','unsupported_target'],start=1))
+SWITCH_CHECKS.update({30:'source_mismatch',31:'confirmation_missing',32:'selection_refused'})
+SWITCH_PHASES={1:'activation',2:'notice',3:'confirmed',4:'selection'}
+
+
+def switch_failure(frame):
+    """Name the check that stopped a switch. Older builds stored none."""
+    code=frame['field']
+    if type(code) is not int or code<0 or type(frame['edge']) is not int:raise ValueError('invalid switch failure')
+    check,detail=divmod(code,100)
+    # The detail is an AX error for reads and HanQMenuActivate's status for the menu.
+    ax_error=-25199-detail if check in (7,11,12) and 1<=detail<=15 else None
+    return dict(milliseconds=frame['milliseconds'],stage=frame['category'],phase=SWITCH_PHASES.get(frame['edge'],'unknown'),
+                check=SWITCH_CHECKS.get(check,'unknown'),detail=detail,ax_error=ax_error,code=code)
+
+
 def summarize(data):
     if data.get('schema') != 1 or not isinstance(data.get('frames'), list):
         raise ValueError('unsupported incident schema')
@@ -290,6 +309,7 @@ def summarize(data):
     boundary_waits=collections.Counter()
     editor_outcomes=collections.Counter()
     editor_stages={23:"input_resumed_without_switch",24:"insertion_style_matched",25:"terminal_lf_matched",26:"terminal_lf_and_style_matched",27:"delivered_prefix_pending",28:"initial_body_removal_matched"}
+    switch_failures=[]
     maximum_boundary_queue=0
     maximum_unconfirmed_onsets=0
     decision_sites={1:'event',2:'sample',3:'eligibility',4:'handoff',5:'repair'}
@@ -465,6 +485,7 @@ def summarize(data):
             boundary_stages[str(frame['category'])]+=1
             if frame['category'] in wait_reasons:boundary_waits[wait_reasons[frame['category']]]+=1
             if frame['category'] in editor_stages:editor_outcomes[editor_stages[frame['category']]]+=1
+            if frame.get('field',0):switch_failures.append(switch_failure(frame))
             maximum_boundary_queue=max(maximum_boundary_queue,frame.get('count',0))
             maximum_unconfirmed_onsets=max(maximum_unconfirmed_onsets,frame['event'])
         if frame['kind']==2:
@@ -509,6 +530,7 @@ def summarize(data):
             'decision_wait_totals':timing_totals,'decision_lock_waits':lock_waits,'decision_delays':decision_delays,'observation_delays':observation_delays,
             'detection_decision_counts':dict(decision_counts),'correlated_detection_decisions':event_decisions,
             'source_boundary_wait_reasons':dict(boundary_waits),'source_boundary_editor_outcomes':dict(editor_outcomes),
+            'source_switch_failures':switch_failures,
             'skipped_event_observations':{lanes.get(int(k),'unknown'):v for k,v in data.get('skippedEvents',{}).items()},
             'skipped_auxiliary_observations':{lanes.get(int(k),'unknown'):v for k,v in data.get('skippedAuxiliary',{}).items()},'loss_counters_may_lag':data.get('lossCountersMayLag',True),
             'interpretation':'Suspected timing/shape evidence only. Counts differ legitimately across consumers; missing records or delayed reads do not prove text loss.'}

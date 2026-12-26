@@ -314,9 +314,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         barrier.trace = { [weak barrier] stage in
             InputDiagnostics.shared.record("switch.barrier."+stage)
-            if InputIncidentTrace.shared.enabled,let kind=InputIncidentTrace.BoundaryStage.event(stage),let counts=barrier?.diagnosticCounts {
-                InputIncidentTrace.shared.sourceBoundary(kind,queued:counts.queued,awaitingOnset:counts.awaitingOnset)
-            }
+            barrier?.record(stage,in:.shared)
         }
         return barrier
     }()

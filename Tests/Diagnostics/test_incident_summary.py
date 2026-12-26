@@ -1,5 +1,6 @@
 import importlib.util
 import pathlib
+import re
 import unittest
 
 spec=importlib.util.spec_from_file_location('summary',pathlib.Path(__file__).resolve().parents[2]/'scripts/summarize-input-incident.py')
@@ -311,6 +312,31 @@ class IncidentSummaryTests(unittest.TestCase):
         self.assertFalse(result['recipient_receipt_verified'])
         old=summary.summarize(dict(schema=1,trigger=5,frames=[]))
         self.assertEqual(old['source_boundary_editor_outcomes'],{})
+
+    def test_switch_failures_name_the_failed_check(self):
+        rows=[dict(frame(8,7,category=10,ms=ms),edge=edge,field=code) for ms,edge,code in [(1,1,100),(2,1,705),(3,1,1904),(4,3,3000),(5,9,9900)]]
+        result=summary.summarize(dict(schema=1,trigger=5,frames=rows))['source_switch_failures']
+        self.assertEqual([(r['phase'],r['check'],r['detail'],r['ax_error']) for r in result],
+                         [('activation','no_frontmost_app',0,None),('activation','focused_window',5,-25204),('activation','menu_activation',4,None),
+                          ('confirmed','source_mismatch',0,None),('unknown','unknown',0,None)])
+        old=[dict(frame(8,7,category=10),edge=0,field=0),dict(frame(8,7,category=10),edge=0)]
+        self.assertEqual(summary.summarize(dict(schema=1,trigger=5,frames=old))['source_switch_failures'],[])
+        for bad in [dict(field=-1),dict(field=True),dict(field='100'),dict(edge='1')]:
+            with self.assertRaises(ValueError):summary.summarize(dict(schema=1,trigger=5,frames=[dict(rows[0],**bad)]))
+
+    def test_switch_check_names_follow_the_app(self):
+        # A new case in the app must not shift or miss a name here.
+        sources=pathlib.Path(__file__).resolve().parents[2]/'Sources/HanQ'
+        body=re.search(r'enum FocusedSwitchCheck: Int \{(.*?)\n\}',(sources/'FocusedSourceSwitch.swift').read_text(),re.S).group(1)
+        cases=[c.split('=')[0].strip() for c in ','.join(re.findall(r'case (.*)',body)).split(',')]
+        snake=[re.sub(r'([A-Z])',r'_\1',c).lower() for c in cases]
+        self.assertEqual({i:n for i,n in summary.SWITCH_CHECKS.items() if i<30},dict(enumerate(snake,start=1)))
+        barrier=(sources/'SourceSwitchBarrier.swift').read_text()
+        own=re.search(r'static let (sourceMismatch = .*)',barrier).group(1)
+        self.assertEqual({i:n for i,n in summary.SWITCH_CHECKS.items() if i>=30},
+                         {int(v)//100:re.sub(r'([A-Z])',r'_\1',k).lower() for k,v in re.findall(r'(\w+) = (\d+)',own)})
+        phases=re.search(r'enum SwitchPhase: Int \{ case (.*?) \}',barrier).group(1)
+        self.assertEqual(summary.SWITCH_PHASES,dict(enumerate([p.split('=')[0].strip() for p in phases.split(',')],start=1)))
 
     def test_wait_reasons_are_metadata_not_receipt(self):
         records=[dict(frame(8,7,category=category),count=0) for category in [14,15,13]]

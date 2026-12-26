@@ -2583,11 +2583,13 @@ final class InputIncidentTrace {
         noteActivity()
         _ = submit(.context,.main,observedAt:time){[self] timing in lastEdit=time;invalidateShapes();append(.main,.context,observedAt:time,observationTiming:timing)}
     }
-    func sourceBoundary(_ stage:BoundaryStage,queued:Int,awaitingOnset:Int){
+    /// `phase` and `check` name the switch check that failed. Both are fixed
+    /// codes kept in frame fields that were always zero for this kind.
+    func sourceBoundary(_ stage:BoundaryStage,queued:Int,awaitingOnset:Int,phase:Int=0,check:Int=0){
         guard enabled else{return};let time=clock()
         noteActivity()
         _ = submit(.boundary,.sourceBoundary,stage.deliveryDetail,observedAt:time){[self] timing in
-            append(.sourceBoundary,.sourceBoundary,observedAt:time,observationTiming:timing,event:awaitingOnset,category:stage.rawValue,count:queued)
+            append(.sourceBoundary,.sourceBoundary,observedAt:time,observationTiming:timing,event:awaitingOnset,edge:phase,category:stage.rawValue,count:queued,field:check)
         }
         if stage == .retained || stage == .deadline || stage == .focusChanged || stage == .failed || stage == .manualEditUnverified || stage == .inputResumed {requestCapture(.boundaryInterrupted,lane:.sourceBoundary,detail:stage.rawValue)}
     }

@@ -3,6 +3,8 @@ import Carbon
 
 protocol FocusedSourceSwitching: AnyObject {
     var pending: Bool { get }
+    /// Code of the last failed check, zero when none. Diagnostics only.
+    var refusal: Int { get }
     func bind(_ target: String) -> AXUIElement?
     func invoke(_ target: String, field: AXUIElement) -> OSStatus
     func sameTarget(_ field: AXUIElement) -> Bool
@@ -574,6 +576,25 @@ final class SourceSwitchBarrier {
     }
     var focusedSwitch: FocusedSourceSwitching?
     private(set) var focusedSwitchActive = false
+    /// Where a failed switch stopped. Set only while `trace` reports it.
+    enum SwitchPhase: Int { case activation = 1, notice, confirmed, selection }
+    private(set) var switchFailure: (phase: SwitchPhase, check: Int)?
+    // Checks made here rather than by the menu route. See FocusedSwitchCheck.
+    static let sourceMismatch = 3000, confirmationMissing = 3100, selectionRefused = 3200
+
+    private func failSwitch(_ reason: String, _ phase: SwitchPhase, _ check: Int) {
+        switchFailure = (phase, check)
+        defer { switchFailure = nil }
+        fail(reason)
+    }
+
+    /// Store a traced stage, with the failed switch check when there is one.
+    func record(_ stage: String, in incidents: InputIncidentTrace) {
+        guard incidents.enabled, let kind = InputIncidentTrace.BoundaryStage.event(stage) else { return }
+        let counts = diagnosticCounts
+        incidents.sourceBoundary(kind, queued: counts.queued, awaitingOnset: counts.awaitingOnset,
+                                 phase: switchFailure?.phase.rawValue ?? 0, check: switchFailure?.check ?? 0)
+    }
     private var confirmedTarget: String?
     private var firstOffer: UInt64 = 0
     private var beganTyping = false
@@ -619,9 +640,12 @@ final class SourceSwitchBarrier {
     private func stepFocusedSwitch() {
         guard let route = focusedSwitch, let pinned = transactionField else { fail("focus_changed"); return }
         if let target {
-            guard route.invoke(target, field: pinned) == noErr else { fail("switch_failed"); return }
+            let phase: SwitchPhase = route.pending ? .notice : .activation
+            guard route.invoke(target, field: pinned) == noErr else {
+                failSwitch("switch_failed", phase, route.refusal); return
+            }
             if route.pending { wait("waiting_for_source_commit"); return }
-            guard source() == target else { fail("switch_failed"); return }
+            guard source() == target else { failSwitch("switch_failed", .confirmed, Self.sourceMismatch); return }
             confirmedTarget = target
             self.target = nil
             didConfirmSource(target, targetTimestamp)
@@ -630,11 +654,13 @@ final class SourceSwitchBarrier {
             waitReason = nil
             trace("menu_switch_confirmed")
             if target == "com.apple.inputmethod.Korean.2SetKorean", !route.sameTarget(pinned) {
-                fail("focus_changed")
+                failSwitch("focus_changed", .confirmed, route.refusal)
                 return
             }
         }
-        guard let expected = confirmedTarget else { fail("switch_failed"); return }
+        guard let expected = confirmedTarget else {
+            failSwitch("switch_failed", .confirmed, Self.confirmationMissing); return
+        }
         guard let next = queued.first else {
             busy = false
             transactionField = nil
@@ -644,7 +670,8 @@ final class SourceSwitchBarrier {
         }
         let code = next.getIntegerValueField(.keyboardEventKeycode)
         if next.type == .keyUp, deliveredHeld.contains(code) { replayNext(); return }
-        guard route.sameTarget(pinned), source() == expected else { fail("recipient_changed"); return }
+        guard route.sameTarget(pinned) else { failSwitch("recipient_changed", .confirmed, route.refusal); return }
+        guard source() == expected else { failSwitch("recipient_changed", .confirmed, Self.sourceMismatch); return }
         if expected == "com.apple.inputmethod.Korean.2SetKorean", !beganTyping, route.focusedSince(firstOffer) {
             fail("focus_changed")
             return
@@ -805,7 +832,8 @@ final class SourceSwitchBarrier {
             let result = activation ?? select(target)
             if activation != nil, let limit = webActivationLimit() { deadline = max(deadline, limit) }
             if selectionPending(){wait("waiting_for_source_commit");return}
-            guard result==noErr,source()==target else{fail("switch_failed");return}
+            guard result==noErr else{failSwitch("switch_failed", .selection, Self.selectionRefused);return}
+            guard source()==target else{failSwitch("switch_failed", .selection, Self.sourceMismatch);return}
             let snap=switchSnapshot!;switchSnapshot=nil
             didConfirmSource(target,targetTimestamp)
             didSelect(targetTimestamp);targetTimestamp=0
