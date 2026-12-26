@@ -204,21 +204,34 @@ final class OnsetInputGate {
     }
     func healthy()->Bool{lock.lock();defer{lock.unlock()};return !stopped}
     func fail(_ reason:String){diagnosticFailure=reason;stopped=true;holdUntil=0;early=nil;deferred=nil;passedInput=nil;hintUntil=0;DispatchQueue.main.async{self.failed?(reason)}}
-    var diagnosticEvent:((CGEventType,CGEvent,Bool,Double,InputIncidentTrace.CallbackStart?)->Void)?
+    typealias MonitorPhase=InputIncidentTrace.OnsetMonitor.Phase
+    private var monitorID:Int?
+    // Configured once, before publishing the gate to its worker.
+    func enableIncidentTrace(){
+        if monitorID==nil{monitorID=incidentTrace.newOnsetMonitorID()}
+    }
+    func monitorTransition(_ phase:MonitorPhase){
+        if let monitorID{incidentTrace.onsetTransition(monitorID,phase)}
+    }
     var didProcessPhysicalKey:((CGEvent,Bool)->Void)?
     func receive(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>? {
         // A retired tap still hears that it was switched off. That is neither
         // input nor a fault, so it must not look like one in the diagnostics.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput,!healthy(){return Unmanaged.passUnretained(event)}
-        let incidentStart=diagnosticEvent == nil ? nil:incidentTrace.beginCallback(type)
-        let began=diagnosticEvent == nil ? nil:ProcessInfo.processInfo.systemUptime
+        let tracing=monitorID != nil && incidentTrace.enabled
+        let incidentStart=tracing == false ? nil:incidentTrace.beginCallback(type)
+        let began=tracing == false ? nil:ProcessInfo.processInfo.systemUptime
         var control=InputIncidentControl.begin(incidentTrace,type,event)
         var route=InputIncidentControl.Route.onsetPassed
-        let result=processEvent(type,event,route:&route)
+        var phase=MonitorPhase.unknown
+        let result=processEvent(type,event,route:&route,phase:&phase)
         // The gate's existing lock has been released before diagnostics enqueue.
         control?.route=route.rawValue
         if let control{incidentTrace.control(.onset,type,event,control,consumed:result==nil)}
-        if let began{diagnosticEvent?(type,event,result==nil,ProcessInfo.processInfo.systemUptime-began,incidentStart)}
+        if let began,let monitorID{
+            incidentTrace.event(.onset,type,event,consumed:result==nil,duration:ProcessInfo.processInfo.systemUptime-began,
+                                started:incidentStart,monitor:.init(id:monitorID,phase:phase,eventType:type.rawValue))
+        }
         if type == .keyDown,!Self.isRecoveryMarker(event.getIntegerValueField(.eventSourceUserData)),
            didProcessPhysicalKey != nil,let copy=event.copy() {
             let passed=result != nil
@@ -226,7 +239,7 @@ final class OnsetInputGate {
         }
         return result
     }
-    private func processEvent(_ type:CGEventType,_ event:CGEvent,route:inout InputIncidentControl.Route)->Unmanaged<CGEvent>? {
+    private func processEvent(_ type:CGEventType,_ event:CGEvent,route:inout InputIncidentControl.Route,phase:inout MonitorPhase)->Unmanaged<CGEvent>? {
         // A main-thread heartbeat/take can briefly own this lock. A single failed
         // try is normal contention, not an unhealthy gate. Never wait indefinitely.
         guard lock.try() || lock.lock(before:Date(timeIntervalSinceNow:0.002)) else{
@@ -235,6 +248,7 @@ final class OnsetInputGate {
             return Unmanaged.passUnretained(event)
         }
         defer{lock.unlock()}
+        phase=stopped ? .draining:.active
         if event.getIntegerValueField(.eventSourceUserData)==marker{
             route = .replayMarker
             replaySeen+=1
@@ -327,7 +341,7 @@ final class OnsetGateThread {
         CFMachPortInvalidate(port)
     }
     func start(){
-        guard KeyboardStateMirror.shared.start() else {gate.stop();gate.failed?("state_boundary_failed");return}
+        guard KeyboardStateMirror.shared.start() else {gate.stop();gate.monitorTransition(.mirrorUnavailable);gate.failed?("state_boundary_failed");return}
         let worker=Thread{[self] in
             let mask:CGEventMask=[CGEventType.keyDown,.keyUp,.flagsChanged,.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].reduce(0){$0 | (1 << $1.rawValue)}
             guard let tap=CGEvent.tapCreate(tap:.cgSessionEventTap,place:.tailAppendEventTap,options:.defaultTap,eventsOfInterest:mask,callback:{_,type,event,ref in
@@ -340,17 +354,20 @@ final class OnsetGateThread {
                 }
                 return result
             },userInfo:Unmanaged.passUnretained(gate).toOpaque()) else{
-                gate.stop();DispatchQueue.main.async{self.gate.failed?("tap_create_failed")};return
+                gate.stop();gate.monitorTransition(.creationFailed);DispatchQueue.main.async{self.gate.failed?("tap_create_failed")};return
             }
             let source=CFMachPortCreateRunLoopSource(nil,tap,0)!
             CFRunLoopAddSource(CFRunLoopGetCurrent(),source,.commonModes)
             CGEvent.tapEnable(tap:tap,enable:true)
+            gate.monitorTransition(.started)
             while gate.healthy(){
                 RunLoop.current.run(until:Date().addingTimeInterval(0.025))
                 if !AXIsProcessTrusted(){gate.stop();DispatchQueue.main.async{self.gate.failed?("permission_revoked")}}
                 gate.poll()
             }
+            gate.monitorTransition(.closing)
             Self.retire(tap){CGEvent.tapEnable(tap:tap,enable:false)}
+            gate.monitorTransition(.ended)
             CFRunLoopRemoveSource(CFRunLoopGetCurrent(),source,.commonModes)
         }
         worker.name="HanQ bounded input gate";thread=worker;worker.start()

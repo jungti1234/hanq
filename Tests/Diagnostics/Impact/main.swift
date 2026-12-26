@@ -22,7 +22,7 @@ engine.testSource={sourceReads+=1;return sourceMode=="roman" ? "com.apple.keylay
 engine.testSnapshot={reads+=1;return .init(element:field,text:text,selection:NSRange(location:text.utf16.count,length:0))}
 engine.testPost={_ in failures+=1};engine.testPostAtTap={_,_ in failures+=1};engine.testSelectSource={_ in failures+=1;return -1}
 gate.deliver={_ in observerCopies+=1};gate.failed={_ in failures+=1}
-if enabled{gate.diagnosticEvent={type,event,consumed,duration,started in trace.event(.onset,type,event,consumed:consumed,duration:duration,started:started)}}
+gate.enableIncidentTrace()
 var filter=CommandFilter(),latencies:[UInt64]=[],lateness:[UInt64]=[],blockedCaller:[UInt64]=[]
 var stagePassed=[0,0,0],submitted=0
 let codes:[CGKeyCode]=[2,0,14,15,40,3,5,1,6,7,8,9,11,12,13,17]

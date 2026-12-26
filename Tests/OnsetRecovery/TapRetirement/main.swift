@@ -39,14 +39,55 @@ sending=false;done.wait();check(took<0.3 && !CFMachPortIsValid(busy),"bounded wh
 CFRunLoopRemoveSource(CFRunLoopGetCurrent(),busySource,.commonModes)
 
 // The switched-off notice is recorded for a running gate only. Keys still are after it.
-let gate=OnsetInputGate(marker:77);var seen:[CGEventType]=[],reasons:[String]=[]
-gate.diagnosticEvent={type,_,_,_,_ in seen.append(type)};gate.failed={reasons.append($0)}
+var captures:[InputIncidentTrace.Capture]=[],reasons:[String]=[]
+let trace=InputIncidentTrace(secureInput:{false},destination:nil,writer:{captures.append($0)})
+func tracedGate(_ marker:Int64)->OnsetInputGate {
+    let result=OnsetInputGate(marker:marker)
+    result.incidentTrace=trace;result.enableIncidentTrace()
+    result.failed={reasons.append($0)}
+    result.monitorTransition(.started)
+    return result
+}
+let gate=tracedGate(77)
 let key=CGEvent(keyboardEventSource:nil,virtualKey:1,keyDown:true)!
-gate.stop()
-check(gate.receive(.tapDisabledByUserInput,key) != nil && gate.receive(.tapDisabledByTimeout,key) != nil && seen.isEmpty,"a retired gate leaves no switched-off record")
-check(gate.receive(.keyDown,key) != nil && seen==[.keyDown],"a key answered after retirement is still recorded")
-let live=OnsetInputGate(marker:78);seen=[]
-live.diagnosticEvent={type,_,_,_,_ in seen.append(type)};live.failed={reasons.append($0)}
+key.timestamp=123456789
+gate.stop();gate.monitorTransition(.closing)
+check(gate.receive(.tapDisabledByUserInput,key) != nil && gate.receive(.tapDisabledByTimeout,key) != nil,"a retired gate passes switched-off notices")
+let live=tracedGate(78)
+check(gate.receive(.keyDown,key) != nil && live.receive(.keyDown,key) != nil,"both monitors pass the same private event")
+gate.monitorTransition(.ended)
 _ = live.receive(.tapDisabledByTimeout,key);RunLoop.main.run(until:Date().addingTimeInterval(0.02))
-check(seen==[.tapDisabledByTimeout] && reasons==["tap_disabled"] && !live.healthy(),"a running gate still reports a real switch-off")
+check(reasons==["tap_disabled"] && !live.healthy(),"a running gate still reports a real switch-off")
+trace.flush();trace.mark();trace.flush()
+let frames=captures.last!.frames.filter{$0.lane == .onset}
+let events=frames.filter{$0.kind == .event}
+let transitions=frames.filter{$0.kind == .onsetMonitor}.compactMap{$0.onsetMonitor}
+check(transitions.map{$0.phase} == [.started,.closing,.started,.ended],"lifecycle distinct from repair stages")
+let old=transitions[0].id,new=transitions[2].id
+check(old<new && transitions.map{$0.id} == [old,old,new,old],"separate identities survive interleaving")
+check(events.count==3 && events[0].event==events[1].event && events[0].event>0 && !events[0].consumed && !events[1].consumed,"no retired notice, no loss or hidden consumption")
+check(events.compactMap{$0.onsetMonitor} == [
+    .init(id:old,phase:.draining,eventType:CGEventType.keyDown.rawValue),
+    .init(id:new,phase:.active,eventType:CGEventType.keyDown.rawValue),
+    .init(id:new,phase:.active,eventType:CGEventType.tapDisabledByTimeout.rawValue)
+],"retiring and active observers, real disable distinct from scroll")
+let codec=DiagnosticPackedCodec()
+let decoded=try codec.decode([InputIncidentTrace.Frame].self,from:codec.encode(frames))
+check(decoded.map{$0.onsetMonitor}==frames.map{$0.onsetMonitor},"monitor survives packed archive")
+var legacy=events[0];legacy.onsetMonitor=nil
+let older=try codec.decode(InputIncidentTrace.Frame.self,from:codec.encode(legacy))
+check(older.onsetMonitor==nil,"legacy frames remain unlabelled")
+for secure in [false,true] {
+    var saved:[InputIncidentTrace.Capture]=[]
+    let quiet=InputIncidentTrace(secureInput:{secure},destination:nil,initiallyEnabled:secure,writer:{saved.append($0)})
+    let test=OnsetInputGate(marker:79);test.incidentTrace=quiet;test.enableIncidentTrace()
+    test.monitorTransition(.started);_ = test.receive(.keyDown,key)
+    quiet.flush();quiet.mark();quiet.flush()
+    check(!saved.flatMap{$0.frames}.contains{$0.onsetMonitor != nil},"no monitor details when disabled or secure")
+    if !secure{
+        quiet.setCollectionEnabled(true);quiet.flush()
+        _ = test.receive(.keyDown,key);quiet.flush();quiet.mark();quiet.flush()
+        check(saved.flatMap{$0.frames}.contains{$0.onsetMonitor?.phase == .active},"enabling collection mid-session labels subsequent events")
+    }
+}
 print("PASS tap retirement; no OS keys posted")

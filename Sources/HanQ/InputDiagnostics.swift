@@ -1201,7 +1201,7 @@ struct InputIncidentShapeProbe {
 final class InputIncidentTrace {
     let fieldRegistry=InputIncidentFieldRegistry()
     enum Lane:Int,Codable {case hid=1,main,onset,mismatch,boundary,onsetAX,mismatchAX,sourceBoundary}
-    enum Kind:Int,Codable {case event=1,read,shape,marker,context,state,sourceBoundary,detectionDecision,observationWait,sourceEvidence,controlDecision,hud}
+    enum Kind:Int,Codable {case event=1,read,shape,marker,context,state,sourceBoundary,detectionDecision,observationWait,sourceEvidence,controlDecision,hud,onsetMonitor}
     enum HUDStage:Int {case requested=1,ordered,firstDraw,suppressed,unavailable}
     struct EventEvidence:Codable {
         let observedAtMicros:Int;let timestampMicros:Int;let keyClass:Int
@@ -1370,6 +1370,15 @@ final class InputIncidentTrace {
     }
     struct ShapePoint:Codable {let field:Int;let count:Int;let selected:Bool;var evidence:ShapeEvidence}
     struct ShapeBaseline:Codable {let lane:Lane;let active:Bool;let current:ShapePoint;let previous:ShapePoint?}
+    struct OnsetMonitor:Codable,Equatable {
+        // Never reuse a monitor number within this trace, even across collection changes.
+        enum Phase:Int,Codable {
+            case unknown=0,active,draining,started,closing,ended,mirrorUnavailable,creationFailed
+        }
+        let id:Int
+        let phase:Phase
+        let eventType:UInt32?
+    }
     struct Frame:Codable {
         var applications:DiagnosticApplicationReferences?=nil
         let sequence:Int;var milliseconds:Int;let lane:Lane;let kind:Kind
@@ -1382,6 +1391,7 @@ final class InputIncidentTrace {
         var controlEvidence:InputIncidentControl?=nil
         var eventEvidence:EventEvidence?=nil
         var workEvidence:WorkEvidence?=nil
+        var onsetMonitor:OnsetMonitor?=nil
     }
     struct DecisionDelivery:Codable {let capacity:Int;let overflow:[Int:Int];let waits:[Int:DecisionWaitStats];var coalesced:[Int:Int]?=nil}
     // Fixed code: ((operation-1)*8+(lane-1))*32+detail. No arbitrary payload.
@@ -1499,6 +1509,13 @@ final class InputIncidentTrace {
             persistentOwnership: option.persistent, preserve: preserve)
     }()
     private let runID=UUID().uuidString
+    private let monitorLock=NSLock()
+    private var lastMonitorID=0
+    func newOnsetMonitorID()->Int {
+        monitorLock.lock();defer{monitorLock.unlock()}
+        lastMonitorID+=1
+        return lastMonitorID
+    }
     private let gate:DiagnosticCollectionGate
     let diskSpace: DiagnosticSpaceGuard?
     private var finishingGeneration: Int32?
@@ -2200,8 +2217,17 @@ final class InputIncidentTrace {
         manual?.finish(.unavailable)
     }
     // No extra event tag, AX call, event copy, key post or source selection.
-    func event(_ lane:Lane,_ type:CGEventType,_ event:CGEvent,consumed:Bool=false,duration:Double=0,started:CallbackStart?=nil){
-        guard enabled,!IsSecureEventInputEnabled() else{return}
+    func onsetTransition(_ id:Int,_ phase:OnsetMonitor.Phase){
+        guard enabled,!secureInput() else{return}
+        let time=clock()
+        _ = submit(.state,.onset,16+phase.rawValue,observedAt:time){[self] timing in
+            append(.onset,.onsetMonitor,observedAt:time,observationTiming:timing)
+            ring[(position-1+capacity)%capacity]?.onsetMonitor=OnsetMonitor(id:id,phase:phase,eventType:nil)
+            updatePreservedLastFrame()
+        }
+    }
+    func event(_ lane:Lane,_ type:CGEventType,_ event:CGEvent,consumed:Bool=false,duration:Double=0,started:CallbackStart?=nil,monitor:OnsetMonitor?=nil){
+        guard enabled,!secureInput() else{return}
         noteActivity()
         let work=finishCallback(started),workGeneration=started?.generation
         let time=clock(),reference=EventReference(event,type)
@@ -2217,6 +2243,7 @@ final class InputIncidentTrace {
             append(lane,.event,observedAt:time,observationTiming:timing,event:identifier,edge:edge,category:category,inputOrigin:origin,consumed:consumed,duration:duration)
             ring[(position-1+capacity)%capacity]?.workEvidence=workGeneration==gate.generation ? work:nil
             ring[(position-1+capacity)%capacity]?.eventEvidence=evidence
+            if lane == .onset{ring[(position-1+capacity)%capacity]?.onsetMonitor=monitor}
             updatePreservedLastFrame()
         }
         // Preserve the request even when event queue capacity was exhausted.
