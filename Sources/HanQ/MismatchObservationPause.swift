@@ -39,6 +39,7 @@ final class MismatchObservationPause {
 extension MismatchRecoveryEngine {
     func observationPause(after reason: String) -> MismatchObservationPause? {
         let eligible = (reason == "buffer_result_not_verified" && postedBuffered > 0)
+            || reason == "refused_suffix_field_changed"
             || reason == "replay_insertion_missing" || reason == "replay_left_original" || reason == "unsupported_buffered_edit"
         guard eligible, enabled, !suspended, recovering, !rollingBack, !stopAfterRollback,
               !queuedSelectAll, selectAllReleases == 0, !sourceWorkPaused,

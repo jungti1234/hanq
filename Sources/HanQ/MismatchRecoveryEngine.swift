@@ -1033,19 +1033,137 @@ final class MismatchRecoveryEngine:NSObject {
     }
 
     // A rejected overwrite may leave our one-character selection in the editor.
-    // Never restore text or replay on timeout. Re-read the exact selection before
-    // releasing it, including the current field and source, then stop the edit.
-    private func releaseShortSelection(_ candidate: MismatchRecoveryPlan, _ last: MismatchSnapshot) {
+    // Never replay the refused key. Re-read the exact selection before
+    // releasing it. Only a proved caret can authorize unsent keys.
+    private func releaseShortSelection(_ candidate: MismatchRecoveryPlan, _ last: MismatchSnapshot) -> Bool {
         guard let saved = shortenedCaret, ownsShortSelection(candidate, last),
-              fastRecoveryContext(), canObserve(), currentSource() == recoverySourceID else { return }
+              fastRecoveryContext(), canObserve(), currentSource() == recoverySourceID else { return false }
         let started = ProcessInfo.processInfo.systemUptime
         guard let fresh = snapshot(), ownsShortSelection(candidate, fresh),
               fresh.text.utf16.elementsEqual(last.text.utf16),
               recoveryEpoch == saved.epoch, recovering, currentSource() == recoverySourceID,
               fastRecoveryContext(), canObserve(), ProcessInfo.processInfo.systemUptime < recoveryDeadline,
-              ProcessInfo.processInfo.systemUptime - started < 0.05 else { return }
+              ProcessInfo.processInfo.systemUptime - started < 0.05 else { return false }
         shortenedCaret = nil
-        _ = setRange(fresh.element, saved.caret)
+        guard setRange(fresh.element, saved.caret) == .success,
+              !pending.isEmpty, awaitingEditor.isEmpty, postedBuffered == 0,
+              let pid = target?.processIdentifier, pid > 0 else { return false }
+        var owner: pid_t = 0
+        guard AXUIElementGetPid(fresh.element, &owner) == .success, owner == pid else { return false }
+        let state = RefusedSuffix(epoch: saved.epoch, revision: saved.sourceRevision, pid: pid,
+            field: fresh.element, expected: MismatchReplayLedger(before: fresh.text, caret: saved.caret.location))
+        guard canContinueSuffix(state) else { return false }
+        ledgerAfterRepair = nil
+        later(0.02) { [weak self] in self?.deliverSuffix(state) }
+        return true
+    }
+
+    // A failed overwrite and a never-posted suffix are distinct transactions.
+    // Do not seed a Korean repair with the refused key, or let any posted key
+    // re-enter the normal retry/roman-repair paths.
+    var suffixLayout: () -> String = InputSourceAccess.currentLayoutID
+    private struct RefusedSuffix {
+        let epoch: Int
+        let revision: Int
+        let pid: pid_t
+        let field: AXUIElement
+        var expected: MismatchReplayLedger
+        var pressed = Set<Int64>()
+    }
+
+    private func canContinueSuffix(_ s: RefusedSuffix) -> Bool {
+        enabled && !suspended && recovering && !rollingBack && !stopAfterRollback &&
+        !detectionOnly && replayStarted && recoveryEpoch == s.epoch &&
+        sourceInteractionRevision == s.revision && recoverySourceBoundaries.isEmpty &&
+        !sourceWorkPaused && !systemSwitch.unsettled && !activationShortcut.busy &&
+        !queuedSelectAll && switchGate?.filter.consuming != true && canObserve() && fastRecoveryContext() &&
+        target?.processIdentifier == s.pid && activationPID == s.pid &&
+        intendedSource == mismatchKoreanID && recoverySourceID == mismatchKoreanID &&
+        currentSource() == mismatchKoreanID && suffixLayout() == "com.apple.keylayout.2SetHangul" &&
+        ProcessInfo.processInfo.systemUptime < recoveryDeadline
+    }
+
+    private func matchesSuffix(_ s: RefusedSuffix, _ snap: MismatchSnapshot) -> Bool {
+        CFEqual(s.field, snap.element) && snap.observation == nil &&
+        snap.selection == s.expected.selection && snap.text.utf16.elementsEqual(s.expected.text.utf16)
+    }
+
+    // Only an unchanged, fully read original with our own selection released
+    // authorizes typing *after* it. Re-read before every following press.
+    private func deliverSuffix(_ state: RefusedSuffix, remaining: Int = 25) {
+        guard recovering, recoveryEpoch == state.epoch else { return }
+        let reason = awaitingEditor.isEmpty ? "replay_left_original" : "buffer_result_not_verified"
+        guard canContinueSuffix(state) else { park(reason); return }
+        guard let view = recoverySnapshot("refused_suffix", retry: { [weak self] in
+            self?.deliverSuffix(state, remaining: remaining)
+        }) else { return }
+        guard matchesSuffix(state, view) else {
+            // A slow receipt may still describe the prior exact body. Never
+            // reissue the batch or accept an unrelated edit as its receipt.
+            guard remaining > 0, !awaitingEditor.isEmpty, let prior = ledger,
+                  view.observation == nil, view.selection == prior.selection,
+                  view.text.utf16.elementsEqual(prior.text.utf16) else { park(reason); return }
+            later(0.01) { [weak self] in self?.deliverSuffix(state, remaining: remaining - 1) }
+            return
+        }
+        if !awaitingEditor.isEmpty {
+            awaitingEditor.removeAll()
+            confirmDeliveryProgress(postedBuffered)
+        }
+        ledger = state.expected
+        guard let first = pending.first else { park("replay_left_original"); return }
+
+        // Preserve overlapping releases in original order. Stop before each
+        // additional down until the preceding edit has an exact receipt.
+        let count = 1 + pending.dropFirst().prefix { $0.type == .keyUp }.count
+        let group = Array(pending.prefix(count))
+        var next = state
+        for event in group {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            let recipient = testEventRecipient?(event) ?? pid_t(exactly: event.getIntegerValueField(.eventTargetUnixProcessID))
+            guard recipient == state.pid, pendingSources[bufferedID(event)] == mismatchKoreanID,
+                  event.flags.intersection([.maskControl,.maskCommand,.maskAlternate,.maskSecondaryFn]).isEmpty
+            else { park("replay_left_original"); return }
+            if event.type == .keyUp {
+                guard next.pressed.remove(code) != nil else { park("replay_left_original"); return }
+                continue
+            }
+            guard event.type == .keyDown, let key = UInt16(exactly: code),
+                  event.getIntegerValueField(.keyboardEventAutorepeat) == 0
+                    ? next.pressed.insert(code).inserted : next.pressed.contains(code)
+            else { park("replay_left_original"); return }
+            let shift = event.flags.contains(.maskShift)
+            if key == 51, !shift, postedBuffered == 0, count == 2,
+               event.getIntegerValueField(.keyboardEventAutorepeat) == 0,
+               group[1].getIntegerValueField(.keyboardEventKeycode) == code,
+               group[1].timestamp >= event.timestamp,
+               group[1].getIntegerValueField(.eventSourceUnixProcessID) == event.getIntegerValueField(.eventSourceUnixProcessID),
+               let plan = currentPlan, plan.caret + 1 == state.expected.caret,
+               plan.expected?.utf16.elementsEqual(view.text.utf16) == true {
+                next.expected = MismatchReplayLedger(before: plan.before, caret: plan.caret)
+            } else {
+                guard MismatchRecoveryPlan.character(key, shift) != nil else { park("replay_left_original"); return }
+                next.expected.append(source: mismatchKoreanID, keys: [(key,shift)])
+            }
+        }
+        let prepared = group.compactMap { prepareEvent($0) }
+        let start = ProcessInfo.processInfo.systemUptime
+        guard prepared.count == group.count, let fresh = snapshot(), matchesSuffix(state, fresh),
+              canContinueSuffix(state), ProcessInfo.processInfo.systemUptime - start < 0.05,
+              pending.count >= count, zip(pending, group).allSatisfy({ $0 === $1 })
+        else {
+            if recovering && recoveryEpoch == state.epoch { park("replay_left_original") }
+            return
+        }
+        if first.type == .keyDown { awaitingEditor = group }
+        pending.removeFirst(count)
+        postedBuffered += count
+        replayCount += count
+        for event in prepared {
+            if let testPost { testPost(event) }
+            else { event.postToPid(state.pid) }
+        }
+        later(0) { [weak self] in self?.deliverSuffix(next) }
     }
 
     func awaitKorean(_ candidate:MismatchRecoveryPlan,remaining:Int){
@@ -1090,8 +1208,7 @@ final class MismatchRecoveryEngine:NSObject {
         }
         guard remaining>0 else{
             if shortenedCaret != nil, ownsShortSelection(candidate, snap) {
-                releaseShortSelection(candidate, snap)
-                park("replay_left_original")
+                if !releaseShortSelection(candidate, snap) { park("replay_left_original") }
                 return
             }
             log("korean_verification_failed",["text":snap.text,"selection":[snap.selection.location,snap.selection.length],"source":currentSource(),"attempt":koreanRetries+1])
@@ -1576,7 +1693,7 @@ final class MismatchRecoveryEngine:NSObject {
             "another_edit_started","committed_cancel_unverified","committed_gate_closed",
             "expected_korean_unavailable","prefix_confirmation_context_lost","prefix_not_visible",
             "external_source_context_changed","focus_changed_during_recovery","unsupported_buffered_edit",
-            "replay_insertion_missing","replay_left_original"]
+            "replay_insertion_missing","replay_left_original","refused_suffix_field_changed"]
         let code=reason.hasSuffix("_deadline") ? 20:(reasons.firstIndex(of:reason).map{$0+1} ?? 0)
         // A recurrence can be inspected without restarting into diagnostic
         // mode. Fixed ordinal states only; no editor/text/key/clipboard data.

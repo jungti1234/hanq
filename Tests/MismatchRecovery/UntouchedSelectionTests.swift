@@ -62,6 +62,7 @@ func runUntouchedSelectionTests() {
         e.enabled = false
     }
 
+    runRefusedSuffixTests()
     var completed = 0
     for typed in [false, true] {
         for editor in ["none", "first", "lateW"] {
@@ -162,4 +163,117 @@ func runUntouchedSelectionTests() {
     }
     probeTestCheck(completed == 12)
     print("PASS: \(modes.count) untouched-selection stops and \(completed) rejected repairs; earlier text kept, only fresh input corrected")
+}
+
+private func runRefusedSuffixTests() {
+    let modes = ["ordered", "receipt", "drop", "newField", "freshField", "movedCaret", "lateW", "source",
+                 "layout", "recipient", "focus", "edit", "afterFirst", "priorArchive", "delete", "repeat", "stale"]
+    for mode in modes { checkRefusedSuffix(mode) }
+    print("PASS: \(modes.count) refused overwrite cases with ordered typing, late receipts and changed targets")
+}
+
+// The first w stays in the editor. Every subsequent down and up is audited.
+private func checkRefusedSuffix(_ mode: String) {
+    let pid = ProcessInfo.processInfo.processIdentifier
+    let old = AXUIElementCreateApplication(pid), other = AXUIElementCreateApplication(pid + 1)
+    let c = makeController(), e = c.engine
+    var target = old, released = false, stableReads = 0
+    e.target = NSRunningApplication.current
+    e.activationPID = pid
+    e.testEventRecipient = { _ in mode == "recipient" ? pid + 1 : pid }
+    e.suffixLayout = { mode == "layout" ? "com.apple.keylayout.ABC" : "com.apple.keylayout.2SetHangul" }
+    var source = mismatchKoreanID, body = "", range = NSRange(location: 0, length: 0)
+    var keys = [(UInt16, Bool)](), marked: NSRange?
+    var posts: [Int] = []
+    func commit() { keys = []; marked = nil }
+    func compose(_ code: UInt16) {
+        keys.append((code, false))
+        let r = marked ?? range
+        let value = MismatchKeyboardLayout.render(keys: keys, sourceID: mismatchKoreanID)!
+        body = (body as NSString).replacingCharacters(in: r, with: value)
+        marked = NSRange(location: r.location, length: value.utf16.count)
+        range = NSRange(location: r.location + value.utf16.count, length: 0)
+    }
+    e.testSource = { source }
+    e.testSelectSource = { source = $0; commit(); return noErr }
+    e.testSelectionWritable = { _ in true }
+    e.testSnapshot = {
+        if released {
+            stableReads += 1
+            if mode == "freshField" && stableReads == 2 { target = other }
+        }
+        return .init(element: target, text: body, selection: range,
+                     selectedText: range.length > 0 ? (body as NSString).substring(with: range) : nil)
+    }
+    e.testSetRange = { field, r in
+        probeTestCheck(CFEqual(field, target) && CFEqual(field, old), "wrong selection")
+        range = r; commit()
+        if r.length == 0 {
+            released = true
+            switch mode {
+            case "newField": target = other
+            case "source": source = "com.apple.keylayout.ABC"
+            case "focus": e.testFastContext = { false }
+            case "movedCaret": range.location = 0
+            case "lateW": body = "내가 ㅈ"
+            case "stale": e.sourceInteractionRevision += 1
+            case "edit": body = "다른 w"
+            default: break
+            }
+        }
+        return .success
+    }
+    e.testPost = { event in
+        probeTestCheck(CFEqual(target, old), "posted to another field")
+        let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
+        posts.append((code + 1) * (event.type == .keyDown ? 1 : -1))
+        if posts.count <= 2 { return }
+        if event.type == .keyUp {
+            if mode == "afterFirst" && posts.count == 4 { target = other }
+            return
+        }
+        if mode == "drop" { return }
+        if code == 51 {
+            probeTestCheck(body == "내가 w" && range.location == 4)
+            body = "내가 "; range.location = 3
+        } else if mode == "receipt" && posts.count == 3 {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { compose(UInt16(code)) }
+        } else { compose(UInt16(code)) }
+    }
+    e.enabled = true
+    let prior = newKey(17, true)
+    if mode == "priorArchive" { e.retained.append(prior) }
+    for code: CGKeyCode in [1,31,15,40,49,13] {
+        probeTestCheck(e.event(.keyDown, newKey(code, true)) != nil)
+        if code == 13 { commit(); body += "w"; range = NSRange(location: 4, length: 0) }
+        else { compose(code) }
+        _ = e.event(.keyUp, newKey(code, false))
+        e.sample(synchronous: true)
+    }
+    var suffix = [38,-38,16,-16,47,-47,1,-1,50,-50]
+    if mode == "ordered" { suffix.swapAt(1,2) }
+    if mode == "delete" { suffix = [52,-52] }
+    if mode == "repeat" { suffix = [50,50,-50] }
+    for (i,v) in suffix.enumerated() {
+        let event = newKey(CGKeyCode(abs(v)-1), v>0)
+        if mode == "repeat" && i == 1 { event.setIntegerValueField(.keyboardEventAutorepeat, value: 1) }
+        probeTestCheck(e.event(event.type, event) == nil)
+    }
+    let deadline = Date().addingTimeInterval(4)
+    while e.recovering && Date() < deadline { spin(0.005) }
+    probeTestCheck(!e.recovering && e.suspended && e.pending.isEmpty, mode)
+    if mode == "newField" || mode == "afterFirst" { probeTestCheck(e.observationPause != nil, mode) }
+    let success = ["ordered","receipt","priorArchive","delete","repeat"].contains(mode)
+    if success {
+        probeTestCheck(posts == [14,-14] + suffix, "refused overwrite lost or duplicated suffix: \(mode) \(posts)")
+        let expected = mode == "delete" ? "내가 " : mode == "repeat" ? "내가 w  " : "내가 wㅣ금 "
+        probeTestCheck(body == expected && range == NSRange(location: expected.utf16.count, length: 0), body)
+        probeTestCheck(mode == "priorArchive" ? e.retained.count == 1 && e.retained.first === prior : e.retained.isEmpty)
+    } else {
+        let first = mode == "afterFirst" || mode == "drop"
+        probeTestCheck(posts == (first ? [14,-14,38,-38] : [14,-14]), mode)
+        probeTestCheck(e.retained.count == suffix.count, mode)
+        probeTestCheck(e.retainedUnconfirmed.count == (first ? 2 : 0), mode)
+    }
+    e.enabled = false; c.active = false
 }
