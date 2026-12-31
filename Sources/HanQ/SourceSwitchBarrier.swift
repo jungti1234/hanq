@@ -52,6 +52,7 @@ final class SourceSwitchBarrier {
 
     var readFocus:(()->AXUIElement?)?
     var source:()->String = InputSourceAccess.currentID
+    var inputAllowed:()->Bool = {true}
     var ready:()->Bool = {true}
     var select:(String)->OSStatus = InputSourceAccess.select
     var webActivation: ((String, AXUIElement) -> OSStatus?)?
@@ -640,6 +641,7 @@ final class SourceSwitchBarrier {
     private func stepFocusedSwitch() {
         guard let route = focusedSwitch, let pinned = transactionField else { fail("focus_changed"); return }
         if let target {
+            guard inputAllowed() else { fail("input_stopped"); return }
             let phase: SwitchPhase = route.pending ? .notice : .activation
             guard route.invoke(target, field: pinned) == noErr else {
                 failSwitch("switch_failed", phase, route.refusal); return
@@ -724,6 +726,7 @@ final class SourceSwitchBarrier {
     }
     func step(){
         guard busy else{return}
+        guard inputAllowed() else {fail("input_stopped");return}
         // A repair has its own bounded edit/verification transaction. Do not
         // expire our editor-ack deadline or compete with its AX reads meanwhile.
         if !isReady() {
@@ -784,6 +787,7 @@ final class SourceSwitchBarrier {
             guard matchesText(snap) else{waitForMatch(snap);return}
             guard let selectedRange else{schedule();return}
             if snap.selection != selectedRange {
+                guard inputAllowed() else {fail("input_stopped");return}
                 guard applySelection(snap.field,selectedRange) else{fail("select_all_failed");return}
                 // Keep subsequent editing keys behind the selection acknowledgment.
                 pendingSelectAll=false;awaitingSelection=true
@@ -798,6 +802,7 @@ final class SourceSwitchBarrier {
                 // composition update replaces the selection. Reapply only the
                 // explicit selection, with unchanged text and bounded retries.
                 if selectionAttempts<3,now()>=selectionRetryAt,matchesText(snap),let selectedRange {
+                    guard inputAllowed() else {fail("input_stopped");return}
                     guard applySelection(snap.field,selectedRange) else{fail("select_all_failed");return}
                     selectionAttempts+=1;selectionRetryAt=now()+0.01;trace("select_all_retried")
                 }
@@ -810,6 +815,7 @@ final class SourceSwitchBarrier {
                 guard matches(snap) else{waitForMatch(snap);return}
                 selectionCommitSnapshot=snap
             }
+            guard inputAllowed() else {fail("input_stopped");return}
             let result=commitSelection(selectionCommitSnapshot!)
             if result==AXError.cannotComplete.rawValue {wait("waiting_for_selection_commit");return}
             guard result==noErr else{fail("select_all_commit_failed");return}
@@ -828,7 +834,9 @@ final class SourceSwitchBarrier {
                original.selection != snap.selection || !original.text.utf16.elementsEqual(snap.text.utf16) {
                 fail("pre_edit_context_changed");return
             }
+            guard inputAllowed() else {fail("input_stopped");return}
             let activation = rightCommandRequest ? webActivation?(target, snap.field) : nil
+            guard inputAllowed() else {fail("input_stopped");return}
             let result = activation ?? select(target)
             if activation != nil, let limit = webActivationLimit() { deadline = max(deadline, limit) }
             if selectionPending(){wait("waiting_for_source_commit");return}
@@ -866,6 +874,7 @@ final class SourceSwitchBarrier {
         }else{waitForMatch(snap)}
     }
     private func replayNext(){
+        guard inputAllowed() else {fail("input_stopped");return}
         waitReason=nil
         let saved=queued.removeFirst()
         replaySource?.userData=Self.marker
@@ -875,6 +884,7 @@ final class SourceSwitchBarrier {
         event.setIntegerValueField(.keyboardEventAutorepeat,value:saved.getIntegerValueField(.keyboardEventAutorepeat))
         event.setIntegerValueField(.eventSourceUserData,value:Self.marker)
         // A fresh delivery after an acknowledged boundary, not an old physical event.
+        guard inputAllowed() else {queued.insert(saved,at:0);fail("input_stopped");return}
         awaitingReplay=true;deadline=now()+1.0;send(event);schedule()
     }
     func fail(_ reason:String){

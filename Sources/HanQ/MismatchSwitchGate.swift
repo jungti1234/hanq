@@ -4,6 +4,7 @@ import Carbon
 // Own only right-Command transitions that begin during an active recovery.
 // Normal switching continues through HanQ. This tap never selects a source.
 final class MismatchSwitchGate {
+    var inputAllowed: () -> Bool = { true }
     var filter=CommandFilter()
     var incidentTrace=InputIncidentTrace.shared
     var acceptanceReason=0
@@ -37,6 +38,7 @@ final class MismatchSwitchGate {
         receive(type,event,at:MismatchEventClock.hidTimestamp(event))
     }
     func receive(_ type:CGEventType,_ event:CGEvent,at capturedTimestamp:CGEventTimestamp?=nil)->Unmanaged<CGEvent>? {
+        guard inputAllowed() else { return Unmanaged.passUnretained(event) }
         var control=InputIncidentControl.begin(incidentTrace,type,event)
         var consumed=false
         defer{if let control{incidentTrace.control(.hid,type,event,control,consumed:consumed)}}

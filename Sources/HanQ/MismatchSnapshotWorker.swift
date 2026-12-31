@@ -10,6 +10,7 @@ struct MismatchSnapshotResult {
     var attributesMs:Double=0
     var diagnosticRead:InputIncidentTrace.ReadSpan?=nil
     var verifiedRead=false
+    var compositionBlocksResume = false
 }
 
 // This worker owns its AX roots. It never reads or mutates MismatchRecoveryEngine state,
@@ -19,11 +20,26 @@ final class MismatchSnapshotWorker {
     private let readOperation:((pid_t)->MismatchSnapshotResult)?
     init(read:((pid_t)->MismatchSnapshotResult)?=nil){readOperation=read}
     func request(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,
-                 start:InputIncidentTrace.ReadStart?=nil,completion:@escaping (MismatchSnapshotResult)->Void){
+                 start:InputIncidentTrace.ReadStart?=nil,checkComposition:Bool=false,completion:@escaping (MismatchSnapshotResult)->Void){
         queue.async {
-            let result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics,local:local,preferred:preferred,start:start)
-            DispatchQueue.main.async{completion(result)}
+            var result=self.readOperation?(pid) ?? Self.read(pid:pid,semantics:semantics,local:local,preferred:preferred,start:start)
+            if checkComposition, self.readOperation == nil, let field = result.snapshot?.element {
+                var raw: CFTypeRef?
+                let status = AXUIElementCopyAttributeValue(field, "AXMarkedTextRange" as CFString, &raw)
+                result.compositionBlocksResume = Self.blocksResume(status, raw)
+            }
+            let finished = result
+            DispatchQueue.main.async{completion(finished)}
         }
+    }
+    // An optional mark can veto passive observation. Its absence cannot
+    // establish a commit or authorize editing the previous composition.
+    static func blocksResume(_ status: AXError, _ raw: CFTypeRef?) -> Bool {
+        if status == .attributeUnsupported || status == .noValue { return false }
+        var range = CFRange()
+        guard status == .success, let raw, CFGetTypeID(raw) == AXValueGetTypeID(),
+              AXValueGetValue(raw as! AXValue, .cfRange, &range) else { return true }
+        return range.length != 0
     }
     static func read(pid:pid_t,semantics:Bool=false,local:Bool=false,preferred:EditorTextWindow?=nil,
                      start:InputIncidentTrace.ReadStart?=nil)->MismatchSnapshotResult {

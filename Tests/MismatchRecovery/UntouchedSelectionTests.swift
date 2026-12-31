@@ -167,7 +167,8 @@ func runUntouchedSelectionTests() {
 
 private func runRefusedSuffixTests() {
     let modes = ["ordered", "receipt", "drop", "newField", "freshField", "movedCaret", "lateW", "source",
-                 "layout", "recipient", "focus", "edit", "afterFirst", "priorArchive", "delete", "repeat", "stale"]
+                 "layout", "recipient", "focus", "edit", "afterFirst", "priorArchive", "delete", "repeat", "stale",
+                 "blockBeforeSuffix", "blockOnDown", "blockOnUp", "blockOverlap"]
     for mode in modes { checkRefusedSuffix(mode) }
     print("PASS: \(modes.count) refused overwrite cases with ordered typing, late receipts and changed targets")
 }
@@ -178,6 +179,8 @@ private func checkRefusedSuffix(_ mode: String) {
     let old = AXUIElementCreateApplication(pid), other = AXUIElementCreateApplication(pid + 1)
     let c = makeController(), e = c.engine
     var target = old, released = false, stableReads = 0
+    var allowed = true
+    e.inputAllowed = { allowed }
     e.target = NSRunningApplication.current
     e.activationPID = pid
     e.testEventRecipient = { _ in mode == "recipient" ? pid + 1 : pid }
@@ -201,6 +204,7 @@ private func checkRefusedSuffix(_ mode: String) {
         if released {
             stableReads += 1
             if mode == "freshField" && stableReads == 2 { target = other }
+            if mode == "blockBeforeSuffix" && stableReads == 2 { allowed = false }
         }
         return .init(element: target, text: body, selection: range,
                      selectedText: range.length > 0 ? (body as NSString).substring(with: range) : nil)
@@ -228,6 +232,8 @@ private func checkRefusedSuffix(_ mode: String) {
         let code = Int(event.getIntegerValueField(.keyboardEventKeycode))
         posts.append((code + 1) * (event.type == .keyDown ? 1 : -1))
         if posts.count <= 2 { return }
+        if (mode == "blockOnDown" || mode == "blockOverlap") && posts.count == 3 { allowed = false }
+        if mode == "blockOnUp" && posts.count == 4 { allowed = false }
         if event.type == .keyUp {
             if mode == "afterFirst" && posts.count == 4 { target = other }
             return
@@ -251,7 +257,7 @@ private func checkRefusedSuffix(_ mode: String) {
         e.sample(synchronous: true)
     }
     var suffix = [38,-38,16,-16,47,-47,1,-1,50,-50]
-    if mode == "ordered" { suffix.swapAt(1,2) }
+    if mode == "ordered" || mode == "blockOverlap" { suffix.swapAt(1,2) }
     if mode == "delete" { suffix = [52,-52] }
     if mode == "repeat" { suffix = [50,50,-50] }
     for (i,v) in suffix.enumerated() {
@@ -260,7 +266,23 @@ private func checkRefusedSuffix(_ mode: String) {
         probeTestCheck(e.event(event.type, event) == nil)
     }
     let deadline = Date().addingTimeInterval(4)
-    while e.recovering && Date() < deadline { spin(0.005) }
+    while e.recovering && allowed && Date() < deadline { spin(0.005) }
+    if mode.hasPrefix("block") {
+        probeTestCheck(!allowed, mode)
+        c.stop(forPermissionCheck: true)
+        let before = mode == "blockBeforeSuffix"
+        let sent = before ? 0 : (mode == "blockOverlap" ? 1 : 2)
+        probeTestCheck(posts == (before ? [14,-14] : [14,-14,38,-38]), mode)
+        probeTestCheck(e.retained.count == suffix.count && e.retainedUnconfirmed.count == sent, mode)
+        probeTestCheck(e.retained.map { (Int($0.getIntegerValueField(.keyboardEventKeycode)) + 1) * ($0.type == .keyDown ? 1 : -1) } == suffix, mode)
+        probeTestCheck(e.archiveUnchanged && e.monitorRestartAllowed && e.pending.isEmpty, mode)
+        let priorPosts = posts
+        allowed = true
+        e.releasePostedKeys()
+        spin(0.03)
+        probeTestCheck(priorPosts == posts, mode)
+        return
+    }
     probeTestCheck(!e.recovering && e.suspended && e.pending.isEmpty, mode)
     if mode == "newField" || mode == "afterFirst" { probeTestCheck(e.observationPause != nil, mode) }
     let success = ["ordered","receipt","priorArchive","delete","repeat"].contains(mode)

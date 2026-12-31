@@ -108,6 +108,11 @@ struct OperationalFailure:Error,Codable,Hashable {
     let domain:Domain
     let code:Int
     let underlyingPOSIX:Int
+    // Keep the existing journal schema. Policy code 2 identifies the
+    // relaunch cycle, separate from a probe retry in the same process (25/1).
+    static let permissionRecoveryLaunch = Self.policy(.permissionUnavailable, 2)
+    static let permissionReauthorized = Self.policy(.permissionRestored, 2)
+
     static func posix(_ stage:OperationalStage,_ code:Int32)->Self {
         Self(stage:stage,domain:.posix,code:Int(code),underlyingPOSIX:Int(code))
     }
@@ -159,6 +164,7 @@ final class DiagnosticSpaceGuard {
         }
     }
 
+    let defaultRoot: DiagnosticDefaultRoot?
     private let capacity: () -> UInt64?
     private let pathAllowsWrite: () -> Bool
     private let defaults: UserDefaults
@@ -171,8 +177,9 @@ final class DiagnosticSpaceGuard {
     // The following state is owned by the storage queue after initialization.
     private(set) var state = State()
 
-    init(defaults: UserDefaults, pathAllowsWrite: @escaping () -> Bool = { true },
+    init(defaults: UserDefaults, defaultRoot: DiagnosticDefaultRoot? = nil, pathAllowsWrite: @escaping () -> Bool = { true },
          capacity: @escaping () -> UInt64?) {
+        self.defaultRoot = defaultRoot
         self.pathAllowsWrite = pathAllowsWrite
         self.defaults = defaults
         self.capacity = capacity
@@ -182,9 +189,9 @@ final class DiagnosticSpaceGuard {
         frozen = state.suspended
     }
 
-    convenience init(directory: URL) {
+    convenience init(directory: URL, defaultRoot: DiagnosticDefaultRoot? = nil) {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        self.init(defaults: .standard, pathAllowsWrite: { Self.pathAllowsWrite(directory) }) {
+        self.init(defaults: .standard, defaultRoot: defaultRoot, pathAllowsWrite: { Self.pathAllowsWrite(directory) }) {
             let volumes = [home, directory].map(Self.freeBytes)
             if let minimum = volumes.compactMap({ $0 }).min(), minimum < Self.minimumBytes { return minimum }
             return volumes.allSatisfy { $0 != nil } ? volumes.compactMap { $0 }.min() : nil
@@ -613,17 +620,17 @@ final class DiagnosticCriticalLane {
         retryAt=clock()+retryDelay;retryDelay=min(60,retryDelay*2)
     }
     private func openDirectory()->Int32? {
-        for path in [directory.deletingLastPathComponent().path,directory.path] {
-            var info=stat()
-            if lstat(path,&info)<0 {
-                guard errno==ENOENT,directoryIdentity==nil else{failed(errno);return nil}
-                if mkdir(path,0o700) != 0 && errno != EEXIST{failed(errno);return nil}
-                guard lstat(path,&info)==0 else{failed(errno);return nil}
-            }
-            guard info.st_mode&S_IFMT==S_IFDIR,info.st_uid==getuid(),info.st_mode&0o077==0 else{policyFailure(1);return nil}
+        let dir: Int32
+        do {
+            dir = try space?.defaultRoot?.openDirectory(directory, create: directoryIdentity == nil)
+                ?? DiagnosticOwnedIO.directory(directory, create: directoryIdentity == nil)
+        } catch let error as OperationalFailure where error.domain == .posix {
+            failed(Int32(error.code))
+            return nil
+        } catch {
+            policyFailure(1)
+            return nil
         }
-        let dir=open(directory.path,O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)
-        guard dir>=0 else{failed(errno);return nil}
         var info=stat()
         guard fstat(dir,&info)==0 else{let code=errno;close(dir);failed(code);return nil}
         if let old=directoryIdentity,old.st_dev != info.st_dev || old.st_ino != info.st_ino{close(dir);policyFailure(1);return nil}
@@ -1003,11 +1010,11 @@ struct InputIncidentPreferences {
     static let archiveBeforePruningKey="inputIncidentArchiveBeforePruning"
     // The first public shared format has its own root. Previous JSON files,
     // development stores and investigation archives are never opened or aged here.
-    static var defaultDirectory:URL {
-        FileManager.default.urls(for:.applicationSupportDirectory,in:.userDomainMask)[0]
-            .appendingPathComponent("HanQ Diagnostics",isDirectory:true).appendingPathComponent("InputIncidents-v1",isDirectory:true)
+    static var applicationSupport: URL {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     }
-    typealias Launch=(directory:URL,enabled:Bool,persistent:Bool,preserve:Bool,valid:Bool)
+    static var defaultDirectory: URL { DiagnosticDefaultRoot(applicationSupport: applicationSupport).directory }
+    typealias Launch=(directory:URL,enabled:Bool,persistent:Bool,preserve:Bool,valid:Bool,defaultRoot:DiagnosticDefaultRoot?)
     // Check every existing component without following dangling links. Missing
     // and inaccessible paths still go through normal storage failure handling.
     static func safeDestination(_ directory: URL) -> Bool {
@@ -1026,24 +1033,25 @@ struct InputIncidentPreferences {
         }
         return true
     }
-    static func launch(arguments:[String],defaults:UserDefaults)->Launch {
+    static func launch(arguments: [String], defaults: UserDefaults,
+                       applicationSupport: URL = InputIncidentPreferences.applicationSupport) -> Launch {
         // Retired flags must fail explicitly, never turn a bounded investigation
         // into an unbounded preserve run or silently choose a different folder.
         if arguments.contains(where:{$0.hasPrefix("--bounded-input-incidents")}) {
-            return (defaultDirectory,false,true,false,false)
+            return (defaultDirectory,false,true,false,false,nil)
         }
         if let i=arguments.firstIndex(of:"--preserve-input-incidents"),i+1<arguments.count,arguments[i+1].hasPrefix("/") {
             let folder = URL(fileURLWithPath: arguments[i+1])
-            return (folder, true, true, true, safeDestination(folder))
+            return (folder, true, true, true, safeDestination(folder), nil)
         }
         if let i=arguments.firstIndex(of:"--diagnose-input-incidents"),i+1<arguments.count,!arguments[i+1].hasPrefix("--") {
             let folder = URL(fileURLWithPath: arguments[i+1])
-            return (folder, true, false, true, safeDestination(folder))
+            return (folder, true, false, true, safeDestination(folder), nil)
         }
         // Retired preference values are inert. In particular a missing old
         // investigation path cannot block startup or redirect new writes.
-        let folder = defaultDirectory
-        return (folder, defaults.bool(forKey: key), true, false, safeDestination(folder))
+        let root = DiagnosticDefaultRoot(applicationSupport: applicationSupport)
+        return (root.directory, defaults.bool(forKey: key), true, false, safeDestination(root.directory), root)
     }
 
 }
@@ -1505,7 +1513,7 @@ final class InputIncidentTrace {
         guard option.valid else{fputs("HanQ: retired --bounded-input-incidents option or unsafe diagnostic destination; no logs were opened. Use --preserve-input-incidents only for explicitly preserved investigations.\n",stderr);_exit(64)}
         let preserve = option.preserve || UserDefaults.standard.bool(forKey: InputIncidentPreferences.archiveBeforePruningKey)
         return InputIncidentTrace(destination: option.directory, initiallyEnabled: option.enabled,
-            diskSpace: DiagnosticSpaceGuard(directory: option.directory),
+            diskSpace: DiagnosticSpaceGuard(directory: option.directory, defaultRoot: option.defaultRoot),
             persistentOwnership: option.persistent, preserve: preserve)
     }()
     private let runID=UUID().uuidString
@@ -1670,7 +1678,7 @@ final class InputIncidentTrace {
             DiagnosticSharedStore(directory:$0,preserve:preserve,
                                   space:diskSpace,writer:sharedWriter)
         } : nil
-        self.storage=destination.map{DiagnosticLogStore(directory:$0,persistentOwnership:persistentOwnership)}
+        self.storage=destination.map{DiagnosticLogStore(directory:$0,persistentOwnership:persistentOwnership,defaultRoot:diskSpace?.defaultRoot)}
         self.configured=destination != nil || writer != nil;self.gate=DiagnosticCollectionGate(self.configured && initiallyEnabled)
         self.capacity=max(1,min(capacity,65536));self.clock=clock;self.callbackCPU=callbackCPU;origin=clock();self.writer=writer
         ring=DiagnosticFrameHistory(capacity:self.configured && initiallyEnabled ? self.capacity:0)
@@ -2940,6 +2948,7 @@ final class DiagnosticLogStore {
     }
     private let directory: URL
     private let persistentOwnership: Bool
+    private let defaultRoot: DiagnosticDefaultRoot?
     private var directoryIdentity: stat?
     private(set) var readiness=DiagnosticStorageReadiness.notChecked
     private(set) var lastStorageFailure:OperationalFailure?
@@ -2951,7 +2960,8 @@ final class DiagnosticLogStore {
         lastStorageFailure=failure;lastStorageFailureMilliseconds=Int64(Date().timeIntervalSince1970*1000)
         OperationalDiagnostics.shared.record(failure);return false
     }
-    init(directory: URL, persistentOwnership: Bool = false) {
+    init(directory: URL, persistentOwnership: Bool = false, defaultRoot: DiagnosticDefaultRoot? = nil) {
+        self.defaultRoot = defaultRoot
         self.directory = directory
         self.persistentOwnership = persistentOwnership
     }
@@ -3030,6 +3040,11 @@ final class DiagnosticLogStore {
         func reject(_ code: Int32 = 0) -> Int32? {
             _ = storageFault(.storagePrepare, code, policy: 2)
             return nil
+        }
+        if let defaultRoot {
+            do { return try defaultRoot.openDirectory(directory, create: true) }
+            catch let error as OperationalFailure where error.domain == .posix { return reject(Int32(error.code)) }
+            catch { return reject() }
         }
         // Never recreate a replaced or unlinked directory after establishing identity.
         let paths = persistentOwnership ? [directory.deletingLastPathComponent(), directory] : [directory]

@@ -616,7 +616,8 @@ macOS `proc_pid_rusage`의 CPU 누계는 Mach tick이므로 `mach_timebase_info`
 - `scripts/test-diagnostics.sh`: 진단 모드에서만 메시지 평가·기록
 - `scripts/test-lifecycle.sh`: 이벤트 탭 해제와 중단 안내, 피드백 폼의 자동 입력 항목, 기록 조회 중 피드백, 별도 내보내기, 늦은 응답 무시
 - `scripts/test-watchdog.sh`: 응답 중단 시 종료
-- `scripts/test-permission-monitor.sh`: 권한 감시 실패·중단 경로
+- `scripts/test-permission-monitor.sh`는 새 검사기의 거부·오류 분류, 늦은 응답과 재시도를 모의 검사한다.
+- `scripts/test-mismatch-recovery.sh`의 `--test-permission-recovery` 검사는 창을 열기 전에 실행한다. 검사 실패와 재개 순서, 보관 목록과 놓음, 새 입력의 연속 보정을 모의 확인한다. 재개 판정에는 두 입력 경로의 키 상태와 보조 키 플래그를 주입한다. 코드 127의 상태만 남은 경우, 실제 누름을 관측한 경우, 입력칸을 확인하는 도중 키 상태가 바뀐 경우를 구분한다. 실제 권한 철회와 앱 교대, 물리 키 확인은 별도다.
 - `scripts/test-recovery.sh`: 권한 상실 후 재실행과 반복 방지
 
 LaunchServices를 통한 실제 재실행 경로는 별도로 검사한다.

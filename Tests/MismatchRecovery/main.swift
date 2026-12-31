@@ -10,6 +10,10 @@ func probeTestCheck(_ condition:@autoclosure ()->Bool,_ message:@autoclosure ()-
 guard CGEvent(keyboardEventSource:nil,virtualKey:0,keyDown:false) != nil else{
     fputs("FAIL: keyboard event allocation unavailable in this execution environment\n",stderr);exit(2)
 }
+if ProcessInfo.processInfo.arguments.contains("--test-permission-recovery") {
+    runPermissionRecoveryTests()
+    exit(0)
+}
 let app=NSApplication.shared;let owner=MismatchRecoveryEngine(detectionOnly: ProcessInfo.processInfo.arguments.contains("--detect-only"));app.setActivationPolicy(.regular)
 if ProcessInfo.processInfo.arguments.contains("--test-recovery-start") {
     runRecoveryStartTests()
@@ -37,6 +41,8 @@ if ProcessInfo.processInfo.arguments.contains("--test-recovery-start") {
     runActivationShortcutTests()
 } else if ProcessInfo.processInfo.arguments.contains("--test-mixed-transition") {
     runMixedTransitionTests()
+} else if ProcessInfo.processInfo.arguments.contains("--test-refused-delivery") {
+    runRefusedDeliveryTests()
 } else if ProcessInfo.processInfo.arguments.contains("--test-delivered-key-release") {
     runDeliveredKeyReleaseTests()
 } else if ProcessInfo.processInfo.arguments.contains("--test-shortcut-source-state") {

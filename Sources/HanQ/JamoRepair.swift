@@ -8,6 +8,7 @@ final class JamoRepair {
     private var revision = 0
     private var busy = false
     var isEditing: Bool { busy || watchingHanja }
+    var inputAllowed: () -> Bool = { true }
     var canBeginEdit: () -> Bool = { true }
     // The owner invalidates typing prediction and returns a scoped generation.
     // Only a verified full result may become the next switching baseline.
@@ -95,6 +96,7 @@ final class JamoRepair {
     }
 
     private func setSelection(_ element: AXUIElement, _ range: NSRange) -> Bool {
+        guard inputAllowed() else { return false }
         var value = CFRange(location: range.location, length: range.length)
         return AXUIElementSetAttributeValue(element, kAXSelectedTextRangeAttribute as CFString,
             AXValueCreate(.cfRange, &value)!) == .success
@@ -459,7 +461,7 @@ final class JamoRepair {
     private func pasteReplacement(_ element: AXUIElement, app:AXUIElement, pid: pid_t, text: String,
                                   range: NSRange, originalSelection: NSRange, replacement: String,inputSourceID:String?,editToken:Int?,pasteKey:CGKeyCode?) {
         guard let editToken else{busy=false;return}
-        guard AXIsProcessTrusted() else { busy = false;endTextEdit(editToken,element,nil,nil);return }
+        guard inputAllowed(), AXIsProcessTrusted() else { busy = false;endTextEdit(editToken,element,nil,nil);return }
         guard let pasteKey, PasteShortcut.currentKeyCode() == pasteKey else {
             InputDiagnostics.shared.record("변환 중단: 현재 자판의 붙여넣기 키를 확인하지 못함")
             _ = setSelection(element, originalSelection)
@@ -518,12 +520,13 @@ final class JamoRepair {
     }
 
     private func postKey(_ key: CGKeyCode, flags: CGEventFlags, pid: pid_t) {
-        guard AXIsProcessTrusted() else { return }
+        guard inputAllowed(), AXIsProcessTrusted() else { return }
         let source = CGEventSource(stateID: .privateState)
         for down in [true, false] {
             guard let event = CGEvent(keyboardEventSource: source, virtualKey: key, keyDown: down) else { continue }
             event.flags = flags
             event.setIntegerValueField(.eventSourceUserData, value: SyntheticInputMarker.manualEdit)
+            if down && !inputAllowed() { return }
             event.postToPid(pid)
         }
     }

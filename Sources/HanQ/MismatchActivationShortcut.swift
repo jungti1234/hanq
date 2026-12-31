@@ -91,7 +91,7 @@ extension MismatchRecoveryEngine {
             guard let self else{return -50}
             return self.activationShortcut.request(marker:self.marker,recipient:self.target,valid:{[weak self] in
                 guard let self else{return false}
-                return self.recovering && !self.rollingBack && !self.sourceWorkPaused && self.recoverySourceBoundaries.count==boundaries && self.sourceInteractionRevision==interaction && self.fastRecoveryContext() && self.canObserve() && ProcessInfo.processInfo.systemUptime<self.recoveryDeadline
+                return self.inputAllowed() && self.recovering && !self.rollingBack && !self.sourceWorkPaused && self.recoverySourceBoundaries.count==boundaries && self.sourceInteractionRevision==interaction && self.fastRecoveryContext() && self.canObserve() && ProcessInfo.processInfo.systemUptime<self.recoveryDeadline
             })
         })
     }

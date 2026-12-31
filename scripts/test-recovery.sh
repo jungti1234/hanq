@@ -23,3 +23,15 @@ with tempfile.TemporaryDirectory(prefix='hanq-recovery-test-', dir='/private/tmp
         subprocess.run([sys.argv[1], 'lock-check'], env=env, cwd=directory, timeout=3, check=True)
         print('PASS: permission recovery', mode)
 PY
+
+# Recovery launch and reauthorization journal. No real permission calls.
+swiftc -module-cache-path "$HANQ_MODULE_CACHE" \
+    Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift \
+    Sources/HanQ/InputDiagnostics.swift Sources/HanQ/PermissionRecovery.swift Sources/HanQ/DiagnosticReview.swift \
+    Tests/Diagnostics/PermissionRecovery/main.swift -o "$stage/permission-diagnostics"
+hanq_test_run "$stage/permission-diagnostics" ordinary
+hanq_test_run "$stage/permission-diagnostics" similar-flag --permission-recovery-test
+hanq_test_run "$stage/permission-diagnostics" retry
+for mode in already-allowed waiting restored enabled concurrent suspended; do
+    hanq_test_run "$stage/permission-diagnostics" "$mode" --permission-recovery
+done

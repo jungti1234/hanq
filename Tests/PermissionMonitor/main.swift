@@ -1,65 +1,92 @@
 import Foundation
 
-// Exercise the production monitor without installing taps or changing TCC.
-// The launcher is replaceable so a hung LaunchServices call cannot stall tests.
-let mode = CommandLine.arguments.last!
-let launched = DispatchSemaphore(value: 0)
-let terminated = DispatchSemaphore(value: 0)
-let lock = NSLock()
-var count = 0
-var reason: String?
-var directories: [URL] = []
-let monitor = FreshPermissionMonitor(interval: 0.05, timeout: 0.2, launchProbe: { directory, completion in
+// No taps, permission requests or real keyboard events.
+let mode=CommandLine.arguments.last!
+let done=DispatchSemaphore(value:0)
+let started=DispatchSemaphore(value:0)
+let gate=FreshPermissionGate()
+let lock=NSLock()
+var count=0, ok=0, denials=0, rejected=[OperationalStage]()
+var dirs=[URL]()
+var tried=false
+let fake=NSError(domain:NSPOSIXErrorDomain,code:Int(EIO))
+let revoked=["revoked","deniedAX","deniedPost","result-before-error"].contains(mode)
+let monitor=FreshPermissionMonitor(interval:0.12,timeout:0.22,retryBase:0.08,createDirectory:{ url in
+    if mode=="directory" && !tried {tried=true;throw fake}
+    try FileManager.default.createDirectory(at:url,withIntermediateDirectories:false,attributes:[.posixPermissions:0o700])
+},launchProbe:{url,reply in
     lock.lock()
-    count += 1
-    let attempt = count
-    directories.append(directory)
+    count+=1
+    let attempt=count
+    dirs.append(url)
     lock.unlock()
-    launched.signal()
-    if mode == "stalled-launch" {
-        Thread.sleep(forTimeInterval: 1)
-        return
+    started.signal()
+    var token=url.lastPathComponent
+    let path=url.appendingPathComponent("result.json")
+    var ax:Bool?=true,post=true,pid=getpid()+1
+    if attempt==1 {
+        switch mode {
+        case "launch-error":reply(fake);return
+        case "missing-result","stop":reply(nil);return
+        case "stalled-launch":Thread.sleep(forTimeInterval:0.35);reply(nil);return
+        case "late":
+            Thread.sleep(forTimeInterval:0.30)
+            precondition(!FileManager.default.fileExists(atPath:url.path))
+            reply(nil);return
+        case "read-error":try! FileManager.default.createDirectory(at:path,withIntermediateDirectories:false);reply(nil);return
+        case "write-error":
+            let bad=url.appendingPathComponent("absent/result.json")
+            do{try Data([1]).write(to:bad);fatalError("write should fail")}catch{reply(nil);return}
+        case "wrong-token":token="old"
+        case "corrupt-result":try! Data("{".utf8).write(to:path,options:.atomic);reply(nil);return
+        case "missingAX":ax=nil
+        case "selfPID":pid=getpid()
+        case "badPID":pid=0
+        default:break
+        }
+    } else if revoked {ax=false;post=mode=="deniedAX"}
+    let result=PermissionProbeResult(token:token,pid:pid,ax:ax,post:post)
+    try! JSONEncoder().encode(result).write(to:path,options:.atomic)
+    reply(mode=="result-before-error" ? fake : nil)
+},changed:{update in
+    lock.lock();defer{lock.unlock()}
+    switch update {
+    case .unavailable(let reason):
+        rejected.append(reason.stage)
+        let stale=gate.block()
+        _=gate.block()
+        precondition(!gate.restore(stale) && !gate.allowsInput && !revoked)
+    case .granted:
+        ok+=1
+        if !revoked {
+            precondition(!rejected.isEmpty && !gate.allowsInput)
+            let id=gate.generation
+            precondition(gate.restore(id) && !gate.restore(id) && gate.allowsInput)
+            done.signal()
+        }
     }
-    if mode == "missing-result" || mode == "stop" { completion(nil); return }
-    if mode == "launch-error" {
-        completion(NSError(domain: "test", code: 1))
-        return
-    }
-    let result = PermissionProbeResult(
-        token: mode == "wrong-token" ? "another-request" : directory.lastPathComponent,
-        pid: getpid(), ax: attempt == 1, post: attempt == 1)
-    let data = mode == "corrupt-result" ? Data("{".utf8) : try! JSONEncoder().encode(result)
-    try! data.write(to: directory.appendingPathComponent("result.json"), options: .atomic)
-    // A valid result wins over a delayed LaunchServices error.
-    completion(mode == "result-before-error" ? NSError(domain: "test", code: 2) : nil)
-}, terminate: { value in
-    lock.lock()
-    reason = value
-    lock.unlock()
-    terminated.signal()
+},terminate:{reason in
+    lock.lock();defer{lock.unlock()}
+    precondition(reason=="permission-denied" && revoked)
+    denials+=1;done.signal()
 })
 monitor.start()
-precondition(launched.wait(timeout: .now() + 2) == .success)
-if mode == "stop" {
+precondition(started.wait(timeout:.now()+3) == .success)
+if mode=="stop" {
     monitor.stop()
-    precondition(terminated.wait(timeout: .now() + 0.5) == .timedOut)
+    precondition(done.wait(timeout:.now()+0.40) == .timedOut)
 } else {
-    precondition(terminated.wait(timeout: .now() + 2) == .success)
-    lock.lock()
-    let expected: String
-    switch mode {
-    case "stalled-launch", "missing-result": expected = "probe-timeout"
-    case "launch-error": expected = "probe-launch"
-    case "wrong-token", "corrupt-result": expected = "invalid-result"
-    default:
-        expected = "permission-denied"
-        precondition(count == 2, "Granted result must continue monitoring")
-    }
-    precondition(reason == expected, "Expected \(expected), got \(String(describing: reason))")
-    lock.unlock()
+    precondition(done.wait(timeout:.now()+4) == .success)
     monitor.stop()
 }
+Thread.sleep(forTimeInterval:0.03)
 lock.lock()
-precondition(directories.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+precondition(dirs.allSatisfy{!FileManager.default.fileExists(atPath:$0.path)})
+if revoked {precondition(count==2 && ok==1 && denials==1 && rejected.isEmpty)}
+else if mode=="stop" {precondition(ok==0 && denials==0 && rejected.isEmpty)}
+else {
+    let kind:[String:OperationalStage]=["directory":.probeDirectory,"wrong-token":.probeToken,"corrupt-result":.probeDecode,"read-error":.probeRead,"launch-error":.probeLaunch,"badPID":.probeDecode,"selfPID":.probeDecode,"missingAX":.probeDecode]
+    precondition(denials==0 && ok==1 && rejected.first==(kind[mode] ?? .probeTimeout))
+}
+print("PASS: helper",mode,"grants",ok,"denials",denials,"errors",rejected.map{$0.rawValue})
 lock.unlock()
-print("PASS: permission monitor \(mode)")

@@ -278,7 +278,7 @@ final class MismatchRecoveryEngine:NSObject {
             guard let self else{return}
             let start=ProcessInfo.processInfo.systemUptime
             if self.traceLatency{self.log("callback_started",["id":id,"line":line,"scheduledUptime":scheduled,"dueUptime":scheduled+delay,"startUptime":start,"lateMs":max(0,(start-scheduled-delay)*1000),"cancelled":self.recoveryEpoch != epoch])}
-            guard self.recoveryEpoch==epoch else{return}
+            guard self.recoveryEpoch==epoch,self.inputAllowed() else{return}
             if self.sourceWorkPaused{self.deferRecovery(action);return}
             action()
             if self.traceLatency{self.log("callback_finished",["id":id,"line":line,"durationMs":(ProcessInfo.processInfo.systemUptime-start)*1000])}
@@ -340,11 +340,11 @@ final class MismatchRecoveryEngine:NSObject {
     var ledgerAfterRepair:MismatchReplayLedger?
     var snapshotWaitStarted:Double?
     func chooseSource(_ id:String)->OSStatus {
-        guard !detectionOnly else{return -50}
+        guard inputAllowed(), !detectionOnly else{return -50}
         if testSelectSource == nil,currentSource()==id{return noErr}
         guard supportsRecoverySource(id) else{return -50}
         let result=systemSwitch.request(id,valid:{[weak self] in
-            guard let self,self.recovering else{return false}
+            guard let self,self.inputAllowed(),self.recovering else{return false}
             if self.testSelectSource != nil{return true}
             return self.fastRecoveryContext()
         },current:currentSource,select:testSelectSource ?? InputSourceAccess.select)
@@ -419,16 +419,41 @@ final class MismatchRecoveryEngine:NSObject {
         guard now-(snapshotWaitStarted ?? now)<0.75,now<recoveryDeadline else{park(stage+"_snapshot_timeout");return nil}
         later(0.01,retry);return nil
     }
-    func post(_ event:CGEvent,at tap:CGEventTapLocation = .cgSessionEventTap) {
-        guard !detectionOnly else{return}
+    private var postedReleases:[Int64:(CGEvent,CGEventTapLocation)]=[:]
+    // Suffix typing uses the original process, not the session event tap.
+    private var suffixReleases: [Int64: (CGEvent, pid_t)] = [:]
+    private func sendSuffix(_ event: CGEvent, to pid: pid_t) {
+        if let testPost { testPost(event) }
+        else { event.postToPid(pid) }
+    }
+
+    func releasePostedKeys() {
+        let outstanding = suffixReleases
+        suffixReleases.removeAll()
+        for (release, pid) in outstanding.values { sendSuffix(release, to: pid) }
+        for release in Array(postedReleases.values){_ = post(release.0,at:release.1)}
+    }
+    @discardableResult func post(_ event:CGEvent,at tap:CGEventTapLocation = .cgSessionEventTap)->Bool {
+        let code=event.getIntegerValueField(.keyboardEventKeycode)
+        let finishing=event.type == .keyUp && postedReleases[code] != nil
+        guard (inputAllowed() || finishing),!detectionOnly else{return false}
         // Keep queued keys on the successful final retry's route so vowels and
         // final consonants can continue its live IME composition.
         let route=tap == .cgSessionEventTap && recovering && !rollingBack && replayStarted && koreanRetries==2
             ? CGEventTapLocation.cghidEventTap:tap
+        if event.type == .keyDown {
+            guard postedReleases.count<128 || postedReleases[code] != nil,
+                  let release=CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(code),keyDown:false) else{return false}
+            release.flags=event.flags;release.setIntegerValueField(.eventSourceUserData,value:event.getIntegerValueField(.eventSourceUserData))
+            guard inputAllowed() else { return false }
+            postedReleases[code]=(release,route)
+        }
         log("key_post_requested",["eventType":event.type.rawValue])
         if let testPostAtTap {testPostAtTap(event,route)}
         else if let testPost {testPost(event)}
         else {event.post(tap:route)}
+        if event.type == .keyUp{postedReleases.removeValue(forKey:code)}
+        return true
     }
     let focusAccess=InputFocusAccess()
     var systemAX:AXUIElement { focusAccess.system }
@@ -531,7 +556,7 @@ final class MismatchRecoveryEngine:NSObject {
             lastSource=InputSourceAccess.currentID()
         }
     }
-    func setRange(_ element:AXUIElement,_ range:NSRange)->AXError{guard !detectionOnly else{return .cannotComplete};if let testSetRange{return testSetRange(element,range)};var cf=CFRange(location:range.location,length:range.length);return AXUIElementSetAttributeValue(element,kAXSelectedTextRangeAttribute as CFString,AXValueCreate(.cfRange,&cf)!)}
+    func setRange(_ element:AXUIElement,_ range:NSRange)->AXError{guard inputAllowed(), !detectionOnly else{return .cannotComplete};if let testSetRange{return testSetRange(element,range)};var cf=CFRange(location:range.location,length:range.length);return AXUIElementSetAttributeValue(element,kAXSelectedTextRangeAttribute as CFString,AXValueCreate(.cfRange,&cf)!)}
     func sourceChanged(_ now:String,_ snap:MismatchSnapshot){
         guard now != lastSource else{return}
         let previous=lastSource;lastSource=now;log("source_change",["from":previous,"to":now])
@@ -542,8 +567,13 @@ final class MismatchRecoveryEngine:NSObject {
     var didStart:()->Void = {}
     var didProcessEvent:(CGEventType,CGEvent,Bool)->Void = {_,_,_ in}
     func event(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>?{
+        guard inputAllowed() else {
+            if type == .keyUp{postedReleases.removeValue(forKey:event.getIntegerValueField(.keyboardEventKeycode))}
+            return Unmanaged.passUnretained(event)
+        }
         let token=event.getIntegerValueField(.eventSourceUserData),tracked=origin(type,event) != nil
         let result=processEvent(type,event)
+        if type == .keyUp,result != nil{postedReleases.removeValue(forKey:event.getIntegerValueField(.keyboardEventKeycode))}
         didProcessEvent(type,event,result != nil)
         // Consume source intent once, but keep the original-input identity for
         // a downstream onset receipt. Quartz may retimestamp between taps.
@@ -750,6 +780,7 @@ final class MismatchRecoveryEngine:NSObject {
         return Unmanaged.passUnretained(event)
     }
     func sample(synchronous:Bool=false,beforeKey:Bool=false,followingEvent:CGEvent?=nil){
+        guard inputAllowed() else{return}
         if recovering {
             observeRecoverySource(currentSource())
             if sourceMenuPaused {
@@ -1015,7 +1046,7 @@ final class MismatchRecoveryEngine:NSObject {
         // Verify the actual Korean result before releasing subsequent keys.
         guard events.count==candidate.codes.count*2 else{park("replay_allocation_failed");return}
         replayIssuedAt=ProcessInfo.processInfo.systemUptime
-        for event in events{guard let prepared=prepareEvent(event) else{park("replay_allocation_failed");return};post(prepared)}
+        for event in events{guard let prepared=prepareEvent(event) else{park("replay_allocation_failed");return};guard post(prepared) else{park("input_unavailable");return}}
         awaitKorean(candidate,remaining:25)
     }
     private func ownsShortSelection(_ candidate: MismatchRecoveryPlan, _ view: MismatchSnapshot) -> Bool {
@@ -1072,7 +1103,7 @@ final class MismatchRecoveryEngine:NSObject {
     }
 
     private func canContinueSuffix(_ s: RefusedSuffix) -> Bool {
-        enabled && !suspended && recovering && !rollingBack && !stopAfterRollback &&
+        inputAllowed() && enabled && !suspended && recovering && !rollingBack && !stopAfterRollback &&
         !detectionOnly && replayStarted && recoveryEpoch == s.epoch &&
         sourceInteractionRevision == s.revision && recoverySourceBoundaries.isEmpty &&
         !sourceWorkPaused && !systemSwitch.unsettled && !activationShortcut.busy &&
@@ -1155,13 +1186,24 @@ final class MismatchRecoveryEngine:NSObject {
             if recovering && recoveryEpoch == state.epoch { park("replay_left_original") }
             return
         }
-        if first.type == .keyDown { awaitingEditor = group }
-        pending.removeFirst(count)
-        postedBuffered += count
-        replayCount += count
-        for event in prepared {
-            if let testPost { testPost(event) }
-            else { event.postToPid(state.pid) }
+        for (original, event) in zip(group, prepared) {
+            let code = event.getIntegerValueField(.keyboardEventKeycode)
+            if event.type == .keyDown {
+                guard let release = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(code), keyDown: false)
+                else { park("event_allocation_failed"); return }
+                release.flags = event.flags
+                release.setIntegerValueField(.eventSourceUserData, value: event.getIntegerValueField(.eventSourceUserData))
+                guard inputAllowed() else { park("input_unavailable"); return }
+                suffixReleases[code] = (release, state.pid)
+            } else {
+                // Even after a pause, finish only the corresponding owned down.
+                guard suffixReleases.removeValue(forKey: code) != nil else { park("input_unavailable"); return }
+            }
+            if first.type == .keyDown { awaitingEditor.append(original) }
+            pending.removeFirst()
+            postedBuffered += 1
+            replayCount += 1
+            sendSuffix(event, to: state.pid)
         }
         later(0) { [weak self] in self?.deliverSuffix(next) }
     }
@@ -1340,7 +1382,12 @@ final class MismatchRecoveryEngine:NSObject {
         let after = MismatchReplayLedger(before:expected.before,caret:expected.caret)
         awaitingEditor = [down, up]
         pending.removeFirst(2)
-        post(press)
+        guard post(press) else {
+            // Nothing reached the editor. Keep the pair with the unsent keys.
+            awaitingEditor.removeAll()
+            pending.insert(contentsOf: [down, up], at: 0)
+            park("input_unavailable"); return
+        }
         post(release)
         postedBuffered += 2
         replayCount += 2
@@ -1449,7 +1496,14 @@ final class MismatchRecoveryEngine:NSObject {
         if !rollback, nextLedger != nil, !deliveredKeys.isEmpty {awaitingEditor=group}
         let buffered=group;pending.removeFirst(count)
         for (index,event) in prepared.enumerated(){
-            post(event)
+            guard post(event) else {
+                // The group was listed as sent before posting. Drop the refused rest
+                // so it is kept once, as unsent input.
+                let unsent=buffered.dropFirst(index)
+                awaitingEditor.removeAll{event in unsent.contains{$0 === event}}
+                pending.insert(contentsOf:unsent,at:0)
+                park("input_unavailable");return
+            }
             let saved=buffered[index];postedBuffered+=1
             log("buffer_event_posted",["inputSource":pendingSources[bufferedID(saved)] ?? recoverySourceID,"deliverySource":nextSource,"id":bufferedID(saved),"originTimestamp":String(saved.timestamp),"postedTimestamp":String(event.timestamp),"code":saved.getIntegerValueField(.keyboardEventKeycode),"eventType":saved.type.rawValue,"rollback":rollback])
         }
@@ -1608,6 +1662,10 @@ final class MismatchRecoveryEngine:NSObject {
         self.later(0.01){[weak self] in self?.attemptRollback(remaining:remaining-1,requested:true)}
     }
     func park(_ reason:String){
+        // Posting can be refused on the main thread before teardown gets here.
+        let interrupted = !inputAllowed() && mayIsolateForPermission
+        if !inputAllowed() { releasePostedKeys() }
+        suffixReleases.removeAll()
         monitorRestartAllowed=false
         observationPause = observationPause(after: reason)
         if observationPause != nil { keyDownSources = [:] }
@@ -1625,6 +1683,7 @@ final class MismatchRecoveryEngine:NSObject {
         asyncReady=nil;asyncRequest=nil;idleSnapshotRequest=nil;deferredCandidateEpoch=nil
         didRetainInput()
         recovering=false;rollingBack=false;plan=nil;planElement=nil;currentPlan=nil;heldKeys=[];deliveredHeldKeys=[];queuedSelectAll=false;queuedSelectAllText=nil;selectAllReleases=0
+        if interrupted { isolateForPermission() }
         log("monitor_suspended")
 
         if stopAfterRollback{stopAfterRollback=false;closeSession()}
@@ -1647,7 +1706,12 @@ final class MismatchRecoveryEngine:NSObject {
         pending.removeAll { copied.contains(ObjectIdentifier($0)) }
         // Rebase only an archive that was still the isolated one; an altered list stays closed.
         if retained.isEmpty && pending.isEmpty {
-            observationPause = nil; isolatedArchive = nil; suspended = false
+            if permissionObservationRequired {
+                // Copying during a pause must not bypass fresh field checks.
+                isolatedArchive = isolated ? [] : nil
+            } else {
+                observationPause = nil; isolatedArchive = nil; suspended = false
+            }
         } else { isolatedArchive = isolated ? retained.map(ObjectIdentifier.init) : nil }
     }
 
@@ -1664,6 +1728,7 @@ final class MismatchRecoveryEngine:NSObject {
         }
         closeSession()
     }
+    var inputAllowed:()->Bool = { true }
     var canObserve:()->Bool = { true }
     var canToggleRightCommand:()->Bool = { true }
     var canBeginRepair:()->Bool = { true }
@@ -1678,6 +1743,7 @@ final class MismatchRecoveryEngine:NSObject {
     }
     var suspended=false
     var monitorRestartAllowed=false
+    var permissionObservationRequired = false
     static func supports(_ app:NSRunningApplication?)->Bool {
         guard let app,app.processIdentifier != ProcessInfo.processInfo.processIdentifier else{return false}
         return !app.isTerminated
@@ -1712,7 +1778,7 @@ final class MismatchRecoveryEngine:NSObject {
         }
     }
     func start(){
-        guard !enabled,tap==nil,!suspended,(retained.isEmpty || canRearmArchive),AXIsProcessTrusted() else{return}
+        guard inputAllowed(),!enabled,tap==nil,!suspended,(retained.isEmpty || canRearmArchive),AXIsProcessTrusted() else{return}
         guard KeyboardStateMirror.shared.start() else{log("state_boundary_failed");return}
         followsFrontmost=true;target=nil;ax=nil
         let mask:CGEventMask=[CGEventType.keyDown,.keyUp,.flagsChanged,.leftMouseDown,.rightMouseDown,.otherMouseDown,.scrollWheel].reduce(0){$0 | (1 << $1.rawValue)}
@@ -1743,6 +1809,7 @@ final class MismatchRecoveryEngine:NSObject {
             self.switchGate?.acceptanceReason=accepted ? 1:8
             return accepted
         },switched:{[weak self] timestamp in self?.userToggleDuringRecovery(at:timestamp)})
+        switchGate?.inputAllowed = inputAllowed
         switchGate?.incidentTrace=incidentTrace
         // Capture intent in the same HID stream as the user's switch. Quartz
         // may retimestamp a delayed event before the downstream session tap.
@@ -1763,9 +1830,10 @@ final class MismatchRecoveryEngine:NSObject {
             monitorRestartAllowed = reason == "input_unavailable" && canRearmArchive
             if monitorRestartAllowed { suspended = true }
         }
-        let reasons=["tap_disabled","switch_gate_disabled","input_unavailable","hanq_input_stopped"]
+        let reasons=["tap_disabled","switch_gate_disabled","input_unavailable","hanq_input_stopped","permission_check"]
         InputDiagnostics.shared.record("mismatch.suspend reasonCode=\(reasons.firstIndex(of:reason).map{$0+1} ?? 0)")
         if recovering || !pending.isEmpty{park(reason)}
+        if reason == "hanq_input_stopped" { monitorRestartAllowed = false }
         closeSession()
     }
     func closeSession(){

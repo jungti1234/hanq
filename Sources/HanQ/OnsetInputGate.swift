@@ -3,6 +3,7 @@ import AppKit
 // Shared state uses a bounded lock acquisition (2ms maximum requested wait).
 // No AX, disk I/O, or synchronous dispatch to the main thread occurs in receive().
 final class OnsetInputGate {
+    var inputAllowed: () -> Bool = { true }
     var incidentTrace=InputIncidentTrace.shared
     static func isRecoveryMarker(_ value:Int64)->Bool {
         UInt64(bitPattern:value) >> 32 == 0x48414E51
@@ -215,6 +216,7 @@ final class OnsetInputGate {
     }
     var didProcessPhysicalKey:((CGEvent,Bool)->Void)?
     func receive(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>? {
+        guard inputAllowed() else { return Unmanaged.passUnretained(event) }
         // A retired tap still hears that it was switched off. That is neither
         // input nor a fault, so it must not look like one in the diagnostics.
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput,!healthy(){return Unmanaged.passUnretained(event)}

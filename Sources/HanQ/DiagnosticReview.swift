@@ -467,11 +467,16 @@ final class DiagnosticReviewSnapshot {
             let summary=DiagnosticReviewSection(title:"최소 사건 기록",fields:fields)
             sections.append(summary)
             let recentSections=recent.map{event in
-                var apps: [DiagnosticReviewField] = []
+                var eventFields: [DiagnosticReviewField] = []
                 if let context = event.context, let refs = context.applicationReferences, refs.valid, let info = context.applicationInfo, info.valid {
-                    apps = Self.applicationFields(info, targets: [refs.target], owners: [refs.owner])
+                    eventFields = Self.applicationFields(info, targets: [refs.target], owners: [refs.owner])
                 }
-                return DiagnosticReviewSection(title:"사건 \(event.sequence) · 단계 \(event.failure.stage.rawValue)",fields:apps+[
+                if event.failure == .permissionRecoveryLaunch {
+                    eventFields.append(.init(label: "권한 상태", value: "권한 문제로 한Q 재실행"))
+                } else if event.failure == .permissionReauthorized {
+                    eventFields.append(.init(label: "권한 상태", value: "재실행 후 손쉬운 사용 권한 회복"))
+                }
+                return DiagnosticReviewSection(title:"사건 \(event.sequence) · 단계 \(event.failure.stage.rawValue)",fields:eventFields+[
                     .init(label:"실행 · 시각",value:"\(event.run) · \(event.milliseconds)"),
                     .init(label:"영역 · 코드 · errno",value:"\(event.failure.domain.rawValue) · \(event.failure.code) · \(event.failure.underlyingPOSIX)"),
                     .init(label:"상세 사건 · 첫 입력 관측 구간",value:"\(event.context?.incident ?? 0) · \(event.context?.episode ?? 0)")])

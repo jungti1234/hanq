@@ -46,6 +46,7 @@ final class InputDeliveryOrigin {
         return value>0 ? pid_t(exactly:value):nil
     }
     var now:()->Double = {ProcessInfo.processInfo.systemUptime}
+    var inputAllowed: () -> Bool = { true }
     var canSend:()->Bool = {AXIsProcessTrusted() && !IsSecureEventInputEnabled()}
     var send:(CGEvent,pid_t)->Void = {$0.postToPid($1)}
     var recipientLifetime:(pid_t)->(()->Bool)? = {pid in
@@ -79,6 +80,7 @@ final class InputDeliveryOrigin {
     /// A later consumer must not swallow the release of a press already sent
     /// to another app. Resolve that ownership at HID before the recovery gates.
     func receive(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>? {
+        guard inputAllowed() else { return Unmanaged.passUnretained(event) }
         guard isActive,canSend(),type == .keyDown || type == .keyUp,
               event.getIntegerValueField(.eventSourceUserData)==0,let front=frontPID(),
               targetPID(event)==front else{capture(type,event);return Unmanaged.passUnretained(event)}
@@ -94,6 +96,7 @@ final class InputDeliveryOrigin {
             // Quartz drops native autorepeat records for a background PID.
             // Preserve each repeated press as an ordinary targeted key-down.
             if type == .keyDown {copy.setIntegerValueField(.keyboardEventAutorepeat,value:0)}
+            guard inputAllowed() else { return Unmanaged.passUnretained(event) }
             send(copy,held.pid);return nil
         }
         capture(type,event);return Unmanaged.passUnretained(event)
@@ -121,7 +124,7 @@ final class InputDeliveryOrigin {
     /// Only original, unconsumed input is eligible. Never send a repair or guess
     /// a field, change focus/source, or retry a post whose delivery is uncertain.
     func forwardIfMoved(_ event:CGEvent,origin:Origin?)->Bool {
-        guard isActive,canSend(),let origin,!origin.delivered,let front=frontPID() else{return false}
+        guard inputAllowed(),isActive,canSend(),let origin,!origin.delivered,let front=frontPID() else{return false}
         let press=Press(event)
         lock.lock()
         let tagged=routedPresses.first{$0.value.tag==event.getIntegerValueField(.eventSourceUserData)}
@@ -137,6 +140,7 @@ final class InputDeliveryOrigin {
             lock.lock();let room=routedPresses[press] != nil || routedPresses.count<256;lock.unlock()
             guard room else{return false}
         }
+        guard inputAllowed() else { return false }
         origin.delivered=true
         if event.type == .keyDown {
             lock.lock();routedPresses[identity]=Recipient(pid:destination,alive:alive,tag:held?.tag ?? event.getIntegerValueField(.eventSourceUserData));lock.unlock()

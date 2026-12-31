@@ -114,6 +114,73 @@ final class DiagnosticFrameHistory {
     }
 }
 
+// Only the built-in destination may create HanQ Diagnostics. All writers
+// share its identity, even when a critical event precedes detailed capture.
+final class DiagnosticDefaultRoot {
+    private let support: URL
+    let directory: URL
+    private let lock = NSLock()
+    // File I/O on one lane must not hold up another lane (especially exit).
+    // Only the identity table is shared. Its keys are the fixed directory names.
+    private var identities: [String: (device: dev_t, inode: ino_t)] = [:]
+
+    private func accept(_ name: String, _ info: stat) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if let prior = identities[name] {
+            return prior.device == info.st_dev && prior.inode == info.st_ino
+        }
+        identities[name] = (info.st_dev, info.st_ino)
+        return true
+    }
+
+    init(applicationSupport: URL) {
+        support = applicationSupport
+        directory = applicationSupport.appendingPathComponent("HanQ Diagnostics", isDirectory: true)
+            .appendingPathComponent("InputIncidents-v1", isDirectory: true)
+    }
+
+    func openDirectory(_ url: URL, create: Bool) throws -> Int32 {
+        let ownership = OperationalFailure.policy(.storageOwnership, 1)
+        let flags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
+        // Anchor each creation to an open directory. A racing mkdir must pass
+        // the same ownership and identity checks as a pre-existing directory.
+        func child(_ fd: Int32, _ name: String) throws -> Int32 {
+            var next = openat(fd, name, flags)
+            if next < 0, errno == ENOENT, create, lock.withLock({ identities[name] == nil }) {
+                guard mkdirat(fd, name, 0o700) == 0 || errno == EEXIST else {
+                    throw OperationalFailure.posix(.storagePrepare, errno)
+                }
+                next = openat(fd, name, flags)
+            }
+            guard next >= 0 else { throw OperationalFailure.posix(.storagePrepare, errno) }
+            var info = stat()
+            guard fstat(next, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o077 == 0,
+                  accept(name, info) else {
+                close(next)
+                throw ownership
+            }
+            return next
+        }
+
+        let isRoot = url.path == directory.path
+        guard isRoot || (url.deletingLastPathComponent().path == directory.path &&
+            (url.lastPathComponent == DiagnosticSharedStore.directoryName ||
+             DiagnosticCriticalJournal.laneDirectories.contains(url.lastPathComponent))) else { throw ownership }
+        let base = open(support.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard base >= 0 else { throw OperationalFailure.posix(.storagePrepare, errno) }
+        defer { close(base) }
+        var info = stat()
+        guard fstat(base, &info) == 0, info.st_uid == getuid(), info.st_mode & 0o022 == 0 else { throw ownership }
+        let parent = try child(base, directory.deletingLastPathComponent().lastPathComponent)
+        defer { close(parent) }
+        let root = try child(parent, directory.lastPathComponent)
+        if isRoot { return root }
+        defer { close(root) }
+        return try child(root, url.lastPathComponent)
+    }
+}
+
 enum DiagnosticOwnedIO {
     static func directory(_ url:URL,create:Bool=true)throws->Int32 {
         let parent=url.deletingLastPathComponent()
@@ -510,7 +577,8 @@ final class DiagnosticSharedStore {
     }
     private func openDirectory()throws->Int32 {
         let readOnly = space?.blocksWrites == true
-        let fd=try DiagnosticOwnedIO.directory(directory,create: !readOnly)
+        let fd = try space?.defaultRoot?.openDirectory(directory, create: !readOnly && directoryIdentity == nil)
+            ?? DiagnosticOwnedIO.directory(directory,create: !readOnly)
         do {
             var s=stat();guard fstat(fd,&s)==0 else{throw OperationalFailure.posix(.storagePrepare,errno)}
             if let prior=directoryIdentity,prior.st_dev != s.st_dev || prior.st_ino != s.st_ino{throw OperationalFailure.policy(.storageOwnership,4)}
@@ -690,7 +758,8 @@ final class DiagnosticSharedStore {
         lock.lock(); defer { lock.unlock() }
         guard !blocked else { return false }
         do {
-            let fd = try DiagnosticOwnedIO.directory(directory)
+            let fd = try space?.defaultRoot?.openDirectory(directory, create: directoryIdentity == nil)
+                ?? DiagnosticOwnedIO.directory(directory)
             defer { close(fd) }
             var info = stat()
             guard fstat(fd, &info) == 0 else { return false }

@@ -9,9 +9,17 @@ final class PermissionRecovery {
     private var helper: Process?
     private var mayRelaunch: Bool
     private var observedDenied = false
+    private var awaitingReauthorization: Bool
+    private let diagnostics: OperationalDiagnostics
 
-    init(isRecoveryLaunch: Bool = ProcessInfo.processInfo.arguments.contains("--permission-recovery")) {
+    init(isRecoveryLaunch: Bool = ProcessInfo.processInfo.arguments.contains("--permission-recovery"),
+         diagnostics: OperationalDiagnostics = .shared) {
         mayRelaunch = !isRecoveryLaunch
+        awaitingReauthorization = isRecoveryLaunch
+        self.diagnostics = diagnostics
+        if isRecoveryLaunch {
+            diagnostics.record(.permissionRecoveryLaunch, observation: true)
+        }
     }
 
     func prepare() {
@@ -43,13 +51,18 @@ final class PermissionRecovery {
     func observePermission(_ granted: Bool) {
         lock.lock()
         if !granted { observedDenied = true }
+        let recordGrant = granted && observedDenied && awaitingReauthorization
         if granted && observedDenied {
             // A recovered app can restart again after a new authorization cycle.
             // Merely launching with an inconsistent 'allowed' answer cannot loop.
             mayRelaunch = true
             observedDenied = false
+            awaitingReauthorization = false
         }
         lock.unlock()
+        if recordGrant {
+            diagnostics.record(.permissionReauthorized, observation: true)
+        }
     }
 
     @discardableResult

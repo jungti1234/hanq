@@ -5,6 +5,7 @@ let onsetKoreanID="com.apple.inputmethod.Korean.2SetKorean"
 struct OnsetSnapshot { let element:AXUIElement;let text:String;let selection:NSRange;var observation:EditorTextWindow?=nil }
 final class OnsetRecoveryEngine:NSObject {
     let marker:Int64=0x48414E5100000000 | Int64(UInt32.random(in:1...UInt32.max))
+    var inputAllowed:()->Bool = { true }
     var canBeginRepair: () -> Bool = { true }
     var willBeginRepair: () -> Void = {}
     var willReplay: (AXUIElement,String,Int) -> Void = {_,_,_ in}
@@ -104,7 +105,7 @@ final class OnsetRecoveryEngine:NSObject {
     func scheduleRecovery(_ delay:Double=0,_ action:@escaping ()->Void){
         let epoch=recoveryEpoch
         DispatchQueue.main.asyncAfter(deadline:.now()+delay){[weak self] in
-            guard let self,self.recoveryEpoch==epoch else{return};action()
+            guard let self,self.recoveryEpoch==epoch,self.inputAllowed() else{return};action()
         }
     }
     func pauseForContext(_ reason:String){
@@ -402,11 +403,26 @@ final class OnsetRecoveryEngine:NSObject {
     var testSource:(()->String)?
     var testPost:((CGEvent)->Void)?
     func currentSource()->String { testSource?() ?? InputSourceAccess.currentID() }
+    private var postedReleases:[Int64:CGEvent]=[:]
+    func releasePostedKeys(){for release in Array(postedReleases.values){_ = post(release)}}
     @discardableResult func post(_ event:CGEvent)->Bool {
-        if gate?.healthy()==false{return false}
-        if testPost == nil && (!AXIsProcessTrusted() || IsSecureEventInputEnabled()){return false}
+        let code=event.getIntegerValueField(.keyboardEventKeycode)
+        let finishing=event.type == .keyUp && postedReleases[code] != nil
+        guard inputAllowed() || finishing else{return false}
+        if !finishing {
+            if gate?.healthy()==false{return false}
+            if testPost == nil && (!AXIsProcessTrusted() || IsSecureEventInputEnabled()){return false}
+        }
         if event.getIntegerValueField(.keyboardEventKeycode)==51 && !OnsetDeletionKey.hasDeletePayload(event){emergencyStop("unsafe_delete_payload_blocked");return false}
+        if event.type == .keyDown {
+            guard postedReleases.count<128 || postedReleases[code] != nil,
+                  let release=(code==51 ? OnsetDeletionKey.make(down:false,marker:marker):CGEvent(keyboardEventSource:nil,virtualKey:CGKeyCode(code),keyDown:false)) else{return false}
+            release.flags=event.flags;release.setIntegerValueField(.eventSourceUserData,value:event.getIntegerValueField(.eventSourceUserData))
+            guard inputAllowed() else { return false }
+            postedReleases[code]=release
+        }
         if let testPost { testPost(event) } else { recordPostedEvent();event.post(tap:.cghidEventTap) }
+        if event.type == .keyUp{postedReleases.removeValue(forKey:code)}
         if replayStarted,!rollingBack,currentPlan?.supportsReplay == true {didPostReplayEvent(event)}
         return true }
     var lastAXFailure=""
@@ -477,6 +493,7 @@ final class OnsetRecoveryEngine:NSObject {
         InputDiagnostics.shared.record("onset.reentry_engine decisionMonoNs=\(DispatchTime.now().uptimeNanoseconds) \(state)")
     }
     func automaticTick(periodic:Bool=false){
+        guard inputAllowed() else{return}
         defer{flushReentryTrace()}
         if !periodic || !enabled || waitingForContext || recovering{priorEntireLayout=nil}
         guard enabled else{return}
@@ -588,7 +605,7 @@ final class OnsetRecoveryEngine:NSObject {
             lastSource=InputSourceAccess.currentID()
         }
     }
-    func setRange(_ element:AXUIElement,_ range:NSRange)->AXError{guard gate?.healthy() ?? true else{return .cannotComplete};if let testSetRange{return testSetRange(element,range)};var cf=CFRange(location:range.location,length:range.length);return AXUIElementSetAttributeValue(element,kAXSelectedTextRangeAttribute as CFString,AXValueCreate(.cfRange,&cf)!)}
+    func setRange(_ element:AXUIElement,_ range:NSRange)->AXError{guard inputAllowed(), gate?.healthy() ?? true else{return .cannotComplete};if let testSetRange{return testSetRange(element,range)};var cf=CFRange(location:range.location,length:range.length);return AXUIElementSetAttributeValue(element,kAXSelectedTextRangeAttribute as CFString,AXValueCreate(.cfRange,&cf)!)}
     // Deliberately discard all probe payloads: they can contain user text and keys.
     func log(_ kind:String,_ fields:@autoclosure ()->[String:Any]=[:]) {
         InputDiagnostics.shared.record("onset.\(kind)")
@@ -607,6 +624,7 @@ final class OnsetRecoveryEngine:NSObject {
         let gate=OnsetInputGate(marker:marker);if InputDiagnostics.shared.isEnabled{gate.enableReentryTrace()};self.gate=gate;postedToGate=0;unacknowledgedPosts=[];acknowledgmentWaitBegan=nil
         gate.enableIncidentTrace()
         gate.didProcessPhysicalKey = { [weak self] event,passed in self?.didProcessPhysicalKey(event,passed) }
+        gate.inputAllowed = inputAllowed
         gate.deliver={[weak self,weak gate] event in guard let self,let gate,self.gate === gate,self.enabled,!self.recovering else{return};_ = self.event(event.type,event)}
         gate.failed={[weak self,weak gate] reason in guard let self,let gate,self.gate === gate else{return};self.emergencyStop(reason)}
         gate.observationNeeded={[weak self,weak gate] in
@@ -631,6 +649,8 @@ final class OnsetRecoveryEngine:NSObject {
 
     }
     func event(_ type:CGEventType,_ event:CGEvent)->Unmanaged<CGEvent>?{
+        if type == .keyUp{postedReleases.removeValue(forKey:event.getIntegerValueField(.keyboardEventKeycode))}
+        guard inputAllowed() else{return Unmanaged.passUnretained(event)}
         if OnsetInputGate.isRecoveryMarker(event.getIntegerValueField(.eventSourceUserData)) || event.getIntegerValueField(.eventSourceUserData)==SyntheticInputMarker.manualEdit{return Unmanaged.passUnretained(event)}
         if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput{emergencyStop("event_tap_disabled");return Unmanaged.passUnretained(event)}
         guard enabled else{return Unmanaged.passUnretained(event)}
@@ -638,6 +658,7 @@ final class OnsetRecoveryEngine:NSObject {
         return Unmanaged.passUnretained(event)
     }
     func sample(purpose:InputIncidentTrace.ReadPurpose = .active){
+        guard inputAllowed() else{return}
         guard enabled,!recovering else{return}
         if currentLayout() == nil,gate?.reservation() == nil {
             priorEntireLayout=nil

@@ -351,6 +351,23 @@ print("PASS: Sparkle optional delegate callbacks use the expected Objective-C se
 
 // Product repair paths must never edit the same field concurrently.
 let combined=AppDelegate()
+// A fresh delegate starts without cached permission. Only the granted
+// fixture below should exercise the preference and mutual exclusion.
+combined.koreanEnabled=true
+precondition(!combined.inputPermissionReady)
+precondition(!combined.mismatchRecovery.engine.canToggleRightCommand())
+precondition(!combined.mismatchRecovery.engine.canObserve())
+precondition(!combined.mismatchRecovery.engine.canBeginRepair())
+precondition(!combined.onsetRecovery.canBeginRepair())
+combined.permissionGranted=true
+let unavailable = combined.freshPermissionGate.block()
+precondition(!combined.inputPermissionReady)
+precondition(!combined.mismatchRecovery.engine.canToggleRightCommand())
+precondition(!combined.mismatchRecovery.engine.canObserve())
+precondition(!combined.mismatchRecovery.engine.canBeginRepair())
+precondition(!combined.onsetRecovery.canBeginRepair())
+precondition(combined.freshPermissionGate.restore(unavailable) && combined.inputPermissionReady)
+
 combined.koreanEnabled=false
 precondition(!combined.mismatchRecovery.engine.canToggleRightCommand())
 combined.koreanEnabled=true
@@ -371,12 +388,20 @@ print("PASS: product onset/mismatch exclusion and right Command preference")
 // The primary mapping must still queue a user boundary instead of switching
 // relative to recovery's temporary ABC input source.
 let transition=AppDelegate()
+transition.permissionGranted=true
+transition.sourceSwitchBarrier.read={nil}
+transition.sourceSwitchBarrier.readObservation=nil
+transition.selectionSourceSwitch.focus={nil}
 let recovery=transition.mismatchRecovery.engine
 recovery.recovering=true;recovery.recoverySourceID=mismatchKoreanID
 recovery.intendedSource=mismatchKoreanID
 recovery.testSource={"com.apple.keylayout.ABC"}
 var directSwitches=0
 transition.selectionSourceSwitch.selectSource={_ in directSwitches+=1;return noErr}
+let blockedSwitch=transition.freshPermissionGate.block()
+precondition(transition.switchInputSource(to:mismatchKoreanID) != noErr)
+precondition(recovery.intendedSource==mismatchKoreanID && directSwitches==0)
+precondition(transition.freshPermissionGate.restore(blockedSwitch))
 precondition(transition.switchInputSource(to:mismatchKoreanID)==noErr)
 precondition(recovery.intendedSource==recovery.englishID && directSwitches==0)
 precondition(transition.switchInputSource(to:mismatchKoreanID)==noErr)
@@ -389,9 +414,13 @@ print("PASS: primary source switch honors recovery intent, queues each boundary 
 // A queued switch has not changed the editor's source. Its preceding Korean
 // candidate must remain available while the barrier waits for that repair.
 let waiting=AppDelegate(), waitingField=AXUIElementCreateApplication(12345)
+waiting.permissionGranted=true
 let detector=waiting.mismatchRecovery.engine
 var waitingText="",waitingRange=NSRange(location:0,length:0),waitingSource=mismatchKoreanID
 let boundary=waiting.sourceSwitchBarrier
+// Reading a real foreground window here would invalidate the synthetic field.
+boundary.readFocus={waitingField}
+boundary.readObservation=nil
 boundary.read={.init(field:waitingField,text:waitingText,selection:waitingRange)}
 boundary.source={waitingSource};boundary.ready={true}
 boundary.select={waitingSource=$0;return noErr}
@@ -414,6 +443,25 @@ boundary.step()
 precondition(waitingSource=="com.apple.keylayout.ABC" && detector.plan==nil && detector.lastUserSourceSwitchTimestamp==1000)
 boundary.fail("test_end")
 print("PASS: queued user switch preserves preceding Korean candidate and advances timestamp only at verified source change")
+
+// An actual change of field must still discard the previous prediction.
+do {
+    let a = AXUIElementCreateApplication(13579), b = AXUIElementCreateApplication(24680)
+    let separate = SourceSwitchBarrier()
+    var active = a
+    var resets = 0
+    separate.source = { mismatchKoreanID }
+    separate.readFocus = { active }
+    separate.read = { .init(field:active,text:"",selection:NSRange(location:0,length:0)) }
+    separate.trace = { if $0 == "observation_field_changed" { resets += 1 } }
+    separate.observe(.keyDown,observedKey(2))
+    precondition(separate.expected?.0 == "ㅇ")
+    active = b
+    separate.observe(.keyDown,observedKey(40))
+    precondition(resets == 1 && separate.expected?.0 == "ㅏ")
+    separate.fail("test_end")
+    print("PASS: synthetic focus change clears prior text while a stable focus keeps composition")
+}
 
 // The onset replay bypasses the main tap, but must still feed source-boundary
 // prediction once. A subsequent physical vowel/final continues its composition.
@@ -603,3 +651,80 @@ do {
  precondition(app.filter.process(type:.flagsChanged,key:54,flags:down.flags,acceptNewPress:true).edge=="right-down")
  print("PASS: divergent switch cancellation passes original input and settles product right Command state without text retention")
 }
+
+// Private Mach ports model tap identity. No event taps or TCC calls.
+do {
+    let app = AppDelegate()
+    app.permissionGranted = true
+    var context = CFMachPortContext()
+    let old = CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &context, nil)!
+    let current = CFMachPortCreate(kCFAllocatorDefault, { _, _, _, _ in }, &context, nil)!
+    app.tap = old
+    let failed = app.freshPermissionGate.block()
+    app.pauseForPermissionProbe(.policy(.probeRead, 1), generation: failed)
+    precondition(app.tap == nil && !CFMachPortIsValid(old) && app.permissionProbeFailure != nil)
+    var activations = 0
+    app.resumeFromPermissionProbe(generation: failed) {
+        activations += 1
+        app.tap = current
+        app.enabled = true
+    }
+    precondition(app.inputPermissionReady && activations == 1 && app.permissionProbeFailure == nil)
+    app.finishRestrictedStop(old)
+    app.finishRestrictedStop(current)
+    precondition(app.tap === current && CFMachPortIsValid(current) && app.enabled)
+    let again = app.freshPermissionGate.block()
+    app.finishRestrictedStop(old)
+    app.resumeFromPermissionProbe(generation: failed) { preconditionFailure("stale generation") }
+    precondition(app.tap === current && !app.inputPermissionReady)
+    app.finishRestrictedStop(current)
+    precondition(app.tap == nil && !CFMachPortIsValid(current) && !app.enabled)
+    app.updateRestricted = true
+    app.resumeFromPermissionProbe(generation: again) { preconditionFailure("restricted") }
+    precondition(!app.inputPermissionReady)
+    app.stopMapping()
+    print("PASS: unknown permission blocks switching and repairs, stale stop cannot tear down a restored tap")
+}
+
+// A probe can become unavailable during an editor read or web activation.
+// Work already in the queue stays held. The next job cannot inherit it.
+for failurePoint in ["blocked","read","activation","control"] {
+    let b = SourceSwitchBarrier()
+    let field = AXUIElementCreateApplication(34567)
+    var allowed = true, armed = false
+    var calls = 0, posts = 0, held = [CGEventType]()
+    var selected = "com.apple.keylayout.ABC"
+    b.inputAllowed = { allowed }
+    b.read = {
+        if armed && failurePoint == "read" { allowed = false }
+        return .init(field: field,text: "",selection: NSRange(location: 0,length: 0))
+    }
+    b.source = { selected }
+    b.ready = { true }
+    b.webActivation = { _,_ in
+        if failurePoint == "activation" { allowed = false }
+        return nil
+    }
+    b.select = { calls += 1; selected = $0; return noErr }
+    b.send = { _ in posts += 1 }
+    b.retained = { held += $0.map { $0.type } }
+    precondition(b.request(mismatchKoreanID,rightCommand: true))
+    let first = observedKey(15), up = observedKey(15)
+    up.type = .keyUp
+    precondition(b.receive(.keyDown,first))
+    _ = b.receive(.keyUp,up)
+    allowed = failurePoint != "blocked"
+    armed = true
+    b.step()
+    if failurePoint == "control" {
+        precondition(allowed && calls == 1 && held.isEmpty)
+        b.fail("test_end")
+    } else {
+        precondition(!allowed && !b.busy && calls == 0 && posts == 0)
+        precondition(held == [.keyDown,.keyUp])
+        allowed = true
+        b.step()
+        precondition(calls == 0 && held == [.keyDown,.keyUp] && posts == 0)
+    }
+}
+print("PASS: interrupted permission check fences editor read, activation fallback and replay")

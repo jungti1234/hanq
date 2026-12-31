@@ -4,6 +4,7 @@ import Carbon
 /// Starts only alongside HanQ's input lifecycle, and follows keyboard focus without an app allowlist.
 final class OnsetRecoveryController: NSObject {
     var canRun: () -> Bool = { false }
+    var inputAllowed:()->Bool = { true }
     var canBeginRepair: () -> Bool = { true }
     var willBeginRepair: () -> Void = {}
     var willReplay: (AXUIElement,String,Int) -> Void = {_,_,_ in}
@@ -37,6 +38,7 @@ final class OnsetRecoveryController: NSObject {
         let old=engine
         old?.closeSession()
         let next=OnsetRecoveryEngine()
+        next.inputAllowed = { [weak self] in self?.inputAllowed() ?? false }
         next.retainedInput=(old?.retainedInput ?? [])+(old?.pending ?? [])
         old?.pending=[];old?.retainedInput=[]
         next.canBeginRepair = { [weak self] in self?.canBeginRepair() ?? false }

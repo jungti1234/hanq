@@ -61,7 +61,7 @@ extension MismatchRecoveryEngine {
     // Repeat only the source round trip of the stopped repair. This never moves
     // a selection, edits text or posts a key, and new keys keep passing through.
     func settleLayout(_ pause: MismatchObservationPause) {
-        guard let owned = pause.ownedSource, !pause.settling, currentSource() == owned else { pause.reading = false; return }
+        guard inputAllowed(), let owned = pause.ownedSource, !pause.settling, currentSource() == owned else { pause.reading = false; return }
         pause.layoutAttempts += 1
         pause.beginSettling(englishID)
         let result = systemSwitch.request(englishID, valid: { [weak self] in self?.fastRecoveryContext() == true },
@@ -80,8 +80,8 @@ extension MismatchRecoveryEngine {
     // A source chosen by the user, or active secure input, is left alone.
     func finishSettling(_ pause: MismatchObservationPause, remaining: Int = 30) {
         guard pause.settling else { return }
-        if let owned = pause.ownedSource, let temporary = pause.temporarySource, currentSource() == temporary {
-            let result = secureInputActive() ? OSStatus(-50) : systemSwitch.request(owned, valid: { true },
+        if inputAllowed(), let owned = pause.ownedSource, let temporary = pause.temporarySource, currentSource() == temporary {
+            let result = secureInputActive() ? OSStatus(-50) : systemSwitch.request(owned, valid: { [weak self] in self?.inputAllowed() == true },
                 current: currentSource, select: testSelectSource ?? InputSourceAccess.select)
             if result != noErr, remaining > 0 {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.10) { [self] in finishSettling(pause, remaining: remaining - 1) }
@@ -142,6 +142,7 @@ extension MismatchRecoveryEngine {
         lastSource = currentSource()
         lastUserSourceSwitchTimestamp = max(lastUserSourceSwitchTimestamp, boundary)
         observationPause = nil
+        permissionObservationRequired = false
         suspended = false
         NSLog("입력 불일치 감시 재개")
         InputDiagnostics.shared.record("mismatch.fresh_observation")
@@ -168,7 +169,7 @@ extension MismatchRecoveryController {
         let stale = MismatchKeyboardLayout.supports(source) && ["com.apple.keylayout.ABC", "com.apple.keylayout.US"].contains(layout)
         func eligible(_ controller: MismatchRecoveryController) -> Bool {
             let e = controller.engine
-            return e.observationPause === pause && pause.pressed.isEmpty && e.suspended && e.enabled && !e.monitorRestartAllowed
+            return e.inputAllowed() && e.observationPause === pause && pause.pressed.isEmpty && e.suspended && e.enabled && !e.monitorRestartAllowed
                 && !e.recovering && !e.rollingBack && e.pending.isEmpty && e.archiveUnchanged
                 && pause.activity == activity && controller.observationLayout() == layout
                 && !e.sourceWorkPaused && !e.systemSwitch.unsettled && !e.stopAfterRollback
@@ -178,6 +179,7 @@ extension MismatchRecoveryController {
                 && controller.active && controller.canRun() && controller.permissionReady()
                 && controller.canResumeObservation() && e.fastRecoveryContext() && e.canObserve()
                 && (controller.testMonitorHealthy?() ?? e.monitorTapsHealthy)
+                && (!e.permissionObservationRequired || controller.keysReleased())
         }
         guard eligible(self) else { return }
         if stale {
@@ -188,10 +190,10 @@ extension MismatchRecoveryController {
         pause.reading = true
         func read(_ engine: MismatchRecoveryEngine, _ completion: @escaping (MismatchSnapshotResult) -> Void) {
             if let test = engine.testIdleRead { test(completion) }
-            else { engine.snapshotWorker.request(pid: pid, local: true, completion: completion) }
+            else { engine.snapshotWorker.request(pid: pid, local: true, checkComposition: engine.permissionObservationRequired, completion: completion) }
         }
         func valid(_ result: MismatchSnapshotResult) -> MismatchSnapshot? {
-            guard ProcessInfo.processInfo.systemUptime - result.completedAt < 0.05,
+            guard !result.compositionBlocksResume, ProcessInfo.processInfo.systemUptime - result.completedAt < 0.05,
                   let snap = result.snapshot,
                   snap.selection.length == 0, (0...snap.text.utf16.count).contains(snap.selection.location) else { return nil }
             return snap

@@ -5,6 +5,12 @@ source scripts/test-workspace.sh
 hanq_compiler_session automatic "$@"
 stage=$(hanq_test_stage diagnostics)
 trap 'rm -rf "$stage"' EXIT
+swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path "$HANQ_MODULE_CACHE" \
+    Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift \
+    Sources/HanQ/InputDiagnostics.swift Tests/Diagnostics/DefaultDirectory/main.swift -o "$stage/default-directory-tests"
+for scenario in off recovery enabled legacy idle low suspended explicit race symlink ancestor lane-link replaced public file missing-support readonly pending; do
+    hanq_test_run "$stage/default-directory-tests" "$scenario"
+done
 swiftc -D HANQ_DIAGNOSTIC_TESTING -module-cache-path "$HANQ_MODULE_CACHE" Sources/HanQ/DiagnosticArchiveFormat.swift Sources/HanQ/DiagnosticSharedStorage.swift Sources/HanQ/InputDiagnostics.swift Tests/Diagnostics/main.swift -o "$stage/diagnostics-tests"
 hanq_test_run "$stage/diagnostics-tests"
 hanq_test_run "$stage/diagnostics-tests" --diagnose-input "$stage/trace.log"

@@ -150,13 +150,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     let jamoRepair = JamoRepair()
     lazy var onsetRecovery: OnsetRecoveryController = {
         let controller = OnsetRecoveryController()
+        controller.inputAllowed = { [weak self] in self?.freshPermissionGate.allowsInput ?? false }
         controller.canRun = { [weak self] in
             guard let self else { return false }
-            return self.enabled && self.permissionGranted && !self.updateRestricted && self.tap != nil
+            return self.enabled && self.inputPermissionReady && !self.updateRestricted && self.tap != nil
         }
         controller.canBeginRepair = { [weak self] in
             guard let self else { return false }
-            return !self.jamoRepair.isEditing && !self.externalKeyboards.isCapturing && !self.mismatchRecovery.busy && !self.sourceSwitchBarrier.busy
+            return self.inputPermissionReady && !self.jamoRepair.isEditing && !self.externalKeyboards.isCapturing && !self.mismatchRecovery.busy && !self.sourceSwitchBarrier.busy
         }
         controller.willBeginRepair = { [weak self] in
             self?.sourceSwitchBarrier.resetObservation()
@@ -176,6 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
     lazy var mismatchRecovery: MismatchRecoveryController = {
         let controller=MismatchRecoveryController()
+        controller.engine.inputAllowed = { [weak self] in self?.freshPermissionGate.allowsInput ?? false }
         controller.engine.sourceEvidence=self.inputSourceEvidence
         controller.canResumeObservation = { [weak self] in
             guard let self else { return false }
@@ -184,7 +186,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         controller.canRun = { [weak self] in
             guard let self else{return false}
-            return self.enabled && self.permissionGranted && !self.updateRestricted && self.tap != nil
+            return self.enabled && self.inputPermissionReady && !self.updateRestricted && self.tap != nil
         }
         controller.engine.didStart = { [weak self] in self?.refreshInputDeliveryOrigin() }
         controller.engine.verifiedDeliveryHistory = { [weak self] snap,allowPrior in
@@ -196,10 +198,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let busy=self.sourceSwitchBarrier.busy
             if !self.koreanEnabled{self.mismatchRecovery.engine.switchGate?.acceptanceReason=9}
             else if busy{self.mismatchRecovery.engine.switchGate?.acceptanceReason=10}
-            return self.koreanEnabled && !busy
+            return self.inputPermissionReady && self.koreanEnabled && !busy
         }
         controller.engine.canObserve = { [weak self] in
-            guard let self else{return false}
+            guard let self,self.inputPermissionReady else{return false}
             if self.jamoRepair.isEditing {InputIncidentTrace.shared.decision(.eligibility,.manualEdit);return false}
             if self.externalKeyboards.isCapturing {InputIncidentTrace.shared.decision(.eligibility,.keyboardCapture);return false}
             if self.onsetRecovery.engine?.recovering == true {InputIncidentTrace.shared.decision(.eligibility,.onsetRepair);return false}
@@ -209,7 +211,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         controller.engine.canBeginRepair = { [weak self] in
             guard let self else{return false}
-            return !self.sourceSwitchBarrier.focusedSwitchActive && !self.jamoRepair.isEditing &&
+            return self.inputPermissionReady && !self.sourceSwitchBarrier.focusedSwitchActive && !self.jamoRepair.isEditing &&
                 !self.externalKeyboards.isCapturing && self.onsetRecovery.prepareManualEdit()
         }
         controller.engine.willBeginRepair = { [weak self] in
@@ -234,7 +236,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let controller = ExternalKeyboardController()
         controller.canConfigure = { [weak self] in
             guard let self else { return false }
-            return self.permissionGranted && !self.updateRestricted && self.tap != nil && self.enabled
+            return self.inputPermissionReady && !self.updateRestricted && self.tap != nil && self.enabled
                 && !self.filter.consuming && !self.optionFilter.consuming && !self.mismatchRecovery.busy
         }
         controller.onBeginCapture = { [weak self] in self?.jamoRepair.inputDidChange() }
@@ -258,6 +260,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }()
     lazy var sourceSwitchBarrier: SourceSwitchBarrier = {
         let barrier=SourceSwitchBarrier()
+        barrier.inputAllowed = { [weak self] in self?.freshPermissionGate.allowsInput ?? false }
         barrier.focusedSwitch = FocusedSourceSwitch()
         barrier.sourceEvidence=self.inputSourceEvidence
         barrier.didConfirmSource = { [weak self] id,timestamp in
@@ -267,23 +270,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             InputIncidentTrace.shared.sourceEvidence(.committed,self.inputSourceEvidence.diagnostic(selected:id))
         }
         barrier.read = { [weak self] in
-            guard let self,self.permissionGranted,!self.updateRestricted,!IsSecureEventInputEnabled() else{return nil}
+            guard let self,self.inputPermissionReady,!self.updateRestricted,!IsSecureEventInputEnabled() else{return nil}
             self.mismatchRecovery.engine.followFrontmost()
             guard let snap=self.mismatchRecovery.engine.snapshot(allowComboBox:true) else{return nil}
             return SourceSwitchBarrier.Snapshot(field:snap.element,text:snap.text,selection:snap.selection)
         }
         barrier.readObservation = { [weak self, weak barrier] in
-            guard let self, self.permissionGranted, !self.updateRestricted, !IsSecureEventInputEnabled() else { return nil }
+            guard let self, self.inputPermissionReady, !self.updateRestricted, !IsSecureEventInputEnabled() else { return nil }
             self.mismatchRecovery.engine.followFrontmost()
             guard let snap = self.mismatchRecovery.engine.snapshot(allowComboBox:true, local:true, preferred:barrier?.ledgerWindow) else { return nil }
             return (.init(field:snap.element, text:snap.text, selection:snap.selection), snap.observation ?? .entire)
         }
         barrier.ready = { [weak self] in
             guard let self else{return false}
-            return !self.mismatchRecovery.busy && self.onsetRecovery.engine?.recovering != true && self.onsetRecovery.engine?.gate?.reservation() == nil
+            return self.inputPermissionReady && !self.mismatchRecovery.busy && self.onsetRecovery.engine?.recovering != true && self.onsetRecovery.engine?.gate?.reservation() == nil
         }
         barrier.readFocus = { [weak self] in
-            guard let self,self.permissionGranted,!self.updateRestricted,!IsSecureEventInputEnabled() else{return nil}
+            guard let self,self.inputPermissionReady,!self.updateRestricted,!IsSecureEventInputEnabled() else{return nil}
             let access=self.mismatchRecovery.engine.focusAccess
             return access.read(access.system)
         }
@@ -306,7 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             guard let self else{return}
             InputIncidentTrace.shared.sourceBoundary(.retained,queued:events.count,awaitingOnset:0)
             self.settleRetainedModifierState(events)
-            self.mismatchRecovery.engine.retained.append(contentsOf:events)
+            self.mismatchRecovery.engine.retainSwitchInput(events)
             self.refreshStatus()
         }
         barrier.cancelledModifiers = { [weak self] events in
@@ -338,13 +341,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var safetyPulseTimer: Timer?
     let inputSafety = InputSafetyWatchdog()
     let permissionRecovery = PermissionRecovery()
-    lazy var freshPermission = FreshPermissionMonitor { [weak self] reason in
-        NSLog("입력 안전 종료: 새 프로세스 권한 검사 (%@)", reason)
-        if reason == "permission-denied" { self?.permissionRecovery.exitAfterPermissionLoss() }
+    let freshPermissionGate=FreshPermissionGate()
+    private(set) var permissionProbeFailure:OperationalFailure?
+    var inputPermissionReady:Bool{permissionGranted && freshPermissionGate.allowsInput}
+    lazy var freshPermission = FreshPermissionMonitor(changed:{[weak self] update in
+        guard let self else{return}
+        switch update {
+        case .unavailable(let failure):
+            let generation=self.freshPermissionGate.block()
+            DispatchQueue.main.async{[weak self] in self?.pauseForPermissionProbe(failure,generation:generation)}
+        case .granted:
+            let generation=self.freshPermissionGate.generation
+            if generation<0{DispatchQueue.main.async{[weak self] in self?.resumeFromPermissionProbe(generation:generation)}}
+        }
+    },terminate:{[weak self] reason in
+        NSLog("입력 안전 종료: 새 프로세스 권한 검사 (%@)",reason)
+        self?.permissionRecovery.exitAfterPermissionLoss()
         _exit(72)
-    }
+    })
     private func diagnosticBackgroundIsIdle()->Bool {
-        guard permissionGranted,enabled,!updateRestricted,!sourceSwitchBarrier.busy,
+        guard inputPermissionReady,enabled,!updateRestricted,!sourceSwitchBarrier.busy,
               !selectionSourceSwitch.isPending,!safariActivation.pending,
               !jamoRepair.isEditing,!externalKeyboards.isCapturing,let onset=onsetRecovery.engine else{return false}
         let mismatch=mismatchRecovery.engine
@@ -354,6 +370,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             onset.currentPlan==nil && onset.gate?.idleForReadAudit()==true
     }
     var permissionGranted = false
+    func pauseForPermissionProbe(_ failure:OperationalFailure,generation:Int32) {
+        guard freshPermissionGate.generation==generation else{return}
+        let stopped = permissionProbeFailure != nil && tap == nil
+        permissionProbeFailure=failure
+        if !stopped { stopMapping(keepPermissionMonitor:true) }
+        pendingActivation=true
+        refreshStatus()
+    }
+    func resumeFromPermissionProbe(generation:Int32,activate:(()->Void)?=nil) {
+        guard !updateRestricted,freshPermissionGate.restore(generation) else{return}
+        permissionProbeFailure=nil;pendingActivation = inputInterruption == nil
+        OperationalDiagnostics.shared.record(.policy(.permissionRestored,1))
+        if let activate{activate()}else{updatePermission()}
+    }
     var pendingActivation = true
     private(set) var inputInterruption: InputMonitoringInterruption?
     lazy var inputMonitoringNotice: InputMonitoringNotice = {
@@ -533,7 +563,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if let snapshot{self.mismatchRecovery.engine.observeRecoverySource(snapshot.id)}
             self.jamoRepair.inputSourceDidChange()
             self.sourceObservations += 1
-            if self.permissionGranted && !self.updateRestricted && self.sourceObservations > 1 && UserDefaults.standard.bool(forKey: "hudEnabled") { self.hud.show(name: snapshot?.name,sourceClass:KoreanEnglishSwitch.sourceClass(snapshot)) }
+            if self.inputPermissionReady && !self.updateRestricted && self.sourceObservations > 1 && UserDefaults.standard.bool(forKey: "hudEnabled") { self.hud.show(name: snapshot?.name,sourceClass:KoreanEnglishSwitch.sourceClass(snapshot)) }
             else {InputIncidentTrace.shared.hud(.suppressed,sourceClass:KoreanEnglishSwitch.sourceClass(snapshot))}
         }
         jamoRepair.beginTextEdit = { [weak self] field,source in
@@ -543,9 +573,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let snapshot=text.flatMap{value in range.map{SourceSwitchBarrier.Snapshot(field:field,text:value,selection:$0)}}
             self?.sourceSwitchBarrier.finishManualEdit(token,snapshot:snapshot)
         }
+        jamoRepair.inputAllowed = { [freshPermissionGate] in freshPermissionGate.allowsInput }
         jamoRepair.canBeginEdit = { [weak self] in
             guard let self else{return false}
-            return self.mismatchRecovery.prepareManualEdit() && self.onsetRecovery.prepareManualEdit()
+            return self.inputPermissionReady && self.mismatchRecovery.prepareManualEdit() && self.onsetRecovery.prepareManualEdit()
         }
         inputSource.start()
         mismatchRecovery.engine.capsSwitchEnabled = { (try? RomanSwitchController.isEnabled()) == true }
@@ -662,7 +693,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         permissionGranted = granted
         permissionContent.isHidden = granted
         if granted { window.orderOut(nil) }
-        if granted && pendingActivation && !updateRestricted {
+        if granted && !updateRestricted && !freshPermissionGate.allowsInput {freshPermission.start()}
+        if granted && freshPermissionGate.allowsInput && pendingActivation && !updateRestricted {
             let korean = UserDefaults.standard.bool(forKey: "koreanKeyEnabled")
             let hanja = UserDefaults.standard.bool(forKey: "hanjaKeyEnabled")
             if korean || hanja {
@@ -693,6 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func switchInputSource(to target: String, at timestamp: CGEventTimestamp = 0, rightCommand: Bool = false) -> OSStatus {
+        guard inputPermissionReady,!updateRestricted else{return -50}
         // The HID gate normally owns these presses. If another event source
         // bypasses that gate, the primary tap must still use the user's intended
         // boundary, not toggle from recovery's temporary English source.
@@ -709,6 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         InputIncidentTrace.shared.sourceEvidence(.requested,inputSourceEvidence.diagnostic(selected:InputSourceAccess.currentID()))
         if sourceSwitchBarrier.request(target,at:timestamp,rightCommand:rightCommand) { return noErr }
         mismatchRecovery.engine.noteUserSourceSwitch(at: timestamp)
+        guard inputPermissionReady,!updateRestricted else{return -50}
         let result=selectionSourceSwitch.select(target)
         if result==noErr,!selectionSourceSwitch.isPending,InputSourceAccess.currentID()==target {
             inputSourceEvidence.didCommit(target,at:timestamp)
@@ -718,7 +752,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func startMapping() {
-        guard !updateRestricted else { return }
+        guard inputPermissionReady,!updateRestricted else { return }
         guard !filter.consuming && !optionFilter.consuming && !externalKeyboards.consuming else { status.stringValue = "누른 한영키와 한자키를 놓은 뒤 다시 시작하세요."; return }
         guard !CGEventSource.keyState(.combinedSessionState, key: 54) && !CGEventSource.keyState(.combinedSessionState, key: 61) else {
             status.stringValue = "우측 Command와 Option을 놓은 뒤 시작하세요."; return
@@ -769,10 +803,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                         return Unmanaged.passUnretained(event)
                     }
-                    guard owner.permissionGranted && !owner.updateRestricted else {
+                    guard owner.inputPermissionReady && !owner.updateRestricted else {
                         control?.route=(owner.updateRestricted ? InputIncidentControl.Route.updateRestricted: .permissionDenied).rawValue
                         owner.enabled = false
-                        DispatchQueue.main.async { owner.stopMapping() }
+                        let stoppedTap = owner.tap
+                        DispatchQueue.main.async {
+                            owner.finishRestrictedStop(stoppedTap)
+                        }
                         return Unmanaged.passUnretained(event)
                     }
                     if event.getIntegerValueField(.eventSourceUserData) == SyntheticInputMarker.manualEdit || OnsetInputGate.isRecoveryMarker(event.getIntegerValueField(.eventSourceUserData)) {
@@ -944,11 +981,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func refreshInputDeliveryOrigin() {
-        guard enabled,permissionGranted,!updateRestricted,tap != nil else{return}
+        guard enabled,inputPermissionReady,!updateRestricted,tap != nil else{return}
         // A restarted mismatch gate inserts a HID head tap. Install provenance
         // after it so capture remains ahead of all main-run-loop input work.
         inputDeliveryOrigin?.stop()
         let routing=InputDeliveryOrigin()
+        routing.inputAllowed = { [freshPermissionGate] in freshPermissionGate.allowsInput }
         routing.diagnosticReceive={type,event,process in
             let started=InputIncidentTrace.shared.beginCallback(type)
             let result=process()
@@ -958,13 +996,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         inputDeliveryOrigin=routing;routing.start()
     }
 
+    // The monitor may restore input before this callback leaves the main queue.
+    // Never let work from the old tap tear down its replacement.
+    func finishRestrictedStop(_ stoppedTap: CFMachPort?) {
+        guard let stoppedTap, tap === stoppedTap,
+              !inputPermissionReady || updateRestricted else { return }
+        stopMapping(keepPermissionMonitor: !freshPermissionGate.allowsInput && !updateRestricted)
+    }
+
     /// Fail open: remove the system hook, not just the feature flags.
     /// Called outside the tap callback. The watchdog stays armed until cleanup ends.
-    func stopMapping() {
+    func stopMapping(keepPermissionMonitor:Bool=false) {
         inputDeliveryOrigin?.stop();inputDeliveryOrigin=nil
+        if !freshPermissionGate.allowsInput {
+            mismatchRecovery.engine.releasePostedKeys()
+            // Complete only releases for downs already posted by this process.
+            // No new down, retained input replay, or permission query is allowed.
+            onsetRecovery.engine?.releasePostedKeys()
+        }
         sourceSwitchBarrier.fail("input_stopped")
         InputDiagnostics.shared.record("tap.stop.begin present=\(tap != nil)")
-        mismatchRecovery.stop()
+        mismatchRecovery.stop(forPermissionCheck: keepPermissionMonitor && !freshPermissionGate.allowsInput)
         onsetRecovery.stop()
         enabled = false
         koreanEnabled = false
@@ -978,13 +1030,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             CFRunLoopSourceInvalidate(oldSource)
         }
         if let oldTap { CFMachPortInvalidate(oldTap) }
-        inputSafety.disarm()
-        freshPermission.stop()
+        if !keepPermissionMonitor{freshPermission.stop()}
         filter = CommandFilter()
         optionFilter = CommandFilter(keyCode: 61, left: 0x20, right: 0x40, aggregate: .maskAlternate)
         jamoRepair.stop()
         externalKeyboards.stop()
         KeyboardStateMirror.shared.stop()
+        inputSafety.disarm()
         InputDiagnostics.shared.record("tap.stop.end")
     }
 
@@ -1258,9 +1310,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             toggleItem.state = UserDefaults.standard.bool(forKey: "koreanKeyEnabled") ? .on : .off
             hanjaItem.state = UserDefaults.standard.bool(forKey: "hanjaKeyEnabled") ? .on : .off
         }
-        toggleItem.isEnabled = permissionGranted && !updateRestricted
-        hanjaItem.isEnabled = permissionGranted && !updateRestricted
-        hudItem.isEnabled = permissionGranted && !updateRestricted
+        toggleItem.isEnabled = inputPermissionReady && !updateRestricted
+        hanjaItem.isEnabled = inputPermissionReady && !updateRestricted
+        hudItem.isEnabled = inputPermissionReady && !updateRestricted
         menuStatus.title = permissionGranted ? status.stringValue : "손쉬운 사용 권한을 기다리고 있어요"
         menuStatus.toolTip = nil
         if permissionGranted, enabled, let notice = mismatchRecovery.engine.observationNotice {
@@ -1271,12 +1323,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             menuStatus.title = reason.status
             menuStatus.toolTip = reason.explanation + "\n" + reason.guidance
         }
+        if permissionGranted && !freshPermissionGate.allowsInput {
+            menuStatus.title="권한 확인 실패 · 기능 일시 중단 · 자동 재확인 중"
+            menuStatus.toolTip="한Q는 실행 중입니다. 권한을 다시 확인하면 새 입력부터 기능을 재개합니다. 보관된 입력은 자동으로 다시 보내지 않습니다."
+        }
         if updateRestricted { menuStatus.title = "업데이트가 필요해요 · 한Q 기능 중단" }
         if updateRestricted { menuStatus.toolTip = nil }
         statusIcon.setDisabled(!koreanEnabled && !hanjaEnabled)
     }
     @objc func toggleKorean() {
-        guard !updateRestricted else { return }
+        guard inputPermissionReady,!updateRestricted else { return }
         if !koreanEnabled { startMapping(); guard enabled else { return } }
         koreanEnabled.toggle()
         UserDefaults.standard.set(koreanEnabled, forKey: "koreanKeyEnabled")
@@ -1284,7 +1340,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshStatus()
     }
     @objc func toggleHanja() {
-        guard !updateRestricted else { return }
+        guard inputPermissionReady,!updateRestricted else { return }
         if !hanjaEnabled { startMapping(); guard enabled else { return } }
         hanjaEnabled.toggle()
         UserDefaults.standard.set(hanjaEnabled, forKey: "hanjaKeyEnabled")
